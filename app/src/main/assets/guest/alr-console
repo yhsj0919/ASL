@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /sbin/agetty --autologin "$(cat /etc/alr-user)" --noclear --keep-baud hvc0 115200 xterm-256color

@@ -1,0 +1,8 @@
+<resources>
+    <style name="AlrLinuxDialog" parent="android:style/Theme.Material.Light.Dialog.NoActionBar">
+        <item name="android:windowMinWidthMajor">0dp</item>
+        <item name="android:windowMinWidthMinor">0dp</item>
+        <item name="android:windowCloseOnTouchOutside">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

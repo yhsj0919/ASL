@@ -1,0 +1,17 @@
+#!/bin/bash
+set -e
+export DEBIAN_FRONTEND=noninteractive
+echo ALR_GRAPHICS_INSTALLING
+echo 'ALR: downloading application and window components (no desktop environment).'
+dpkg --configure -a
+apt-get update
+apt-get install -y --no-install-recommends tigervnc-standalone-server matchbox-window-manager x11-apps xterm xauth python3 fonts-dejavu-core xcursor-themes x11-xserver-utils
+apt-get install -y --no-install-recommends openbox python3-xlib python3-gi gir1.2-gtk-3.0 librsvg2-common dbus-x11 mousepad fonts-wqy-microhei
+user=$(cat /etc/alr-user)
+mkdir -p /etc/systemd/system/multi-user.target.wants
+ln -sf ../alr-graphics@.service "/etc/systemd/system/multi-user.target.wants/alr-graphics@$user.service"
+touch /.alr-graphics-installed
+touch /.alr-cursor-ready
+touch /.alr-window-bridge-ready
+touch /.alr-cjk-fonts-ready
+sync

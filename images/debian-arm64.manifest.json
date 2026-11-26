@@ -1,0 +1,40 @@
+{
+  "id": "debian-v1",
+  "distribution": "Debian",
+  "release": "13.8",
+  "suite": "trixie",
+  "architecture": "arm64",
+  "rootfs": {
+    "sourceCommit": "657d5664bd8e7d6833fa48225b8110774cc17666",
+    "url": "https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/657d5664bd8e7d6833fa48225b8110774cc17666/trixie/oci/blobs/rootfs.tar.gz",
+    "sha256": "6bf9dd8e528e8b59aba65241842ec43567ab9ff163d6d444bb4701ece0f11093",
+    "sizeBytes": 49770086,
+    "format": "OCI root filesystem tar+gzip"
+  },
+  "bootAssets": {
+    "url": "https://github.com/ExTV/Podroid/releases/download/v1.3.0/Podroid-v1.3.0-release.apk",
+    "sha256": "705d7f400e32d8e0b0f49b52c97dc25cd20bc8719bcecc1d24eb070b4456d6a3",
+    "sizeBytes": 325165405,
+    "kernelEntry": "assets/vmlinuz-virt",
+    "initrdEntry": "assets/initrd.img",
+    "rawKernelSha256": "f141f566d82047a837890c1e9f6f1bf0d775dff1e688b88967771766c2e78782",
+    "kernelVersion": "7.3.0",
+    "initrdOverlay": "image-store/src/main/assets/guest/init"
+  },
+  "disk": {
+    "format": "raw ext4",
+    "persistence": "Full writable Debian root filesystem",
+    "defaultSizeGiB": 32,
+    "minimumSizeGiB": 2,
+    "maximumSizeGiB": 128,
+    "resize": "Offline growth only; preserve filesystem and data"
+  },
+  "bootParameters": [
+    "console=hvc0",
+    "panic=0",
+    "quiet"
+  ],
+  "init": "systemd after first-boot package and account provisioning; shell fallback for setup failures",
+  "guestNetworking": "AVF virtio network with DHCP; Android epoch synchronized at boot",
+  "redistributionReview": "pending; boot assets and rootfs downloaded from upstream, not bundled in APK"
+}

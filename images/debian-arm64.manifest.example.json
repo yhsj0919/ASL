@@ -1,0 +1,14 @@
+{
+  "status": "unverified-template-do-not-boot",
+  "distribution": "debian",
+  "releaseCandidate": "13",
+  "architecture": "arm64",
+  "sourceUrl": null,
+  "sha256": null,
+  "kernelSource": null,
+  "kernelSha256": null,
+  "kernelCommandLine": null,
+  "diskFormat": null,
+  "persistenceStrategy": null,
+  "redistributionReview": "pending"
+}

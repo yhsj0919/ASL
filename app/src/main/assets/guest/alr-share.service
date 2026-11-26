@@ -1,0 +1,9 @@
+[Unit]
+Description=ALR Android directory mount
+
+[Service]
+ExecStart=/usr/local/lib/alr/alr-stats share
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

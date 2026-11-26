@@ -1,0 +1,11 @@
+[Unit]
+Description=ALR host poweroff request
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/lib/alr/alr-stats poweroff
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,105 @@
+#!/bin/sh
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+exec </dev/console >/dev/console 2>&1
+set -e
+trap 'echo ALR_BOOT_FAILED; exec /bin/sh' EXIT
+mkdir -p /proc /sys /dev /newroot
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev || true
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts -o gid=5,mode=0620,ptmxmode=0666
+epoch=$(sed -n 's/.*alr\.epoch=\([0-9]*\).*/\1/p' /proc/cmdline)
+[ -n "$epoch" ] && date -u -s "@$epoch"
+echo 'ALR: preparing Debian persistent root'
+for attempt in $(seq 1 100); do
+    [ -b /dev/vda ] && [ -b /dev/vdb ] && break
+    sleep 0.1
+done
+if ! blkid /dev/vda; then
+    # Only a genuinely blank disk may be initialized. Never format a damaged user disk.
+    [ -z "$(dd if=/dev/vda bs=1M count=4 2>/dev/null | tr -d '\000')" ]
+    mkfs.ext4 -F -L alr-debian /dev/vda
+fi
+if grep -q 'alr.resize=1' /proc/cmdline; then
+    echo 'ALR: checking and growing the existing filesystem'
+    result=0
+    e2fsck -f -p /dev/vda || result=$?
+    [ "$result" -le 1 ]
+    resize2fs /dev/vda
+fi
+mount -t ext4 /dev/vda /newroot
+if [ ! -f /newroot/.alr-installed ]; then
+    echo 'ALR: extracting Debian root filesystem'
+    tar -xzf /dev/vdb -C /newroot
+    mkdir -p /newroot/dev /newroot/proc /newroot/sys /newroot/run /newroot/root /newroot/usr/local/lib/alr
+    cp /bin/busybox /newroot/usr/local/lib/alr/busybox
+    cp /lib/ld-musl-aarch64.so.1 /newroot/usr/local/lib/alr/ld-musl-aarch64.so.1
+    touch /newroot/.alr-installed
+    sync
+fi
+cat > /newroot/etc/alr.bashrc <<'BASHRC'
+export PS1='\[\e[1;32m\]\u@alr\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ '
+export TERM=xterm-256color
+alias ls='ls --color=auto'
+alias grep='grep --color=auto'
+echo 'Debian ARM64 - ASL development console'
+if [ "$(tty)" = /dev/hvc0 ]; then
+[ "$(cat /proc/1/comm)" != systemd ] || echo ALR_SYSTEMD_READY
+echo "ALR_GUEST_USER:$(id -un)"
+echo 'ALR_GUEST_READY'
+fi
+BASHRC
+
+# Refresh ALR-managed boot files on upgrades without replacing the user's system.
+mkdir -p /newroot/etc/profile.d
+cat > /newroot/etc/profile.d/alr-audio.sh <<'AUDIO'
+if [ -O "/run/alr-audio-$(id -un)" ]; then
+    export PULSE_RUNTIME_PATH="/run/alr-audio-$(id -un)"
+fi
+if [ -O "/run/asl-video-$(id -un)" ]; then
+    export PIPEWIRE_RUNTIME_DIR="/run/asl-video-$(id -un)"
+fi
+AUDIO
+mkdir -p /newroot/usr/local/sbin /newroot/usr/local/lib/alr
+cp /dhcp-hook /newroot/usr/local/lib/alr/dhcp-hook
+cp /alr-network /newroot/usr/local/sbin/alr-network
+cp /alr-init /newroot/sbin/alr-init
+cp /alr-system-setup /newroot/usr/local/sbin/alr-system-setup
+cp /alr-language-setup /newroot/usr/local/sbin/alr-language-setup
+chmod 755 /newroot/usr/local/sbin/alr-language-setup
+cp /alr-console /newroot/usr/local/sbin/alr-console
+cp /alr-graphics-setup /newroot/usr/local/sbin/alr-graphics-setup
+cp /graphics.py /newroot/usr/local/lib/alr/graphics.py
+cp /alr_desktop.py /newroot/usr/local/lib/alr/alr_desktop.py
+cp /alr_x11.py /newroot/usr/local/lib/alr/alr_x11.py
+cp /alr_rfb.py /newroot/usr/local/lib/alr/alr_rfb.py
+cp /alr_integration.py /newroot/usr/local/lib/alr/alr_integration.py
+chmod 755 /newroot/usr/local/sbin/alr-graphics-setup
+chmod 755 /newroot/usr/local/sbin/alr-system-setup /newroot/usr/local/sbin/alr-console
+mkdir -p /newroot/etc/systemd/system
+cp /alr-graphics@.service /newroot/etc/systemd/system/alr-graphics@.service
+mkdir -p /newroot/etc/systemd/system/systemd-modules-load.service.d
+cat > /newroot/etc/systemd/system/systemd-modules-load.service.d/alr.conf <<'MODULES'
+[Unit]
+# The AVF kernel uses built-in drivers; only load modules when a matching tree exists.
+ConditionPathExists=/lib/modules/%v/modules.dep
+MODULES
+if [ -s /newroot/etc/hostname ]; then
+    name=$(head -n 1 /newroot/etc/hostname)
+    grep -Fq "$name" /newroot/etc/hosts || printf '127.0.1.1 %s\n' "$name" >> /newroot/etc/hosts
+fi
+for service in alr-network alr-stats alr-poweroff alr-console alr-share; do
+    cp /$service.service /newroot/etc/systemd/system/$service.service
+done
+mkdir -p /newroot/etc/systemd/system/multi-user.target.wants
+ln -sf ../alr-share.service /newroot/etc/systemd/system/multi-user.target.wants/alr-share.service
+cp /alr-stats /newroot/usr/local/lib/alr/alr-stats
+chmod 755 /newroot/usr/local/lib/alr/alr-stats
+chmod 755 /newroot/usr/local/lib/alr/dhcp-hook /newroot/usr/local/sbin/alr-network /newroot/sbin/alr-init
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+mount --move /dev /newroot/dev
+mount -t tmpfs tmpfs /newroot/run
+trap - EXIT
+exec switch_root /newroot /sbin/alr-init

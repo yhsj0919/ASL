@@ -1,0 +1,19 @@
+[Unit]
+Description=ALR applications and window bridge for %i
+After=local-fs.target
+
+[Service]
+User=%i
+WorkingDirectory=~
+RuntimeDirectory=alr-audio-%i asl-video-%i
+RuntimeDirectoryMode=0700
+Environment=PULSE_RUNTIME_PATH=/run/alr-audio-%i
+Environment=PIPEWIRE_RUNTIME_DIR=/run/asl-video-%i
+ExecStart=/usr/bin/dbus-run-session -- /usr/bin/python3 /usr/local/lib/alr/graphics.py
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

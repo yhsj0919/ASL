@@ -1,0 +1,40 @@
+#!/bin/bash
+set -e
+export DEBIAN_FRONTEND=noninteractive
+echo ALR_SYSTEM_INSTALLING
+echo 'ALR: downloading systemd, sudo, D-Bus and login components from Debian.'
+dpkg --configure -a
+apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o APT::Update::Error-Mode=any update
+apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y --no-install-recommends systemd-sysv libpam-systemd sudo dbus util-linux ca-certificates
+/usr/local/sbin/alr-language-setup
+echo 'ALR: waiting for the account configured in the app.'
+/usr/local/lib/alr/alr-stats account &
+receiver=$!
+while [ ! -f /run/alr-account ]; do
+    kill -0 "$receiver"
+    sleep 0.2
+done
+{
+    IFS= read -r username
+    IFS= read -r password
+} < /run/alr-account
+rm /run/alr-account
+if id "$username" >/dev/null 2>&1; then
+    [ "$(id -u "$username")" -ge 1000 ]
+else
+    useradd --create-home --shell /bin/bash --groups sudo "$username"
+    printf '\n. /etc/alr.bashrc\n' >> "/home/$username/.bashrc"
+    chown "$username:$username" "/home/$username/.bashrc"
+fi
+printf '%s:%s\n' "$username" "$password" | chpasswd
+unset password
+printf '%s\n' "$username" > /etc/alr-user
+mkdir -p /etc/systemd/system/multi-user.target.wants
+for service in alr-network alr-stats alr-poweroff alr-console; do
+    ln -sf ../$service.service /etc/systemd/system/multi-user.target.wants/$service.service
+done
+ln -sf /dev/null /etc/systemd/system/serial-getty@hvc0.service
+systemctl set-default multi-user.target
+touch /.alr-system-ready
+sync
+echo "ALR_ACCOUNT_READY:$username"

@@ -1,0 +1,52 @@
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root TERM=xterm-256color
+stty rows 32 cols 100
+if [ ! -f /.alr-system-ready ]; then
+    /usr/local/sbin/alr-network || echo 'ALR: network unavailable for system setup.'
+    if ! /usr/local/sbin/alr-system-setup; then
+        echo ALR_SYSTEM_INSTALL_FAILED
+        echo 'ALR: system setup failed. Restart to retry; root recovery console remains available.'
+    fi
+fi
+if [ -f /.alr-system-ready ]; then
+    if [ ! -f /.alr-chinese-ready ]; then
+        /usr/local/sbin/alr-network || echo 'ALR: network unavailable for Chinese language installation.'
+        /usr/local/sbin/alr-language-setup || echo ALR_LANGUAGE_INSTALL_FAILED
+    fi
+    if grep -q 'alr.graphics=1' /proc/cmdline && { [ ! -f /.alr-window-bridge-ready ] || [ ! -f /.alr-cjk-fonts-ready ]; }; then
+        /usr/local/sbin/alr-network || echo 'ALR: network unavailable for graphics installation.'
+        /usr/local/sbin/alr-graphics-setup || echo ALR_GRAPHICS_INSTALL_FAILED
+    fi
+    if grep -q 'alr.graphics=1' /proc/cmdline && [ -f /.alr-window-bridge-ready ] &&
+        { [ ! -x /usr/bin/pulseaudio ] || [ ! -x /usr/bin/pactl ]; }; then
+        /usr/local/sbin/alr-network
+        if apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends pulseaudio pulseaudio-utils ||
+                echo 'ASL: standard microphone input is unavailable; graphics will still start.'
+        fi
+    fi
+    if grep -q 'alr.graphics=1' /proc/cmdline && [ -f /.alr-window-bridge-ready ] &&
+        [ ! -f /.asl-pipewire-camera-ready ]; then
+        /usr/local/sbin/alr-network
+        if apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=10 update &&
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends \
+                pipewire wireplumber gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-x; then
+            touch /.asl-pipewire-camera-ready
+        else
+            echo 'ASL: PipeWire camera components unavailable; MJPEG preview remains available.'
+        fi
+    fi
+    echo "ALR_ACCOUNT_READY:$(cat /etc/alr-user)"
+    if [ -f /run/alr-udhcpc.pid ]; then
+        kill "$(cat /run/alr-udhcpc.pid)" 2>/dev/null || true
+        rm -f /run/alr-udhcpc.pid
+    fi
+    exec /lib/systemd/systemd
+fi
+/usr/local/lib/alr/alr-stats &
+/usr/local/sbin/alr-network || echo 'ALR: network unavailable; terminal remains usable.'
+while true; do
+    /usr/local/lib/alr/ld-musl-aarch64.so.1 /usr/local/lib/alr/busybox setsid -c /bin/bash --rcfile /etc/alr.bashrc -i </dev/hvc0 >/dev/hvc0 2>&1
+    echo 'Shell exited; starting a new shell.'
+done

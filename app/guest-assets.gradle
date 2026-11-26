@@ -1,0 +1,18 @@
+def guestAssets = layout.buildDirectory.dir('generated/guestAssets')
+tasks.register('compileGuestStats', Exec) {
+    inputs.files('src/main/guest/start.S', 'src/main/guest/stats.c')
+    outputs.file(guestAssets.map { it.file('guest/alr-stats') })
+    doFirst {
+        def host = System.getProperty('os.name').toLowerCase().contains('windows') ? 'windows-x86_64' :
+            (System.getProperty('os.name').toLowerCase().contains('mac') ? 'darwin-x86_64' : 'linux-x86_64')
+        def executable = host.startsWith('windows') ? 'clang.exe' : 'clang'
+        def compiler = new File(android.ndkDirectory, "toolchains/llvm/prebuilt/${host}/bin/${executable}")
+        def output = guestAssets.get().file('guest/alr-stats').asFile
+        output.parentFile.mkdirs()
+        commandLine compiler, '--target=aarch64-linux-android35', '-nostdlib', '-static', '-fno-stack-protector',
+            '-fno-builtin', '-O2', '-Wl,-e,_start', '-Wl,--no-dynamic-linker', '-Wl,--strip-all',
+            file('src/main/guest/start.S'), file('src/main/guest/stats.c'), '-o', output
+    }
+}
+android.sourceSets.main.assets.srcDir(guestAssets)
+tasks.named('preBuild').configure { dependsOn 'compileGuestStats' }

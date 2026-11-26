@@ -1,0 +1,24 @@
+#!/bin/sh
+bb() { /usr/local/lib/alr/ld-musl-aarch64.so.1 /usr/local/lib/alr/busybox "$@"; }
+bb ip link set lo up
+for attempt in $(seq 1 30); do
+    for device in /sys/class/net/*; do
+        [ -e "$device/device/driver" ] || continue
+        interface=${device##*/}
+        break
+    done
+    [ -n "$interface" ] && break
+    sleep 0.1
+done
+if [ -z "$interface" ]; then
+    echo ALR_NETWORK_FAILED >/dev/hvc0
+    exit 1
+fi
+bb ip link set "$interface" up
+echo ALR_NETWORK_CONFIGURING >/dev/hvc0
+# udhcpc stays alive to renew leases, or retries in the background when offline.
+if [ "${1:-}" = foreground ]; then
+    exec /usr/local/lib/alr/ld-musl-aarch64.so.1 /usr/local/lib/alr/busybox udhcpc \
+        -f -i "$interface" -t 5 -T 2 -A 10 -p /run/alr-udhcpc.pid -s /usr/local/lib/alr/dhcp-hook
+fi
+bb udhcpc -b -i "$interface" -t 5 -T 2 -p /run/alr-udhcpc.pid -s /usr/local/lib/alr/dhcp-hook

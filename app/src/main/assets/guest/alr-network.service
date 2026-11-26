@@ -1,0 +1,14 @@
+[Unit]
+Description=ALR DHCP network
+After=systemd-udev-trigger.service
+Before=network.target
+
+[Service]
+ExecStart=/usr/local/sbin/alr-network foreground
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

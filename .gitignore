@@ -1,0 +1,12 @@
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+evidence/local/
+*.img
+*.qcow2
+__pycache__/
+references/
+.local/
+.kotlin/

@@ -1,0 +1,24 @@
+#!/bin/sh
+set -e
+trap '[ "$?" -eq 0 ] || echo ALR_NETWORK_FAILED >/dev/hvc0' EXIT
+bb() { /usr/local/lib/alr/ld-musl-aarch64.so.1 /usr/local/lib/alr/busybox "$@"; }
+case "$1" in
+    deconfig)
+        bb ip addr flush dev "$interface"
+        echo ALR_NETWORK_CONFIGURING >/dev/hvc0
+        ;;
+    bound|renew)
+        bb ip addr flush dev "$interface"
+        bb ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}"
+        if [ -n "$router" ]; then
+            set -- $router
+            bb ip route replace default via "$1" dev "$interface"
+        fi
+        if [ -n "$dns" ]; then
+            : > /etc/resolv.conf
+            for server in $dns; do printf 'nameserver %s\n' "$server" >> /etc/resolv.conf; done
+        fi
+        echo "ALR_NETWORK_READY:$ip" >/dev/hvc0
+        ;;
+    leasefail) echo ALR_NETWORK_FAILED >/dev/hvc0 ;;
+esac
