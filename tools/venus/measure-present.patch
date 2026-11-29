@@ -1,0 +1,85 @@
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -331,6 +331,7 @@ vn_wsi_memory_type_index(const struct vn_device *dev,
+        !(type_bits & BITFIELD_BIT(readback_type)))
+       return alloc_info->memoryTypeIndex;
+ 
++   fprintf(stderr, "MEASURE vn: WSI readback buffer in memory type %d\n", readback_type);
+    return readback_type;
+ }
+ 
+@@ -479,8 +480,11 @@ vn_wsi_fence_wait(VkQueue queue_handle)
+       simple_mtx_unlock(&queue->async_present.queue_mutex);
+    vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);
+ 
++   int64_t measure_start = os_time_get_nano();
+    result = vn_WaitForFences(dev_handle, 1, &queue->async_present.fence, true,
+                              UINT64_MAX);
++   fprintf(stderr, "ASL_TIMING fence start_ns=%lld duration_ns=%lld result=%d\n",
++           (long long)measure_start, (long long)(os_time_get_nano() - measure_start), result);
+ 
+    vn_wsi_chains_lock(dev, queue->async_present.info, /*all=*/false);
+    if (can_unlock_queue)
+@@ -537,8 +541,12 @@ vn_wsi_flush(VkQueue queue_handle)
+    /* Being able to acquire the lock ensures async present queue access
+     * has completed.
+     */
++   int64_t measure_start = os_time_get_nano();
+    simple_mtx_lock(&queue->async_present.queue_mutex);
+    simple_mtx_unlock(&queue->async_present.queue_mutex);
++   fprintf(stderr, "ASL_TIMING flush start_ns=%lld duration_ns=%lld\n",
++           (long long)measure_start, (long long)(os_time_get_nano() - measure_start));
++   vn_measure.flushes++;
+ }
+ 
+ static VkPresentInfoKHR *
+@@ -811,9 +819,13 @@ vn_wsi_present_thread(void *data)
+ 
+       queue->async_present.pending = false;
+ 
++      int64_t measure_start = os_time_get_nano();
+       queue->async_present.result =
+          wsi_common_queue_present(queue_vk->base.device->physical->wsi_device,
+                                   queue_vk, queue->async_present.info);
++      fprintf(stderr, "ASL_TIMING venus_present start_ns=%lld duration_ns=%lld result=%d\n",
++              (long long)measure_start, (long long)(os_time_get_nano() - measure_start),
++              queue->async_present.result);
+ 
+       vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/true);
+       simple_mtx_unlock(&queue->async_present.queue_mutex);
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -3286,6 +3286,7 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+    struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
+    bool timestamped = false;
+    bool queue_dispatched = false;
++   int64_t measure_start = os_time_get_nano(), measure_copy_start = 0, measure_copy = 0;
+ 
+    MESA_TRACE_FUNC_FLOW(&chain->images[image_index].wayland_buffer.flow);
+ 
+@@ -3314,9 +3315,11 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY) {
+       struct wsi_wl_image *image = &chain->images[image_index];
++      measure_copy_start = os_time_get_nano();
+       wsi_image_invalidate_cpu_map(&chain->base, &image->base);
+       memcpy(image->shm_ptr, image->base.cpu_map,
+              image->base.row_pitches[0] * chain->extent.height);
++      measure_copy = os_time_get_nano() - measure_copy_start;
+    }
+ 
+    VkResult ret = wsi_wl_swapchain_update_colorspace(chain);
+@@ -3515,6 +3518,11 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    memset(&chain->timing_request, 0, sizeof(chain->timing_request));
+ 
++   fprintf(stderr, "ASL_TIMING wayland_present chain=%p image=%u size=%ux%u"
++           " start_ns=%lld duration_ns=%lld copy_start_ns=%lld copy_ns=%lld\n",
++           (void *)chain, image_index, chain->extent.width, chain->extent.height,
++           (long long)measure_start, (long long)(os_time_get_nano() - measure_start),
++           (long long)measure_copy_start, (long long)measure_copy);
+    return VK_SUCCESS;
+ }
+ 
