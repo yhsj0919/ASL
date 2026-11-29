@@ -21,7 +21,7 @@ diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
  
     vn_wsi_chains_lock(dev, queue->async_present.info, /*all=*/false);
     if (can_unlock_queue)
-@@ -537,8 +541,12 @@ vn_wsi_flush(VkQueue queue_handle)
+@@ -537,8 +541,11 @@ vn_wsi_flush(VkQueue queue_handle)
     /* Being able to acquire the lock ensures async present queue access
      * has completed.
      */
@@ -30,11 +30,10 @@ diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
     simple_mtx_unlock(&queue->async_present.queue_mutex);
 +   fprintf(stderr, "ASL_TIMING flush start_ns=%lld duration_ns=%lld\n",
 +           (long long)measure_start, (long long)(os_time_get_nano() - measure_start));
-+   vn_measure.flushes++;
  }
  
  static VkPresentInfoKHR *
-@@ -811,9 +819,13 @@ vn_wsi_present_thread(void *data)
+@@ -811,9 +818,13 @@ vn_wsi_present_thread(void *data)
  
        queue->async_present.pending = false;
  
