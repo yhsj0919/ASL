@@ -1,0 +1,22 @@
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -479,12 +479,17 @@
+       queue->async_present.info->swapchainCount == 1;
+    if (can_unlock_queue)
+       simple_mtx_unlock(&queue->async_present.queue_mutex);
+-   vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);
++   /* An acquire can wait for Wayland to release an older buffer while
++    * holding the swapchain lock. Let this software present commit first. */
++   const bool unlock_chain = !can_unlock_queue || !dev->physical_device->wsi_device.sw;
++   if (unlock_chain)
++      vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);
+ 
+    result = vn_WaitForFences(dev_handle, 1, &queue->async_present.fence, true,
+                              UINT64_MAX);
+ 
+-   vn_wsi_chains_lock(dev, queue->async_present.info, /*all=*/false);
++   if (unlock_chain)
++      vn_wsi_chains_lock(dev, queue->async_present.info, /*all=*/false);
+    if (can_unlock_queue)
+       simple_mtx_lock(&queue->async_present.queue_mutex);
+ 

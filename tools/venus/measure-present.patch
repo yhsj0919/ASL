@@ -1,26 +1,35 @@
-diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
 --- a/src/virtio/vulkan/vn_wsi.c
 +++ b/src/virtio/vulkan/vn_wsi.c
-@@ -329,5 +329,6 @@ vn_wsi_memory_type_index(const struct vn_device *dev,
+@@ -333,6 +333,7 @@
        return alloc_info->memoryTypeIndex;
  
     const uint32_t readback_type = u_bit_scan(&compatible_types);
 +   fprintf(stderr, "ASL_TIMING cached_readback_type=%u\n", readback_type);
     return readback_type;
  }
-@@ -479,8 +480,11 @@ vn_wsi_fence_wait(VkQueue queue_handle)
-       simple_mtx_unlock(&queue->async_present.queue_mutex);
-    vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);
+ 
+@@ -485,13 +486,19 @@
+    if (unlock_chain)
+       vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);
  
 +   int64_t measure_start = os_time_get_nano();
     result = vn_WaitForFences(dev_handle, 1, &queue->async_present.fence, true,
                               UINT64_MAX);
+-
 +   fprintf(stderr, "ASL_TIMING fence start_ns=%lld duration_ns=%lld result=%d\n",
 +           (long long)measure_start, (long long)(os_time_get_nano() - measure_start), result);
- 
-    vn_wsi_chains_lock(dev, queue->async_present.info, /*all=*/false);
++
++   measure_start = os_time_get_nano();
+    if (unlock_chain)
+       vn_wsi_chains_lock(dev, queue->async_present.info, /*all=*/false);
     if (can_unlock_queue)
-@@ -537,8 +541,11 @@ vn_wsi_flush(VkQueue queue_handle)
+       simple_mtx_lock(&queue->async_present.queue_mutex);
++   fprintf(stderr, "ASL_TIMING present_relock start_ns=%lld duration_ns=%lld\n",
++           (long long)measure_start, (long long)(os_time_get_nano() - measure_start));
+ 
+    if (result != VK_SUCCESS)
+       return result;
+@@ -544,8 +551,11 @@
     /* Being able to acquire the lock ensures async present queue access
      * has completed.
      */
@@ -32,7 +41,7 @@ diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
  }
  
  static VkPresentInfoKHR *
-@@ -811,9 +818,13 @@ vn_wsi_present_thread(void *data)
+@@ -818,9 +828,13 @@
  
        queue->async_present.pending = false;
  
@@ -46,10 +55,39 @@ diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
  
        vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/true);
        simple_mtx_unlock(&queue->async_present.queue_mutex);
-diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2467,9 +2467,12 @@
+             continue;
+       } else {
+          MESA_TRACE_SCOPE("throttle");
++         const int64_t start_ns = os_time_get_nano();
+          results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
+                                          1, &swapchain->fences[image_index],
+                                          true, ~0ull);
++         fprintf(stderr, "ASL_TIMING image_reuse_fence start_ns=%lld duration_ns=%lld result=%d\n",
++                 (long long)start_ns, (long long)(os_time_get_nano() - start_ns), results[i]);
+          if (results[i] != VK_SUCCESS)
+             continue;
+ 
+@@ -2888,8 +2891,12 @@
+       }
+ 
+       if (wsi->sw) {
+-         wsi->WaitForFences(vk_device_to_handle(dev),
+-                            1, &swapchain->fences[image_index], true, ~0ull);
++         const int64_t start_ns = os_time_get_nano();
++         const VkResult wait_result =
++            wsi->WaitForFences(vk_device_to_handle(dev),
++                               1, &swapchain->fences[image_index], true, ~0ull);
++         fprintf(stderr, "ASL_TIMING readback_fence start_ns=%lld duration_ns=%lld result=%d\n",
++                 (long long)start_ns, (long long)(os_time_get_nano() - start_ns), wait_result);
+       }
+ 
+       const VkPresentRegionKHR *region = NULL;
 --- a/src/vulkan/wsi/wsi_common_wayland.c
 +++ b/src/vulkan/wsi/wsi_common_wayland.c
-@@ -3286,6 +3286,7 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+@@ -3286,6 +3286,7 @@
     struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
     bool timestamped = false;
     bool queue_dispatched = false;
@@ -57,7 +95,7 @@ diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_way
  
     MESA_TRACE_FUNC_FLOW(&chain->images[image_index].wayland_buffer.flow);
  
-@@ -3314,9 +3315,11 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+@@ -3314,9 +3315,11 @@
  
     if (chain->buffer_type == WSI_WL_BUFFER_SHM_MEMCPY) {
        struct wsi_wl_image *image = &chain->images[image_index];
@@ -69,7 +107,7 @@ diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_way
     }
  
     VkResult ret = wsi_wl_swapchain_update_colorspace(chain);
-@@ -3515,6 +3518,11 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+@@ -3515,6 +3518,11 @@
  
     memset(&chain->timing_request, 0, sizeof(chain->timing_request));
  
