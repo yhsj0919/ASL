@@ -46,6 +46,7 @@ git clone -q --depth 1 -b mesa-26.2.5 https://gitlab.freedesktop.org/mesa/mesa.g
 git -C mesa apply /venus/mesa-wsi-cached-types.patch
 if [ "$ASL_VENUS_TIMING" = 1 ]; then
   git -C mesa apply /venus/measure-present.patch
+  git -C mesa apply /venus/measure-acquire-locks.patch
 fi
 meson setup venus-build mesa --cross-file /tmp/arm64.ini --prefix=/usr --libdir=lib \
   --buildtype=release -Db_ndebug=true \
