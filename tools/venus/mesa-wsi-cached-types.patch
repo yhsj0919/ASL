@@ -3,7 +3,8 @@
 @@ -117,7 +117,7 @@
      */
     VkMemoryPropertyFlags renderer_memory_flags[VK_MAX_MEMORY_TYPES];
-    /* A hidden cached type for the CPU copy of WSI images, or -1. */
+-   /* A hidden cached type for the CPU copy of WSI images, or -1. */
++   /* Cached readback memory types hidden from guest allocations. */
 -   int wsi_readback_memory_type;
 +   uint32_t wsi_readback_memory_types;
  
