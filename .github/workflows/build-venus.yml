@@ -12,7 +12,6 @@ on:
         default: false
   push:
     branches: [codex/venus-timing]
-    paths: ['tools/venus/**', '.github/workflows/build-venus.yml']
 permissions:
   contents: read
 jobs:
@@ -36,4 +35,3 @@ jobs:
           path: |
             venus-work/venus.tzst
             venus-work/venus.tzst.sha256
-
