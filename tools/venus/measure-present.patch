@@ -1,14 +1,13 @@
 diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
 --- a/src/virtio/vulkan/vn_wsi.c
 +++ b/src/virtio/vulkan/vn_wsi.c
-@@ -331,6 +331,7 @@ vn_wsi_memory_type_index(const struct vn_device *dev,
-        !(type_bits & BITFIELD_BIT(readback_type)))
+@@ -329,5 +329,6 @@ vn_wsi_memory_type_index(const struct vn_device *dev,
        return alloc_info->memoryTypeIndex;
  
-+   fprintf(stderr, "MEASURE vn: WSI readback buffer in memory type %d\n", readback_type);
+    const uint32_t readback_type = u_bit_scan(&compatible_types);
++   fprintf(stderr, "ASL_TIMING cached_readback_type=%u\n", readback_type);
     return readback_type;
  }
- 
 @@ -479,8 +480,11 @@ vn_wsi_fence_wait(VkQueue queue_handle)
        simple_mtx_unlock(&queue->async_present.queue_mutex);
     vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);

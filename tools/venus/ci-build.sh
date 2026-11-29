@@ -43,6 +43,7 @@ endian = '"'"'little'"'"'
 EOC
 git clone -q --depth 1 -b mesa-26.2.5 https://gitlab.freedesktop.org/mesa/mesa.git
 (cd mesa && git apply /venus/mesa-venus-vtest.patch)
+git -C mesa apply /venus/mesa-wsi-cached-types.patch
 if [ "$ASL_VENUS_TIMING" = 1 ]; then
   git -C mesa apply /venus/measure-present.patch
 fi
