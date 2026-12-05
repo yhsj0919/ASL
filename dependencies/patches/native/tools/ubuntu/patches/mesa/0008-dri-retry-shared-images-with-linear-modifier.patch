@@ -1,0 +1,21 @@
+dri: retry shared image allocation with an explicit linear modifier
+
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -1020,6 +1020,16 @@
+    else
+       img->texture =
+          screen->base.screen->resource_create(screen->base.screen, &templ);
++
++   /* Some Vulkan drivers require an explicit modifier for exportable buffers. */
++   struct pipe_screen *pipe = screen->base.screen;
++   if (!img->texture && !modifiers && (templ.bind & PIPE_BIND_SHARED) &&
++       pipe->resource_create_with_modifiers) {
++      const uint64_t linear = DRM_FORMAT_MOD_LINEAR;
++      img->texture = pipe->resource_create_with_modifiers(pipe, &templ,
++                                                          &linear, 1);
++   }
++
+    if (!img->texture) {
+       FREE(img);
+       return NULL;

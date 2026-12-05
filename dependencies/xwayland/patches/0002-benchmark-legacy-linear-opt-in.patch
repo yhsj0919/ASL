@@ -1,0 +1,14 @@
+--- a/hw/xwayland/xwayland-shm.c
++++ b/hw/xwayland/xwayland-shm.c
+@@ -342,7 +342,10 @@
+     uint32_t format;
+ 
+     if (count != 1 || !width || !height || bpp != 32 ||
+-        (depth != 24 && depth != 32) || modifier != DRM_FORMAT_MOD_LINEAR ||
++        (depth != 24 && depth != 32) ||
++        (modifier != DRM_FORMAT_MOD_LINEAR &&
++         !(modifier == DRM_FORMAT_MOD_INVALID &&
++           getenv("ASL_XWAYLAND_TEST_LEGACY_LINEAR"))) ||
+         offsets[0] != 0 || strides[0] < width * 4u ||
+         strides[0] > INT32_MAX)
+         return NULL;

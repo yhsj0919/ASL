@@ -1,0 +1,15 @@
+egl: retain accelerated Wayland Kopper without a DRM render node
+
+Keep the accelerated Zink screen on the Vulkan WSI path.
+
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -816,7 +816,7 @@
+    int render_fd;
+ 
+    /* The software loader can host a hardware-accelerated pipe screen. */
+-   if (software && dri2_dpy->fd_render_gpu < 0 &&
++   if ((software || dri2_dpy->kopper) && dri2_dpy->fd_render_gpu < 0 &&
+        dri2_dpy->dri_screen_render_gpu->base.screen->caps.accelerated) {
+       disp->Device = &_eglDrmlessAcceleratedDevice;
+       return EGL_TRUE;

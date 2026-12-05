@@ -1,0 +1,15 @@
+if [[ -r /etc/os-release ]]; then
+    . /etc/os-release
+fi
+
+printf '\n\033[1;36mASL | Ubuntu terminal\033[0m\n\n'
+printf '  %-15s %s\n' \
+    "Distribution" "${PRETTY_NAME:-Ubuntu}" \
+    "Kernel" "$(uname -sr)" \
+    "Architecture" "$(uname -m)" \
+    "Device" "$ASL_HOST_DEVICE" \
+    "Host OS" "$ASL_HOST_ANDROID" \
+    "Host CPU" "$ASL_HOST_CPU" \
+    "Host memory" "$ASL_HOST_MEMORY" \
+    "Host GPU (GLES)" "$ASL_HOST_GPU"
+printf '\n'

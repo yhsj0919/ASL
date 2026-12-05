@@ -1,0 +1,115 @@
+--- a/dependencies/runtime/codec/venc_server.cpp
++++ b/dependencies/runtime/codec/venc_server.cpp
+@@ -1,3 +1,9 @@
++#include <list>
++#include <memory>
++#define VK_USE_PLATFORM_ANDROID_KHR
++#include <vulkan/vulkan.h>
++#include <media/NdkImageReader.h>
++#include <android/hardware_buffer.h>
+ #include <android/log.h>
+ #include <android/trace.h>
+ #include <dlfcn.h>
+@@ -56,6 +62,7 @@ constexpr unsigned long kDmaBufIoctlSync = _IOW('b', 0, DmaBufSync);
+ constexpr uint64_t kDmaBufSyncWrite = 2, kDmaBufSyncStart = 0, kDmaBufSyncEnd = 4;
+ constexpr int32_t kColorFormatYuv420Planar = 19;
+ 
++#include "ahb_nv12_gpu.h"
+ class Decoder {
+ public:
+     ~Decoder() { release(); }
+@@ -67,6 +74,11 @@ public:
+             AMediaCodec_delete(codec_);
+             codec_ = nullptr;
+         }
++        if (probe_reader_) {
++            AImageReader_delete(probe_reader_);
++            probe_reader_ = nullptr;
++            probe_window_ = nullptr;
++        }
+         if (bitstream_) munmap((void *)bitstream_, bitstream_size_);
+         bitstream_ = nullptr;
+         for (auto &c : captures_) drop(c);
+@@ -88,6 +100,12 @@ public:
+         }
+         bitstream_ = (const uint8_t *)p;
+         config_ = c;
++        ANativeWindow *out_window = nullptr;
++        const auto reader_status = AImageReader_newWithUsage(c.width, c.height, AIMAGE_FORMAT_PRIVATE,
++            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4, &probe_reader_);
++        if (reader_status == AMEDIA_OK) AImageReader_getWindow(probe_reader_, &out_window);
++        LOG("ASL Surface QA reader=%d window=%d", reader_status, out_window != nullptr);
++        probe_window_ = out_window;
+         codec_ = create(c, true);
+         if (!codec_) codec_ = create(c, false);
+         if (!codec_) {
+@@ -216,6 +234,13 @@ public:
+                 return event;
+             }
+             pending_output_ = -1;
++            if (probe_window_ && info.size > 0) {
++                if (receive_surface(out, info, captures_[capture]))
++                    event.flags |= VDEC_EVENT_FRAME;
++                else
++                    event.status = -1;
++                return event;
++            }
+             if (info.size > 0) {
+                 size_t size = 0;
+                 ATrace_beginSection("ASL decode output copy");
+@@ -322,7 +347,7 @@ private:
+             AMediaFormat_setInt32(f, "priority", 0);
+             AMediaFormat_setFloat(f, "operating-rate", 120.0f);
+         }
+-        media_status_t s = AMediaCodec_configure(codec, f, nullptr, nullptr, 0);
++        media_status_t s = AMediaCodec_configure(codec, f, probe_window_, nullptr, 0);
+         AMediaFormat_delete(f);
+         if (s == AMEDIA_OK) s = AMediaCodec_start(codec);
+         if (s != AMEDIA_OK) {
+@@ -354,6 +379,37 @@ private:
+         return result == 0;
+     }
+ 
++    bool receive_surface(ssize_t index, const AMediaCodecBufferInfo &info, const Capture &capture) {
++        if (AMediaCodec_releaseOutputBuffer(codec_, (size_t)index, true) != AMEDIA_OK)
++            return false;
++        AImage *image = nullptr;
++        for (int i=0; i<100 && !image; ++i) {
++            AImageReader_acquireNextImage(probe_reader_, &image);
++            if (!image) usleep(200);
++        }
++        if (!image) return false;
++        const bool copied = copy_image(image, info.presentationTimeUs, capture);
++        AImage_delete(image);
++        return copied;
++    }
++
++    GpuNv12 gpu_;
++    bool copy_image(AImage *image, int64_t token, const Capture &cap) {
++        AHardwareBuffer *buffer=nullptr;
++        int64_t timestamp=0;
++        AImageCropRect crop{};
++        if(AImage_getHardwareBuffer(image,&buffer)!=AMEDIA_OK ||
++           AImage_getTimestamp(image,&timestamp)!=AMEDIA_OK || timestamp/1000!=token ||
++           AImage_getCropRect(image,&crop)!=AMEDIA_OK || crop.left || crop.top ||
++           crop.right<=0 || crop.bottom<=0) return false;
++        const auto gpu_start=std::chrono::steady_clock::now();
++        const bool ok=gpu_.write(buffer,cap.fd,crop.right,crop.bottom,config_.stride,config_.rows);
++        if(ok) LOG("NV12 GPU transfer token=%lld ms=%.3f",(long long)token,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-gpu_start).count());
++        if(token==1 || !ok) LOG("NV12 GPU frame %lld: %d, crop %dx%d stride %u rows %u",
++          (long long)token,ok,crop.right,crop.bottom,config_.stride,config_.rows);
++        return ok;
++    }
++
+     bool copy(const uint8_t *src, size_t size, const Capture &cap) {
+         size_t luma = (size_t)src_stride_ * src_rows_;
+         size_t chroma = src_planar_ ? 2 * (size_t)(src_stride_ / 2) * (src_rows_ / 2) : (size_t)src_stride_ * (src_rows_ / 2);
+@@ -384,6 +440,8 @@ private:
+         return sync_capture(cap.fd, sync);
+     }
+ 
++    AImageReader *probe_reader_ = nullptr;
++    ANativeWindow *probe_window_ = nullptr;
+     AMediaCodec *codec_ = nullptr;
+     vdec_config config_ = {};
+     const uint8_t *bitstream_ = nullptr;

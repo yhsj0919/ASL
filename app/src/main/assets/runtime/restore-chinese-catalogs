@@ -1,0 +1,30 @@
+set -e -o pipefail
+for list in /var/lib/dpkg/info/*.list; do
+    mapfile -t catalogs < <(grep -E '^/usr/share/locale/zh[^/]*/LC_MESSAGES/[^/]+[.]mo$' "$list")
+    missing=()
+    for catalog in "${catalogs[@]}"; do
+        if [ ! -f "$catalog" ]; then
+            missing+=(".${catalog}")
+        fi
+    done
+    if [ "${#missing[@]}" -eq 0 ]; then continue; fi
+    package=${list##*/}
+    package=${package%.list}
+    version=$(dpkg-query -W -f='${Version}' "$package")
+    architecture=$(dpkg-query -W -f='${Architecture}' "$package")
+    archive="/var/cache/apt/archives/${package%%:*}_${version//:/%3a}_${architecture}.deb"
+    if [ -f "$archive" ]; then
+        for entry in "${missing[@]}"; do
+            catalog=${entry#.}
+            mkdir -p "${catalog%/*}"
+            pending=$(mktemp "${catalog}.XXXXXX")
+            if dpkg-deb --fsys-tarfile "$archive" | tar -xO -- "$entry" > "$pending"; then
+                chmod 644 "$pending"
+                mv -f "$pending" "$catalog"
+            else
+                rm -f "$pending"
+                exit 1
+            fi
+        done
+    fi
+done

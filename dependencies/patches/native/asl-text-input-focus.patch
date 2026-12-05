@@ -1,0 +1,29 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -3762,6 +3762,14 @@
+     wl_fixed_t fx = wl_fixed_from_double(g_ptr_x - tx), fy = wl_fixed_from_double(g_ptr_y - ty);
+     uint32_t t = now_ms();
+ 
++    if (button && pressed && !(k && k->is_lock)) {
++        struct surface *clicked = toplevel_at(g_ptr_x, g_ptr_y);
++        if (clicked) {
++            g_ime_click = clicked;
++            keyboard_focus(clicked->resource);
++        }
++        droiddeck_text_input_refocus();
++    }
+     pointer_focus(target->resource, fx, fy);
+     int rel_consumed = send_relative_motion(client, dx, dy);
+     if (!(k && k->is_lock) && !(relative && rel_consumed) && (!relative || dx != 0 || dy != 0))
+@@ -3772,11 +3780,6 @@
+                                    pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+         if (wl_resource_get_version(sp->ptr) >= WL_POINTER_FRAME_SINCE_VERSION)
+             wl_pointer_send_frame(sp->ptr);
+-    }
+-    if (button && pressed && !(k && k->is_lock)) {
+-        struct surface *clicked = toplevel_at(g_ptr_x, g_ptr_y);
+-        if (clicked) g_ime_click = clicked;
+-        droiddeck_text_input_refocus();
+     }
+     wl_display_flush_clients(g_display);
+ }

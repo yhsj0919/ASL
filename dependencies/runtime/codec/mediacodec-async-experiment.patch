@@ -1,0 +1,222 @@
+--- a/dependencies/runtime/codec/venc_server.cpp
++++ b/dependencies/runtime/codec/venc_server.cpp
+@@ -1,4 +1,6 @@
+ #include <android/log.h>
++#include <android/trace.h>
++#include <cstdio>
+ #include <dlfcn.h>
+ #include <jni.h>
+ #include <media/NdkMediaCodec.h>
+@@ -15,6 +17,9 @@
+ #include <chrono>
+ #include <cerrno>
+ #include <cstring>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -61,6 +66,7 @@
+     void release() {
+         pending_output_ = -1;
+         if (codec_) {
++            stop_callbacks(codec_);
+             AMediaCodec_stop(codec_);
+             AMediaCodec_delete(codec_);
+             codec_ = nullptr;
+@@ -108,6 +114,7 @@
+         if (get_name && get_name(codec_, &name) != AMEDIA_OK) name = nullptr;
+         LOG("decoding %s %ux%u with %s", c.codec == VENC_HEVC ? "HEVC" : "H.264", c.width, c.height,
+             name ? name : "MediaCodec");
++        LOG("decoder delivery mode: %s", async_ ? "async" : "sync");
+         if (name && release_name) release_name(codec_, name);
+         return true;
+     }
+@@ -136,7 +143,7 @@
+         if (!codec_ || eos_ || p.input >= config_.bitstreams || !p.bytes || p.bytes > config_.bitstream_size)
+             return -1;
+         // Let the client drain ready output before retrying a full input queue.
+-        ssize_t in = AMediaCodec_dequeueInputBuffer(codec_, 0);
++        ssize_t in = take_input(0);
+         if (in == AMEDIACODEC_INFO_TRY_AGAIN_LATER) return 1;
+         if (in < 0) return -1;
+         size_t capacity = 0;
+@@ -152,7 +159,7 @@
+     int drain() {
+         if (!codec_) return -1;
+         if (eos_) return 0;
+-        ssize_t in = AMediaCodec_dequeueInputBuffer(codec_, 20000);
++        ssize_t in = take_input(20000);
+         if (in == AMEDIACODEC_INFO_TRY_AGAIN_LATER) return 1;
+         if (in < 0 || AMediaCodec_queueInputBuffer(codec_, (size_t)in, 0, 0, 0,
+                                                   AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != AMEDIA_OK)
+@@ -162,7 +169,12 @@
+     }
+ 
+     int flush() {
+-        if (!codec_ || AMediaCodec_flush(codec_) != AMEDIA_OK) return -1;
++        if (!codec_) return -1;
++        if (async_) {
++            stop_callbacks(codec_);
++            if (AMediaCodec_flush(codec_) != AMEDIA_OK || !set_callbacks(codec_) ||
++                AMediaCodec_start(codec_) != AMEDIA_OK) return -1;
++        } else if (AMediaCodec_flush(codec_) != AMEDIA_OK) return -1;
+         pending_output_ = -1;
+         eos_ = false;
+         shown_ = false;
+@@ -179,7 +191,7 @@
+             if (out >= 0)
+                 info = pending_info_;
+             else
+-                out = AMediaCodec_dequeueOutputBuffer(codec_, &info, 20000);
++                out = take_output(info, 20000);
+             if (out == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                 read_format();
+                 continue;
+@@ -233,7 +245,7 @@
+             p.bytes == 0 || p.bytes > config_.bitstream_size)
+             return false;
+         auto start = std::chrono::steady_clock::now();
+-        ssize_t in = AMediaCodec_dequeueInputBuffer(codec_, 20000);
++        ssize_t in = take_input(20000);
+         if (in < 0) return false;
+         size_t capacity = 0;
+         uint8_t *dst = AMediaCodec_getInputBuffer(codec_, (size_t)in, &capacity);
+@@ -248,7 +260,7 @@
+         auto wait = std::chrono::milliseconds(shown_ ? 25 : 250);
+         while (std::chrono::steady_clock::now() - start < wait) {
+             AMediaCodecBufferInfo info;
+-            ssize_t o = AMediaCodec_dequeueOutputBuffer(codec_, &info, 2000);
++            ssize_t o = take_output(info, 2000);
+             if (o == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                 read_format();
+                 continue;
+@@ -266,6 +278,99 @@
+     }
+ 
+ private:
++    struct OutputReady {
++        ssize_t index;
++        AMediaCodecBufferInfo info;
++    };
++
++    static void input_ready(AMediaCodec *codec, void *userdata, int32_t index) {
++        auto &self = *static_cast<Decoder *>(userdata);
++        std::lock_guard lock(self.ready_mutex_);
++        if (self.callback_codec_ != codec) return;
++        self.ready_inputs_.push_back(index);
++        self.ready_cv_.notify_all();
++    }
++
++    static void output_ready(AMediaCodec *codec, void *userdata, int32_t index,
++                             AMediaCodecBufferInfo *info) {
++        auto &self = *static_cast<Decoder *>(userdata);
++        std::lock_guard lock(self.ready_mutex_);
++        if (self.callback_codec_ != codec) return;
++        self.ready_outputs_.push_back({index, *info});
++        self.ready_cv_.notify_all();
++    }
++
++    static void format_ready(AMediaCodec *codec, void *userdata, AMediaFormat *) {
++        auto &self = *static_cast<Decoder *>(userdata);
++        std::lock_guard lock(self.ready_mutex_);
++        if (self.callback_codec_ != codec) return;
++        self.ready_outputs_.push_back({AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED, {}});
++        self.ready_cv_.notify_all();
++    }
++
++    static void codec_error(AMediaCodec *codec, void *userdata, media_status_t, int32_t, const char *) {
++        auto &self = *static_cast<Decoder *>(userdata);
++        std::lock_guard lock(self.ready_mutex_);
++        if (self.callback_codec_ != codec) return;
++        self.callback_error_ = true;
++        self.ready_cv_.notify_all();
++    }
++
++    bool set_callbacks(AMediaCodec *codec) {
++        {
++            std::lock_guard lock(ready_mutex_);
++            callback_codec_ = codec;
++            callback_error_ = false;
++        }
++        AMediaCodecOnAsyncNotifyCallback callbacks{input_ready, output_ready, format_ready, codec_error};
++        if (AMediaCodec_setAsyncNotifyCallback(codec, callbacks, this) == AMEDIA_OK) return true;
++        stop_callbacks(codec);
++        return false;
++    }
++
++    void stop_callbacks(AMediaCodec *codec) {
++        {
++            std::lock_guard lock(ready_mutex_);
++            if (callback_codec_ != codec) return;
++            callback_codec_ = nullptr;
++            ready_inputs_.clear();
++            ready_outputs_.clear();
++        }
++        AMediaCodec_setAsyncNotifyCallback(codec, {}, nullptr);
++    }
++
++    ssize_t take_input(int64_t timeout_us) {
++        if (!async_) return AMediaCodec_dequeueInputBuffer(codec_, timeout_us);
++        std::unique_lock lock(ready_mutex_);
++        if (!ready_cv_.wait_for(lock, std::chrono::microseconds(timeout_us),
++                                [&] { return callback_error_ || !ready_inputs_.empty(); }))
++            return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
++        if (callback_error_) return AMEDIA_ERROR_UNKNOWN;
++        const auto index = ready_inputs_.front();
++        ready_inputs_.pop_front();
++        return index;
++    }
++
++    ssize_t take_output(AMediaCodecBufferInfo &info, int64_t timeout_us) {
++        if (!async_) return AMediaCodec_dequeueOutputBuffer(codec_, &info, timeout_us);
++        std::unique_lock lock(ready_mutex_);
++        if (!ready_cv_.wait_for(lock, std::chrono::microseconds(timeout_us),
++                                [&] { return callback_error_ || !ready_outputs_.empty(); }))
++            return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
++        if (callback_error_) return AMEDIA_ERROR_UNKNOWN;
++        const auto ready = ready_outputs_.front();
++        ready_outputs_.pop_front();
++        info = ready.info;
++        if (ready.index >= 0 && ATrace_isEnabled()) {
++            char label[96];
++            snprintf(label, sizeof(label), "ASLAsyncTake presentationTimeUs =%lld",
++                     static_cast<long long>(info.presentationTimeUs));
++            ATrace_beginSection(label);
++            ATrace_endSection();
++        }
++        return ready.index;
++    }
++
+     struct Capture {
+         int fd = -1;
+         uint8_t *data = nullptr;
+@@ -297,8 +402,12 @@
+         }
+         media_status_t s = AMediaCodec_configure(codec, f, nullptr, nullptr, 0);
+         AMediaFormat_delete(f);
+-        if (s == AMEDIA_OK) s = AMediaCodec_start(codec);
++        if (s == AMEDIA_OK) {
++            async_ = set_callbacks(codec);
++            s = AMediaCodec_start(codec);
++        }
+         if (s != AMEDIA_OK) {
++            stop_callbacks(codec);
+             AMediaCodec_delete(codec);
+             return nullptr;
+         }
+@@ -351,6 +460,13 @@
+     }
+ 
+     AMediaCodec *codec_ = nullptr;
++    AMediaCodec *callback_codec_ = nullptr;
++    std::mutex ready_mutex_;
++    std::condition_variable ready_cv_;
++    std::deque<int32_t> ready_inputs_;
++    std::deque<OutputReady> ready_outputs_;
++    bool async_ = false;
++    bool callback_error_ = false;
+     vdec_config config_ = {};
+     const uint8_t *bitstream_ = nullptr;
+     size_t bitstream_size_ = 0;

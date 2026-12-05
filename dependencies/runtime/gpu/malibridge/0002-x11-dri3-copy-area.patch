@@ -1,0 +1,403 @@
+diff --git a/client/wsi.c b/client/wsi.c
+--- a/client/wsi.c
++++ b/client/wsi.c
+@@ -1216,6 +1216,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkCreateSwapchainKHR(VkDevice device, cons
+         break;
+     case VKB_SURF_XCB:
+         sc->backend = &vkb_wsi_x11_backend;
++        /* ASL's software Xwayland finishes the source read in the checked CopyArea. */
++        if (getenv("ASL_X11_LINEAR_DRI3") &&
++            (sc->info.imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
++             sc->info.imageFormat == VK_FORMAT_B8G8R8A8_SRGB)) {
++            r = swapchain_build(sc, 1);
++            if (r == VK_SUCCESS) break;
++            swapchain_teardown(sc);
++        }
+         sc->copy_present = 1;
+         r = swapchain_build(sc, 0);
+         break;
+@@ -1593,6 +1601,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkb_ep_vkQueuePresentKHR(VkQueue queue, const VkP
+         if (r >= 0 && dump_on()) dump_frame(sc, index);
+         if (r >= 0) {
+             r = sc->backend->present(sc, index, regions && i < regions->swapchainCount ? &regions->pRegions[i] : NULL);
++            if (sc->backend == &vkb_wsi_x11_backend) {
++                pthread_mutex_lock(&sc->lock);
++                sc->images[index].busy = 0;
++                pthread_mutex_unlock(&sc->lock);
++            }
+             sc->presents++;
+             /* a copy present (X11, wl_shm), headless: shown when handed over */
+             if (r >= 0) vkb_wsi_pw_committed(sc, pid, 0);
+diff --git a/client/wsi_x11.c b/client/wsi_x11.c
+--- a/client/wsi_x11.c
++++ b/client/wsi_x11.c
+@@ -1,125 +1,183 @@
+-/* SPDX-License-Identifier: GPL-3.0-or-later
+- * Copyright (C) 2026 ASEbrahim and MaliBridge contributors
+- *
+- * X11 presentation, software path: the frame is read back and drawn with PutImage. Used only
+- * when nothing better exists - under gamescope its WSI layer turns X11 swapchains into Wayland
+- * ones before they reach this driver. libxcb (and libX11-xcb for Xlib surfaces) is opened at
+- * run time.
+- */
+-#define _GNU_SOURCE
+-#include "wsi.h"
+-
+-#include <dlfcn.h>
+-#include <string.h>
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ * Copyright (C) 2026 ASEbrahim and MaliBridge contributors
++ *
++ * X11 presentation, software path: the frame is read back and drawn with PutImage. Used only
++ * when nothing better exists - under gamescope its WSI layer turns X11 swapchains into Wayland
++ * ones before they reach this driver. libxcb (and libX11-xcb for Xlib surfaces) is opened at
++ * run time.
++ */
++#define _GNU_SOURCE
++#include "wsi.h"
++
++#include <dlfcn.h>
++#include <string.h>
+ #include <xcb/xcb.h>
+-
+-static struct {
++#include <stdio.h>
++#include <unistd.h>
++
++static struct {
+     void *lib, *x11xcb;
+-    xcb_get_geometry_cookie_t (*get_geometry)(xcb_connection_t *, xcb_drawable_t);
+-    xcb_get_geometry_reply_t *(*get_geometry_reply)(xcb_connection_t *, xcb_get_geometry_cookie_t, xcb_generic_error_t **);
+-    xcb_void_cookie_t (*put_image)(xcb_connection_t *, uint8_t, xcb_drawable_t, xcb_gcontext_t, uint16_t, uint16_t, int16_t, int16_t,
+-                                   uint8_t, uint8_t, uint32_t, const uint8_t *);
+-    xcb_void_cookie_t (*create_gc)(xcb_connection_t *, xcb_gcontext_t, xcb_drawable_t, uint32_t, const void *);
+-    xcb_void_cookie_t (*free_gc)(xcb_connection_t *, xcb_gcontext_t);
+-    uint32_t (*generate_id)(xcb_connection_t *);
+-    uint32_t (*get_maximum_request_length)(xcb_connection_t *);
+-    int (*flush)(xcb_connection_t *);
+-    int (*connection_has_error)(xcb_connection_t *);
+-    xcb_connection_t *(*xlib_get_xcb)(void *);
+-} x;
+-
+-int vkb_xcb_load(void)
+-{
+-    static int state;
+-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+-    pthread_mutex_lock(&lock);
+-    if (!state) {
+-        state = -1;
+-        x.lib = dlopen("libxcb.so.1", RTLD_NOW | RTLD_LOCAL);
+-        if (x.lib) {
+-#define L(f, n) (*(void **)&x.f = dlsym(x.lib, n))
+-            int ok = 1;
+-            ok &= !!L(get_geometry, "xcb_get_geometry");
+-            ok &= !!L(get_geometry_reply, "xcb_get_geometry_reply");
++    xcb_void_cookie_t (*copy_area)(xcb_connection_t *, uint32_t, uint32_t, xcb_gcontext_t,
++                                    int16_t, int16_t, int16_t, int16_t, uint16_t, uint16_t);
++    xcb_void_cookie_t (*free_pixmap)(xcb_connection_t *, uint32_t);
++    xcb_generic_error_t *(*request_check)(xcb_connection_t *, xcb_void_cookie_t);
++    xcb_get_geometry_cookie_t (*get_geometry)(xcb_connection_t *, xcb_drawable_t);
++    xcb_get_geometry_reply_t *(*get_geometry_reply)(xcb_connection_t *, xcb_get_geometry_cookie_t, xcb_generic_error_t **);
++    xcb_void_cookie_t (*put_image)(xcb_connection_t *, uint8_t, xcb_drawable_t, xcb_gcontext_t, uint16_t, uint16_t, int16_t, int16_t,
++                                   uint8_t, uint8_t, uint32_t, const uint8_t *);
++    xcb_void_cookie_t (*create_gc)(xcb_connection_t *, xcb_gcontext_t, xcb_drawable_t, uint32_t, const void *);
++    xcb_void_cookie_t (*free_gc)(xcb_connection_t *, xcb_gcontext_t);
++    uint32_t (*generate_id)(xcb_connection_t *);
++    uint32_t (*get_maximum_request_length)(xcb_connection_t *);
++    int (*flush)(xcb_connection_t *);
++    int (*connection_has_error)(xcb_connection_t *);
++    xcb_connection_t *(*xlib_get_xcb)(void *);
++} x;
++
++int vkb_xcb_load(void)
++{
++    static int state;
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    pthread_mutex_lock(&lock);
++    if (!state) {
++        state = -1;
++        x.lib = dlopen("libxcb.so.1", RTLD_NOW | RTLD_LOCAL);
++        if (x.lib) {
++#define L(f, n) (*(void **)&x.f = dlsym(x.lib, n))
++            int ok = 1;
++            ok &= !!L(get_geometry, "xcb_get_geometry");
++            ok &= !!L(get_geometry_reply, "xcb_get_geometry_reply");
+             ok &= !!L(put_image, "xcb_put_image");
+-            ok &= !!L(create_gc, "xcb_create_gc");
+-            ok &= !!L(free_gc, "xcb_free_gc");
+-            ok &= !!L(generate_id, "xcb_generate_id");
+-            ok &= !!L(get_maximum_request_length, "xcb_get_maximum_request_length");
+-            ok &= !!L(flush, "xcb_flush");
+-            ok &= !!L(connection_has_error, "xcb_connection_has_error");
+-#undef L
+-            if (ok) state = 1;
++            L(request_check, "xcb_request_check");
++            L(copy_area, "xcb_copy_area_checked");
++            L(free_pixmap, "xcb_free_pixmap");
++            ok &= !!L(create_gc, "xcb_create_gc");
++            ok &= !!L(free_gc, "xcb_free_gc");
++            ok &= !!L(generate_id, "xcb_generate_id");
++            ok &= !!L(get_maximum_request_length, "xcb_get_maximum_request_length");
++            ok &= !!L(flush, "xcb_flush");
++            ok &= !!L(connection_has_error, "xcb_connection_has_error");
++#undef L
++            if (ok) state = 1;
++        }
++        x.x11xcb = dlopen("libX11-xcb.so.1", RTLD_NOW | RTLD_LOCAL);
++        if (x.x11xcb) *(void **)&x.xlib_get_xcb = dlsym(x.x11xcb, "XGetXCBConnection");
++        if (state < 0) VKB_WARN("no usable libxcb: X11 presentation unavailable");
++    }
++    pthread_mutex_unlock(&lock);
++    return state > 0;
++}
++
++void *vkb_xlib_to_xcb(void *dpy)
++{
++    if (!vkb_xcb_load() || !x.xlib_get_xcb) return NULL;
++    return x.xlib_get_xcb(dpy);
++}
++
++static int geometry(vkb_surface *s, uint32_t *w, uint32_t *h, uint8_t *depth)
++{
++    xcb_get_geometry_reply_t *g = x.get_geometry_reply(s->xcb_conn, x.get_geometry(s->xcb_conn, s->xcb_window), NULL);
++    if (!g) return 0;
++    *w = g->width;
++    *h = g->height;
++    if (depth) *depth = g->depth;
++    free(g);
++    return 1;
++}
++
++VkResult vkb_xcb_surface_extent(vkb_surface *s, VkExtent2D *e)
++{
++    uint32_t w, h;
++    if (!geometry(s, &w, &h, NULL)) return VK_ERROR_SURFACE_LOST_KHR;
++    e->width = w;
++    e->height = h;
++    return VK_SUCCESS;
++}
++
++typedef struct x11_state {
++    xcb_gcontext_t gc;
++    uint8_t depth;
++    uint8_t *swz;
++    uint32_t *pixmaps;
++} x11_state;
++
++static VkResult x11_init(vkb_swapchain *sc)
++{
++    vkb_surface *s = sc->surface;
++    x11_state *st = calloc(1, sizeof(*st));
++    if (!st) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    sc->bdata = st;
++    uint32_t w, h;
++    if (!geometry(s, &w, &h, &st->depth)) return VK_ERROR_SURFACE_LOST_KHR;
++    if (st->depth != 24 && st->depth != 32) {
++        VKB_ERR("X11: window depth %u is not supported by the software present path", st->depth);
++        return VK_ERROR_SURFACE_LOST_KHR;
++    }
++    if (sc->dmabuf) {
++        typedef struct { unsigned int sequence; } query_cookie;
++        typedef struct { uint8_t response_type, pad; uint16_t sequence; uint32_t length; uint8_t present; } query_reply;
++        query_cookie (*query)(xcb_connection_t *, uint16_t, const char *) = dlsym(x.lib, "xcb_query_extension");
++        query_reply *(*reply)(xcb_connection_t *, query_cookie, xcb_generic_error_t **) = dlsym(x.lib, "xcb_query_extension_reply");
++        if (!query || !reply) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        query_reply *extension = reply(s->xcb_conn, query(s->xcb_conn, 4, "DRI3"), NULL);
++        int present = extension && extension->present;
++        free(extension);
++        if (!present) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        void *lib = dlopen("libxcb-dri3.so.0", RTLD_NOW | RTLD_LOCAL);
++        typedef xcb_void_cookie_t (*import_fn)(xcb_connection_t *, uint32_t, uint32_t, uint8_t,
++            uint16_t, uint16_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
++            uint32_t, uint32_t, uint8_t, uint8_t, uint64_t, const int32_t *);
++        import_fn import = lib ? (import_fn)dlsym(lib, "xcb_dri3_pixmap_from_buffers_checked") : NULL;
++        int ok = import && x.request_check && x.free_pixmap && x.copy_area;
++        if (ok) {
++            st->pixmaps = calloc(sc->count, sizeof(*st->pixmaps));
++            ok = st->pixmaps != NULL;
++        }
++        for (uint32_t i = 0; ok && i < sc->count; ++i) {
++            const vkb_swap_image *image = &sc->images[i];
++            int32_t fd = dup(image->dmabuf_fd);
++            if (fd < 0) { ok = 0; break; }
++            uint32_t pixmap = x.generate_id(s->xcb_conn);
++            xcb_generic_error_t *error = x.request_check(s->xcb_conn, import(s->xcb_conn, pixmap,
++                s->xcb_window, 1, sc->info.imageExtent.width, sc->info.imageExtent.height,
++                image->stride, image->offset, 0, 0, 0, 0, 0, 0, st->depth, 32, image->modifier, &fd));
++            ok = !error && !x.connection_has_error(s->xcb_conn);
++            if (ok) st->pixmaps[i] = pixmap;
++            free(error);
+         }
+-        x.x11xcb = dlopen("libX11-xcb.so.1", RTLD_NOW | RTLD_LOCAL);
+-        if (x.x11xcb) *(void **)&x.xlib_get_xcb = dlsym(x.x11xcb, "XGetXCBConnection");
+-        if (state < 0) VKB_WARN("no usable libxcb: X11 presentation unavailable");
++        if (lib) dlclose(lib);
++        if (!ok) return VK_ERROR_FORMAT_NOT_SUPPORTED;
++        VKB_INFO("X11: imported %u DRI3 pixmaps", sc->count);
+     }
+-    pthread_mutex_unlock(&lock);
+-    return state > 0;
+-}
+-
+-void *vkb_xlib_to_xcb(void *dpy)
+-{
+-    if (!vkb_xcb_load() || !x.xlib_get_xcb) return NULL;
+-    return x.xlib_get_xcb(dpy);
+-}
+-
+-static int geometry(vkb_surface *s, uint32_t *w, uint32_t *h, uint8_t *depth)
+-{
+-    xcb_get_geometry_reply_t *g = x.get_geometry_reply(s->xcb_conn, x.get_geometry(s->xcb_conn, s->xcb_window), NULL);
+-    if (!g) return 0;
+-    *w = g->width;
+-    *h = g->height;
+-    if (depth) *depth = g->depth;
+-    free(g);
+-    return 1;
+-}
+-
+-VkResult vkb_xcb_surface_extent(vkb_surface *s, VkExtent2D *e)
+-{
+-    uint32_t w, h;
+-    if (!geometry(s, &w, &h, NULL)) return VK_ERROR_SURFACE_LOST_KHR;
+-    e->width = w;
+-    e->height = h;
+-    return VK_SUCCESS;
+-}
+-
+-typedef struct x11_state {
+-    xcb_gcontext_t gc;
+-    uint8_t depth;
+-    uint8_t *swz;
+-} x11_state;
+-
+-static VkResult x11_init(vkb_swapchain *sc)
+-{
+-    vkb_surface *s = sc->surface;
+-    x11_state *st = calloc(1, sizeof(*st));
+-    sc->bdata = st;
+-    uint32_t w, h;
+-    if (!geometry(s, &w, &h, &st->depth)) return VK_ERROR_SURFACE_LOST_KHR;
+-    if (st->depth != 24 && st->depth != 32) {
+-        VKB_ERR("X11: window depth %u is not supported by the software present path", st->depth);
+-        return VK_ERROR_SURFACE_LOST_KHR;
++    st->gc = x.generate_id(s->xcb_conn);
++    x.create_gc(s->xcb_conn, st->gc, s->xcb_window, 0, NULL);
++    VKB_INFO("X11: presenting %ux%u by %s", w, h, st->pixmaps ? "DRI3 CopyArea" : "PutImage");
++    return VK_SUCCESS;
++}
++
++static VkResult x11_present(vkb_swapchain *sc, uint32_t index, const VkPresentRegionKHR *region)
++{
++    (void)index;
++    (void)region;
++    vkb_surface *s = sc->surface;
++    x11_state *st = sc->bdata;
++    if (x.connection_has_error(s->xcb_conn)) return VK_ERROR_SURFACE_LOST_KHR;
++    uint32_t w = sc->info.imageExtent.width, h = sc->info.imageExtent.height;
++    if (st->pixmaps) {
++        xcb_generic_error_t *error = x.request_check(s->xcb_conn,
++            x.copy_area(s->xcb_conn, st->pixmaps[index], s->xcb_window, st->gc, 0, 0, 0, 0, w, h));
++        int ok = !error && !x.connection_has_error(s->xcb_conn);
++        free(error);
++        uint32_t cw, ch;
++        if (ok && geometry(s, &cw, &ch, NULL) && (cw != w || ch != h))
++            sc->status = VK_SUBOPTIMAL_KHR;
++        return ok ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
+     }
+-    st->gc = x.generate_id(s->xcb_conn);
+-    x.create_gc(s->xcb_conn, st->gc, s->xcb_window, 0, NULL);
+-    VKB_INFO("X11: presenting %ux%u by PutImage (software path)", sc->info.imageExtent.width, sc->info.imageExtent.height);
+-    return VK_SUCCESS;
+-}
+-
+-static VkResult x11_present(vkb_swapchain *sc, uint32_t index, const VkPresentRegionKHR *region)
+-{
+-    (void)index;
+-    (void)region;
+-    vkb_surface *s = sc->surface;
+-    x11_state *st = sc->bdata;
+-    if (x.connection_has_error(s->xcb_conn)) return VK_ERROR_SURFACE_LOST_KHR;
+-    uint32_t w = sc->info.imageExtent.width, h = sc->info.imageExtent.height;
+     const uint8_t *src = sc->staging_ptr;
+     int rgba = sc->info.imageFormat == VK_FORMAT_R8G8B8A8_UNORM || sc->info.imageFormat == VK_FORMAT_R8G8B8A8_SRGB;
+     if (rgba) {
+         if (!st->swz) st->swz = malloc((size_t)w * h * 4);
++        if (!st->swz) return VK_ERROR_OUT_OF_HOST_MEMORY;
+         for (size_t i = 0; i < (size_t)w * h; i++) {
+             st->swz[i * 4 + 0] = src[i * 4 + 2];
+             st->swz[i * 4 + 1] = src[i * 4 + 1];
+@@ -128,36 +186,42 @@ static VkResult x11_present(vkb_swapchain *sc, uint32_t index, const VkPresentRe
+         }
+         src = st->swz;
+     }
+-    /* Split into requests that fit the server's maximum request length (in 4-byte units). */
+-    size_t max = (size_t)x.get_maximum_request_length(s->xcb_conn) * 4;
+-    size_t row = (size_t)w * 4;
+-    uint32_t rows = max > 64 + row ? (uint32_t)((max - 64) / row) : 1;
+-    for (uint32_t y = 0; y < h; y += rows) {
+-        uint32_t n = h - y < rows ? h - y : rows;
+-        x.put_image(s->xcb_conn, XCB_IMAGE_FORMAT_Z_PIXMAP, s->xcb_window, st->gc, (uint16_t)w, (uint16_t)n, 0, (int16_t)y, 0, st->depth,
+-                    (uint32_t)(row * n), src + row * y);
+-    }
++    /* Split into requests that fit the server's maximum request length (in 4-byte units). */
++    size_t max = (size_t)x.get_maximum_request_length(s->xcb_conn) * 4;
++    size_t row = (size_t)w * 4;
++    uint32_t rows = max > 64 + row ? (uint32_t)((max - 64) / row) : 1;
++    for (uint32_t y = 0; y < h; y += rows) {
++        uint32_t n = h - y < rows ? h - y : rows;
++        x.put_image(s->xcb_conn, XCB_IMAGE_FORMAT_Z_PIXMAP, s->xcb_window, st->gc, (uint16_t)w, (uint16_t)n, 0, (int16_t)y, 0, st->depth,
++                    (uint32_t)(row * n), src + row * y);
++    }
+     x.flush(s->xcb_conn);
+-    uint32_t cw, ch;
+-    if (geometry(s, &cw, &ch, NULL) && (cw != w || ch != h)) sc->status = VK_SUBOPTIMAL_KHR;
+-    return VK_SUCCESS;
+-}
+-
+-static VkResult x11_wait_free(vkb_swapchain *sc, uint64_t timeout_ns)
+-{
+-    (void)sc;
+-    (void)timeout_ns;
+-    return VK_TIMEOUT; /* images are free as soon as their present returns */
+-}
+-
+-static void x11_destroy(vkb_swapchain *sc)
+-{
+-    x11_state *st = sc->bdata;
++    uint32_t cw, ch;
++    if (geometry(s, &cw, &ch, NULL) && (cw != w || ch != h)) sc->status = VK_SUBOPTIMAL_KHR;
++    return VK_SUCCESS;
++}
++
++static VkResult x11_wait_free(vkb_swapchain *sc, uint64_t timeout_ns)
++{
++    (void)sc;
++    (void)timeout_ns;
++    return VK_TIMEOUT; /* images are free as soon as their present returns */
++}
++
++static void x11_destroy(vkb_swapchain *sc)
++{
++    x11_state *st = sc->bdata;
++    if (!st) return;
+     if (!st) return;
+-    if (st->gc) x.free_gc(sc->surface->xcb_conn, st->gc);
+-    free(st->swz);
+-    free(st);
+-    sc->bdata = NULL;
+-}
+-
+-const vkb_wsi_backend vkb_wsi_x11_backend = {x11_init, x11_present, x11_wait_free, x11_destroy};
++    if (st->pixmaps) {
++        for (uint32_t i = 0; i < sc->count; ++i)
++            if (st->pixmaps[i]) x.free_pixmap(sc->surface->xcb_conn, st->pixmaps[i]);
++        free(st->pixmaps);
++    }
++    if (st->gc) x.free_gc(sc->surface->xcb_conn, st->gc);
++    free(st->swz);
++    free(st);
++    sc->bdata = NULL;
++}
++
++const vkb_wsi_backend vkb_wsi_x11_backend = {x11_init, x11_present, x11_wait_free, x11_destroy};

@@ -1,0 +1,161 @@
+package dev.asl.window;
+
+import android.content.Context;
+import android.view.Surface;
+import com.droiddeck.launcher.wayland.WaylandCompositor.ClipboardListener;
+import com.droiddeck.launcher.wayland.WaylandCompositor.TextFocusListener;
+import dalvik.system.PathClassLoader;
+import java.io.File;
+import java.io.IOException;
+import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+
+/** Owns one copy of the upstream compositor's native state and JNI callbacks. */
+public final class CompositorSession implements AutoCloseable {
+    private static final String BRIDGE = "com.droiddeck.launcher.wayland.WaylandCompositor";
+    private final Class<?> bridge;
+    private final MethodHandle vsync;
+    private boolean closed;
+
+    public CompositorSession(Context context) {
+        var info = context.getApplicationInfo();
+        try {
+            File library = File.createTempFile("asl-compositor-", ".so", context.getCodeCacheDir());
+            try {
+                Files.copy(new File(info.nativeLibraryDir, "libdroiddeckwayland.so").toPath(),
+                        library.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                if (!library.setReadOnly()) throw new IOException("Could not protect compositor library");
+                ClassLoader loader = new PathClassLoader(info.sourceDir, info.nativeLibraryDir,
+                        CompositorSession.class.getClassLoader()) {
+                    @Override protected Class<?> loadClass(String name, boolean resolve)
+                            throws ClassNotFoundException {
+                        if (!name.equals(BRIDGE)) return super.loadClass(name, resolve);
+                        synchronized (this) {
+                            Class<?> type = findLoadedClass(name);
+                            if (type == null) type = findClass(name);
+                            if (resolve) resolveClass(type);
+                            return type;
+                        }
+                    }
+                };
+                bridge = Class.forName(BRIDGE, true, loader);
+                bridge.getMethod("load", String.class).invoke(null, library.getAbsolutePath());
+                // Resolve the JNI target in this session's class loader once.
+                vsync = MethodHandles.publicLookup().findStatic(bridge, "nativeVsync",
+                        MethodType.methodType(void.class, long.class));
+            } finally {
+                Files.deleteIfExists(library.toPath());
+            }
+        } catch (IOException | ReflectiveOperationException e) {
+            throw new IllegalStateException("Could not initialize window compositor", e);
+        }
+    }
+
+    private Method method(String name, Class<?>... signature) {
+        try {
+            return bridge.getMethod(name, signature);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(name, e);
+        }
+    }
+
+    private synchronized void call(Method method, Object... values) {
+        if (closed) return;
+        try {
+            method.invoke(null, values);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(method.getName(), e);
+        }
+    }
+
+    public void nativeStartWithSurface(Surface surface, String runtime, String driver, String library, String nativeLibDir, boolean fallback) {
+        call(method("nativeStartWithSurface", Surface.class, String.class, String.class, String.class, String.class, boolean.class), surface, runtime, driver, library, nativeLibDir, fallback);
+    }
+
+    public void nativeSetSurface(Surface surface) {
+        call(method("nativeSetSurface", Surface.class), surface);
+    }
+
+    public void nativeResizeOutput(int width, int height) {
+        call(method("nativeResizeOutput", int.class, int.class), width, height);
+    }
+
+    public void nativeSetOutputRefreshRate(float hz) {
+        call(method("nativeSetOutputRefreshRate", float.class), hz);
+    }
+
+    public void nativeSetZeroCopy(boolean enabled) {
+        call(method("nativeSetZeroCopy", boolean.class), enabled);
+    }
+
+    public void nativeSetRenderOnCommit(boolean enabled) {
+        call(method("nativeSetRenderOnCommit", boolean.class), enabled);
+    }
+
+    public synchronized void nativeVsync(long nanos) {
+        if (closed) return;
+        try {
+            vsync.invokeExact(nanos);
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable e) {
+            throw new IllegalStateException("nativeVsync", e);
+        }
+    }
+
+    public void nativeSetCursorComposite(boolean enabled) {
+        call(method("nativeSetCursorComposite", boolean.class), enabled);
+    }
+
+    public void nativeSendPointer(int action, int x, int y) {
+        call(method("nativeSendPointer", int.class, int.class, int.class), action, x, y);
+    }
+
+    public void nativeSendSceneInput(int type, int first, int second) {
+        call(method("nativeSendSceneInput", int.class, int.class, int.class), type, first, second);
+    }
+
+    public void nativeSendKey(int key, int pressed) {
+        call(method("nativeSendKey", int.class, int.class), key, pressed);
+    }
+
+    public void nativeCloseFocusedToplevel() {
+        call(method("nativeCloseFocusedToplevel"));
+    }
+
+    public void setClipboardListener(ClipboardListener listener) {
+        call(method("setClipboardListener", ClipboardListener.class), listener);
+    }
+
+    public void setClipboardText(String text) {
+        call(method("setClipboardText", String.class), text);
+    }
+
+    public void setServerFrameListener(java.util.function.Consumer<Boolean> listener) {
+        call(method("setServerFrameListener", java.util.function.Consumer.class), listener);
+    }
+
+    public void setMinimizeListener(Runnable listener) {
+        call(method("setMinimizeListener", Runnable.class), listener);
+    }
+
+    public void setTextFocusListener(TextFocusListener listener) {
+        call(method("setTextFocusListener", TextFocusListener.class), listener);
+    }
+
+    public void commitText(String text) {
+        call(method("commitText", String.class), text);
+    }
+
+    public void preeditText(String text) {
+        call(method("preeditText", String.class), text);
+    }
+
+    @Override public synchronized void close() {
+        call(method("nativeRequestStop"));
+        closed = true;
+    }
+}

@@ -1,0 +1,59 @@
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1193,8 +1193,19 @@
+     Bool old_active = xwl_screen->active;
+     double scale, new_width, new_height;
+ 
+-    if (xwl_screen->rootless)
++    if (xwl_screen->rootless) {
++        WindowPtr window = xwl_window->toplevel;
++        if (!window || window->overrideRedirect)
++            return;
++
++        XID size[] = {
++            width > 0 && width <= UINT16_MAX ? width : window->drawable.width,
++            height > 0 && height <= UINT16_MAX ? height : window->drawable.height,
++        };
++        if (size[0] != window->drawable.width || size[1] != window->drawable.height)
++            ConfigureWindow(window, CWWidth | CWHeight, size, serverClient);
+         return;
++    }
+ 
+     /* Maintain our current size if no dimensions are requested */
+     if (width == 0 && height == 0)
+@@ -1233,8 +1244,34 @@
+ {
+     struct xwl_window *xwl_window = data;
+ 
+-    if (xwl_window->xwl_screen->rootless)
++    if (xwl_window->xwl_screen->rootless) {
++        WindowPtr window = xwl_window->toplevel;
++        if (!window || window->overrideRedirect)
++            return;
++
++        Atom protocols = MakeAtom("WM_PROTOCOLS", strlen("WM_PROTOCOLS"), TRUE);
++        Atom delete_window = MakeAtom("WM_DELETE_WINDOW", strlen("WM_DELETE_WINDOW"), TRUE);
++        PropertyPtr prop = NULL;
++        if (dixLookupProperty(&prop, window, protocols, serverClient, DixReadAccess) == Success &&
++            prop && prop->type == XA_ATOM && prop->format == 32) {
++            const CARD32 *atoms = prop->data;
++            for (unsigned int i = 0; i < prop->size; i++) {
++                if (atoms[i] != delete_window)
++                    continue;
++                xEvent event = {0};
++                event.u.u.type = ClientMessage | 0x80; /* Synthetic X11 event. */
++                event.u.u.detail = 32;
++                event.u.clientMessage.window = window->drawable.id;
++                event.u.clientMessage.u.l.type = protocols;
++                event.u.clientMessage.u.l.longs0 = delete_window;
++                event.u.clientMessage.u.l.longs1 = currentTime.milliseconds;
++                WriteEventsToClient(wClient(window), 1, &event);
++                return;
++            }
++        }
++        FreeResource(window->drawable.id, RT_NONE);
+         return;
++    }
+     DebugF("Terminating on compositor request");
+     GiveUp(0);
+ }

@@ -1,0 +1,33 @@
+{
+  "recordedOn": "2026-11-25",
+  "projects": [
+    {
+      "name": "Podroid",
+      "repository": "https://github.com/ExTV/Podroid.git",
+      "commit": "e3fc1befa3c135d28bf8d40e3c2264d93fea87ef",
+      "licenseFile": "LICENSE",
+      "role": "AVF lifecycle, diagnostics, disk and vsock reference"
+    },
+    {
+      "name": "DroidNativeApp",
+      "repository": "https://github.com/DroidNative/DroidNativeApp.git",
+      "commit": "fa591010d6e33adbf5a79178b874fd4abdc58931",
+      "licenseFile": "COPYING",
+      "role": "Wayland windows, Surface and input reference"
+    },
+    {
+      "name": "Linuxhub",
+      "repository": "https://github.com/xishanp/Linuxhub.git",
+      "commit": "f25d631b02a2cfe4286db472daacd5ed5eff68be",
+      "licenseFile": "LICENSE",
+      "role": "Initialization progress, terminal workspace, desktop sessions, GPU probing and host integration reference"
+    },
+    {
+      "name": "DroidDeck",
+      "repository": "https://github.com/Droid-Deck/DroidDeck.git",
+      "commit": "d788afc12633c14c0e133614ee9132a443fc2bb5",
+      "licenseFile": "LICENSE",
+      "role": "XRING O1 and Mali GPU backend selection, MaliBridge and Venus compatibility reference"
+    }
+  ]
+}

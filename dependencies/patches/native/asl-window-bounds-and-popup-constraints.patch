@@ -1,0 +1,133 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -1793,10 +1793,17 @@
+         *st = XDG_TOPLEVEL_STATE_FULLSCREEN;
+     }
+     const int dialog = s->parent || natural_toplevel(s);
++    if (!dialog && !s->fullscreen && g_output_w > 0 && g_output_h > 0) {
++        st = wl_array_add(&states, sizeof(uint32_t));
++        *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
++    }
+     int width = dialog ? s->dialog_configure_width : g_output_w;
+     int height = dialog ? s->dialog_configure_height : g_output_h;
+-    if (dialog && wl_resource_get_version(s->xdg_toplevel) >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION)
+-        xdg_toplevel_send_configure_bounds(s->xdg_toplevel, g_output_w * 4 / 5, g_output_h * 4 / 5);
++    if (g_output_w > 0 && g_output_h > 0 &&
++        wl_resource_get_version(s->xdg_toplevel) >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION)
++        xdg_toplevel_send_configure_bounds(s->xdg_toplevel,
++            dialog ? g_output_w * 4 / 5 : g_output_w,
++            dialog ? g_output_h * 4 / 5 : g_output_h);
+     xdg_toplevel_send_configure(s->xdg_toplevel, width > 0 ? width : 0,
+                                 height > 0 ? height : 0, &states);
+     wl_array_release(&states);
+@@ -1855,7 +1862,7 @@
+ }
+ struct popup_position {
+     int32_t width, height, x, y, anchor_width, anchor_height, dx, dy;
+-    uint32_t anchor, gravity;
++    uint32_t anchor, gravity, adjustment;
+ };
+ 
+ static int popup_axis(int origin, int length, int size, int anchor, int gravity) {
+@@ -1887,12 +1894,51 @@
+     }
+ }
+ 
++static int constrain_popup_axis(int start, int length, int *size, int anchor, int gravity,
++                                int offset, int parent, int extent, uint32_t adjustment,
++                                uint32_t flip, uint32_t slide, uint32_t resize) {
++    int position = offset + popup_axis(start, length, *size, anchor, gravity);
++    if (extent <= 0 || (parent + position >= 0 && parent + position + *size <= extent))
++        return position;
++    if (adjustment & flip) {
++        int opposite = offset + popup_axis(start, length, *size, -anchor, -gravity);
++        if (parent + opposite >= 0 && parent + opposite + *size <= extent) return opposite;
++    }
++    if (adjustment & slide) {
++        if (parent + position + *size > extent) position = extent - parent - *size;
++        if (parent + position < 0) position = -parent;
++    }
++    if (adjustment & resize) {
++        int left = parent + position;
++        int right = left + *size;
++        if (left < 0) left = 0;
++        if (right > extent) right = extent;
++        if (right > left) {
++            position = left - parent;
++            *size = right - left;
++        }
++    }
++    return position;
++}
++
+ static void configure_popup(struct wl_resource *popup, struct surface *s, struct popup_position *p) {
+-    s->sub_x = p->dx + popup_axis(p->x, p->anchor_width, p->width,
+-                                popup_horizontal(p->anchor), popup_horizontal(p->gravity));
+-    s->sub_y = p->dy + popup_axis(p->y, p->anchor_height, p->height,
+-                                popup_vertical(p->anchor), popup_vertical(p->gravity));
+-    xdg_popup_send_configure(popup, s->sub_x, s->sub_y, p->width, p->height);
++    int parent_x = 0, parent_y = 0;
++    for (struct surface *parent = s->parent; parent && parent->parent; parent = parent->parent) {
++        parent_x += parent->sub_x;
++        parent_y += parent->sub_y;
++    }
++    int width = p->width, height = p->height;
++    int scene_w, scene_h;
++    scene_size(&scene_w, &scene_h);
++    s->sub_x = constrain_popup_axis(p->x, p->anchor_width, &width,
++        popup_horizontal(p->anchor), popup_horizontal(p->gravity), p->dx, parent_x,
++        scene_w, p->adjustment, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X,
++        XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X);
++    s->sub_y = constrain_popup_axis(p->y, p->anchor_height, &height,
++        popup_vertical(p->anchor), popup_vertical(p->gravity), p->dy, parent_y,
++        scene_h, p->adjustment, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y,
++        XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y);
++    xdg_popup_send_configure(popup, s->sub_x, s->sub_y, width, height);
+     xdg_surface_send_configure(s->xdg_surface, wl_display_next_serial(g_display));
+     schedule_render();
+ }
+@@ -1981,7 +2027,9 @@
+ static void positioner_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) {
+     ((struct popup_position *)wl_resource_get_user_data(r))->gravity = g;
+ }
+-static void positioner_set_constraint_adjustment(struct wl_client *c, struct wl_resource *r, uint32_t a) {}
++static void positioner_set_constraint_adjustment(struct wl_client *c, struct wl_resource *r, uint32_t a) {
++    ((struct popup_position *)wl_resource_get_user_data(r))->adjustment = a;
++}
+ static void positioner_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
+     struct popup_position *p = wl_resource_get_user_data(r);
+     p->dx = x;
+--- a/waylandcomp/src/blend_pass.c
++++ b/waylandcomp/src/blend_pass.c
+@@ -277,9 +277,10 @@
+     int x0 = d[0].x < d[1].x ? d[0].x : d[1].x, x1 = d[0].x < d[1].x ? d[1].x : d[0].x;
+     int y0 = d[0].y < d[1].y ? d[0].y : d[1].y, y1 = d[0].y < d[1].y ? d[1].y : d[0].y;
+     const int dialog = (style & VKP_BLEND_DIALOG) != 0;
+-    const int floating = (style & (VKP_BLEND_MENU | VKP_BLEND_DIALOG)) != 0;
+-    const float radius = floating ? (dialog ? 22.0f : 16.0f) : 0.0f;
+-    const float blur = dialog ? 19.0f : 12.0f;
++    // Translucent client decorations already contain their own corners and shadow.
++    const int floating = (style & (VKP_BLEND_MENU | VKP_BLEND_DIALOG)) && !(style & VKP_BLEND_ALPHA);
++    const float radius = floating ? (dialog ? 16.0f : 12.0f) : 0.0f;
++    const float blur = dialog ? 13.0f : 9.0f;
+     const int margin = floating ? (int)(blur * 3.5f) : 0;
+     const float rect[4] = {x0, y0, x1, y1};
+     x0 -= margin;
+@@ -300,7 +301,7 @@
+     memcpy(pc.rect, rect, sizeof(rect));
+     pc.effects[0] = radius;
+     pc.effects[1] = blur;
+-    pc.effects[3] = floating && !(style & VKP_BLEND_ALPHA);
++    pc.effects[3] = floating;
+     if (!src_general) src_layout(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sampled);
+     VkRenderPassBeginInfo rpi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = g_out[slot].rp,
+                                  .framebuffer = fb,
+@@ -318,7 +319,7 @@
+         shadow.dst[1] = 2.0f * y0 / dst_h - 1.0f;
+         shadow.dst[2] = 2.0f * x1 / dst_w - 1.0f;
+         shadow.dst[3] = 2.0f * y1 / dst_h - 1.0f;
+-        shadow.effects[2] = dialog ? 0.46f : 0.37f;
++        shadow.effects[2] = dialog ? 0.22f : 0.16f;
+         g_vk.CmdPushConstants(cmd, g_pl, stages, 0, sizeof(shadow), &shadow);
+         g_vk.CmdDraw(cmd, 4, 1, 0, 0);
+     }

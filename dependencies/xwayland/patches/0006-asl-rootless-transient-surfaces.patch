@@ -1,0 +1,145 @@
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1333,6 +1333,86 @@
+    wp_fractional_scale_preferred_scale,
+ };
+ 
++static struct xwl_window *
++asl_x11_owner(struct xwl_window *popup)
++{
++    WindowPtr window = popup->toplevel;
++    WindowPtr transient = NULL;
++    PropertyPtr prop = NULL;
++    Atom atom = MakeAtom("WM_TRANSIENT_FOR", strlen("WM_TRANSIENT_FOR"), TRUE);
++    if (dixLookupProperty(&prop, window, atom, serverClient, DixReadAccess) == Success &&
++        prop && prop->type == XA_WINDOW && prop->format == 32 && prop->size == 1 &&
++        dixLookupWindow(&transient, *(CARD32 *)prop->data, serverClient, DixReadAccess) == Success) {
++        struct xwl_window *owner = xwl_window_from_window(transient);
++        if (owner && owner != popup && owner->xdg_surface)
++            return owner;
++    }
++
++    if (!window->overrideRedirect)
++        return NULL;
++
++    /* Override-redirect menus often omit WM_TRANSIENT_FOR. Prefer an
++     * already mapped same-client window containing the menu origin. */
++    struct xwl_window *candidate, *fallback = NULL;
++    xorg_list_for_each_entry(candidate, &popup->xwl_screen->window_list, link_window) {
++        WindowPtr top = candidate->toplevel;
++        if (candidate == popup || !candidate->xdg_surface ||
++            top->overrideRedirect || wClient(top) != wClient(window))
++            continue;
++        if (!fallback)
++            fallback = candidate;
++        if (window->drawable.x >= top->drawable.x &&
++            window->drawable.y >= top->drawable.y &&
++            window->drawable.x < top->drawable.x + top->drawable.width &&
++            window->drawable.y < top->drawable.y + top->drawable.height)
++            return candidate;
++    }
++    return fallback;
++}
++
++static void
++asl_popup_configure(void *data, struct xdg_popup *popup,
++                    int32_t x, int32_t y, int32_t width, int32_t height)
++{
++    /* X has already configured the override-redirect window. */
++}
++
++static void
++asl_popup_done(void *data, struct xdg_popup *popup)
++{
++    struct xwl_window *xwl_window = data;
++    WindowPtr window = xwl_window->toplevel;
++    UnmapWindow(window, FALSE);
++}
++
++static const struct xdg_popup_listener asl_popup_listener = {
++    .configure = asl_popup_configure,
++    .popup_done = asl_popup_done,
++};
++
++static Bool
++asl_create_x11_popup(struct xwl_window *window, struct xwl_window *owner)
++{
++    WindowPtr x = window->toplevel;
++    WindowPtr p = owner->toplevel;
++    struct xdg_positioner *positioner =
++        xdg_wm_base_create_positioner(window->xwl_screen->xdg_wm_base);
++    if (!positioner)
++        return FALSE;
++    xdg_positioner_set_size(positioner, x->drawable.width, x->drawable.height);
++    xdg_positioner_set_anchor_rect(positioner, x->drawable.x - p->drawable.x,
++                                   x->drawable.y - p->drawable.y, 1, 1);
++    xdg_positioner_set_anchor(positioner, XDG_POSITIONER_ANCHOR_TOP_LEFT);
++    xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
++    window->xdg_popup = xdg_surface_get_popup(window->xdg_surface,
++                                               owner->xdg_surface, positioner);
++    xdg_positioner_destroy(positioner);
++    if (!window->xdg_popup)
++        return FALSE;
++    xdg_popup_add_listener(window->xdg_popup, &asl_popup_listener, window);
++    return TRUE;
++}
++
+ static Bool
+ xwl_create_root_surface(struct xwl_window *xwl_window)
+ {
+@@ -1361,19 +1441,22 @@
+             goto err_surf;
+         }
+ 
+-        xwl_window->xdg_toplevel =
+-            xdg_surface_get_toplevel(xwl_window->xdg_surface);
+-        if (xwl_window->xdg_surface == NULL) {
+-            ErrorF("Failed creating xdg_toplevel\n");
+-            goto err_surf;
++        struct xwl_window *owner =
++            xwl_screen->rootless ? asl_x11_owner(xwl_window) : NULL;
++        if (owner && window->overrideRedirect) {
++            if (!asl_create_x11_popup(xwl_window, owner))
++                goto err_surf;
++        } else {
++            xwl_window->xdg_toplevel = xdg_surface_get_toplevel(xwl_window->xdg_surface);
++            if (!xwl_window->xdg_toplevel)
++                goto err_surf;
++            if (owner && owner->xdg_toplevel)
++                xdg_toplevel_set_parent(xwl_window->xdg_toplevel, owner->xdg_toplevel);
++            xdg_toplevel_add_listener(xwl_window->xdg_toplevel,
++                                      &xdg_toplevel_listener, xwl_window);
+         }
+-
+         xdg_surface_add_listener(xwl_window->xdg_surface,
+                                  &xdg_surface_listener, xwl_window);
+-
+-        xdg_toplevel_add_listener(xwl_window->xdg_toplevel,
+-                                  &xdg_toplevel_listener,
+-                                  xwl_window);
+     }
+ 
+     wl_surface_add_listener(xwl_window->surface,
+@@ -1776,6 +1859,12 @@
+     if (xwl_window->surface_sync)
+         wp_linux_drm_syncobj_surface_v1_destroy(xwl_window->surface_sync);
+ 
++    if (xwl_window->xdg_popup)
++        xdg_popup_destroy(xwl_window->xdg_popup);
++    if (xwl_window->xdg_toplevel)
++        xdg_toplevel_destroy(xwl_window->xdg_toplevel);
++    if (xwl_window->xdg_surface)
++        xdg_surface_destroy(xwl_window->xdg_surface);
+     release_wl_surface_for_window(xwl_window);
+     xorg_list_del(&xwl_window->link_damage);
+     xorg_list_del(&xwl_window->link_window);
+--- a/hw/xwayland/xwayland-window.h
++++ b/hw/xwayland/xwayland-window.h
+@@ -62,6 +62,7 @@
+     int surface_scale;
+     struct xdg_surface *xdg_surface;
+     struct xdg_toplevel *xdg_toplevel;
++    struct xdg_popup *xdg_popup;
+ 
+     /* Top-level window for the Wayland surface:
+      * - With rootful, the root window itself

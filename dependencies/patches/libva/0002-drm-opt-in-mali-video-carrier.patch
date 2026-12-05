@@ -1,0 +1,62 @@
+diff --git a/va/drm/va_drm.c b/va/drm/va_drm.c
+index edfd8f2..1454f8c 100644
+--- a/va/drm/va_drm.c
++++ b/va/drm/va_drm.c
+@@ -25,6 +25,8 @@
+ 
+ #include "sysdeps.h"
+ #include <xf86drm.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include "va_drm.h"
+ #include "va_backend.h"
+ #include "va_internal.h"
+@@ -83,6 +85,15 @@ va_DisplayContextGetDriverNames(
+     return VA_DRM_GetDriverNames(ctx, drivers, num_drivers);
+ }
+ 
++static VAStatus
++asl_GetCarrierDriverNames(VADisplayContextP ctx, char **drivers, unsigned *num_drivers)
++{
++    (void)ctx;
++    (void)drivers;
++    *num_drivers = 0;
++    return VA_STATUS_SUCCESS;
++}
++
+ VADisplay
+ vaGetDisplayDRM(int fd)
+ {
+@@ -91,8 +102,17 @@ vaGetDisplayDRM(int fd)
+     struct drm_state *drm_state       = NULL;
+     int node_type;
+ 
+-    if (fd < 0 || (node_type = drmGetNodeTypeFromFd(fd)) < 0)
++    if (fd < 0)
+         return NULL;
++    node_type = drmGetNodeTypeFromFd(fd);
++    if (node_type < 0) {
++        const char *driver = getenv("LIBVA_DRIVER_NAME");
++        struct stat fd_stat, mali_stat;
++        if (!driver || strcmp(driver, "asl") || fstat(fd, &fd_stat) ||
++            stat("/dev/mali0", &mali_stat) || !S_ISCHR(fd_stat.st_mode) ||
++            fd_stat.st_rdev != mali_stat.st_rdev)
++            return NULL;
++    }
+ 
+     /* Create new entry */
+     /* XXX: handle cache? */
+@@ -106,7 +126,7 @@ vaGetDisplayDRM(int fd)
+         goto error;
+ 
+     pDisplayContext->vaDestroy       = va_DisplayContextDestroy;
+-    pDisplayContext->vaGetDriverNames = va_DisplayContextGetDriverNames;
++    pDisplayContext->vaGetDriverNames = node_type < 0 ? asl_GetCarrierDriverNames : va_DisplayContextGetDriverNames;
+ 
+     pDriverContext = va_newDriverContext(pDisplayContext);
+     if (!pDriverContext)
+@@ -125,3 +145,4 @@ error:
+     free(drm_state);
+     return NULL;
+ }
++

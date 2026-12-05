@@ -1,0 +1,19 @@
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -543,6 +543,16 @@
+         xwl_screen->fractional_scale_manager =
+             wl_registry_bind(registry, id, &wp_fractional_scale_manager_v1_interface, 1);
+     }
++#if defined(DRI3) && defined(XWL_HAS_GLAMOR)
++    else if (!xwl_screen->glamor && strcmp(interface, "zwp_linux_dmabuf_v1") == 0) {
++        const char *enabled = getenv("ASL_XWAYLAND_LINEAR_DRI3");
++
++        /* Linear pixmap import needs the v3 format events, without DRM
++         * device feedback that Glamor would use to open a render node. */
++        if (enabled && !strcmp(enabled, "1"))
++            xwl_screen_set_dmabuf_interface(xwl_screen, id, min(version, 3));
++    }
++#endif
+ #ifdef XWL_HAS_GLAMOR
+     else if (xwl_screen->glamor) {
+         xwl_glamor_init_wl_registry(xwl_screen, registry, id, interface,

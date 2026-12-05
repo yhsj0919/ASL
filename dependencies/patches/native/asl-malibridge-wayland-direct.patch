@@ -1,0 +1,56 @@
+--- a/app/src/main/cpp/waylandcomp/src/compositor.c
++++ b/app/src/main/cpp/waylandcomp/src/compositor.c
+@@ -2594,6 +2594,14 @@
+     const int fg_layer = framegen && hdr_route == 0 && framegen_fits_layer();
+     g_framegen_layer = fg_layer;
+     int li = (g_zero_copy && (!framegen || fg_layer) && !bfi && !cardboard && !cursor_on) ? layer_candidate(&dl, w, h) : -1;
++    /* Direct display is only eligible for a single opaque, hardware-backed window. */
++    if (li >= 0) {
++        struct surface *candidate = surface_for_image(dl.d[li].img);
++        /* 5 is the Android BGRA8888 gralloc format negotiated for XR24. */
++        if (dl.n != 1 || !candidate || !candidate->dmabuf_buf ||
++            ahb_swapchain_ahb_format(candidate->dmabuf_buf) != 5u)
++            li = -1;
++    }
+     int over = li >= 0 ? dl.n - 1 - li : 0;
+     const int fx_blocks = (li >= 0 && fx_on && over > 0);
+     if (fx_blocks) { li = -1; over = 0; }
+--- a/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
++++ b/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
+@@ -111,7 +111,7 @@
+ static void send_deferred_release(struct ahb_buf *ab) {
+     if (vkp_completion_unknown()) return;
+     if (ab->release_pending && ab->resource)
+-        droiddeck_release_buffer(ab->surface, ab->resource, ab->surface != NULL, ab->deferred_ns);
++        droiddeck_release_buffer(ab->surface, ab->resource, 0, ab->deferred_ns);
+     ab->release_pending = 0;
+     ab->surface = NULL;
+ }
+@@ -374,7 +374,8 @@
+ static void bind_ahb(struct wl_client *c, void *data, uint32_t ver, uint32_t id) {
+     static struct wl_client *last_named;
+     if (ver > 2) ver = 2;
+-    struct wl_resource *r = wl_resource_create(c, &droiddeck_ahb_v1_interface, (int)ver, id);
++    const struct wl_interface *interface = data;
++    struct wl_resource *r = wl_resource_create(c, interface, (int)ver, id);
+     if (!r) { wl_client_post_no_memory(c); return; }
+     wl_resource_set_implementation(r, &ahb_impl, NULL, on_client_resource_destroyed);
+     wl_list_insert(&g_clients, wl_resource_get_link(r));
+@@ -434,10 +435,16 @@
+         return;
+     }
+     g_rel_source = wl_event_loop_add_fd(g_loop, g_rel_pipe[0], WL_EVENT_READABLE, on_release_pipe, NULL);
+-    if (!wl_global_create(display, &droiddeck_ahb_v1_interface, 2, NULL, bind_ahb)) {
++    static struct wl_interface banner;
++    banner = droiddeck_ahb_v1_interface;
++    banner.name = "banner_ahb_v1";
++    if (!wl_global_create(display, &droiddeck_ahb_v1_interface, 2,
++                          (void *)&droiddeck_ahb_v1_interface, bind_ahb)) {
+         droiddeck_log("error", "zero-copy: droiddeck_ahb_v1 global creation failed");
+         return;
+     }
++    if (g_zero_copy && !wl_global_create(display, &banner, 2, &banner, bind_ahb))
++        droiddeck_log("layer", "zero-copy: banner_ahb_v1 alias unavailable");
+     g_advertised = 1;
+     droiddeck_log("layer", "zero-copy: droiddeck_ahb_v1 version 2 advertised (games built for it present their own gralloc buffers while the switch is on)");
+     ahb_swapchain_set_mode(g_zero_copy, 0);

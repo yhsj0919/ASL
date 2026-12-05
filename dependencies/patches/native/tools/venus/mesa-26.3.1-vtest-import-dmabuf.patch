@@ -1,0 +1,127 @@
+--- a/src/virtio/vtest/vtest_protocol.h
++++ b/src/virtio/vtest/vtest_protocol.h
+@@ -27,7 +27,9 @@
+ 
+ #define VTEST_DEFAULT_SOCKET_NAME "/tmp/.virgl_test"
+ 
+-#define VTEST_PROTOCOL_VERSION 4
++#define VTEST_PROTOCOL_VERSION 5
++#define VCMD_RESOURCE_IMPORT_DMABUF 63
++#define VCMD_RESOURCE_IMPORT_DMABUF_SIZE 2
+ 
+ /* 32-bit length field */
+ /* 32-bit cmd field */
+--- a/src/virtio/vulkan/vn_renderer_vtest.c
++++ b/src/virtio/vulkan/vn_renderer_vtest.c
+@@ -8,6 +8,7 @@
+ 
+ #include "virtio/virtio-gpu/venus_hw.h"
+ #include <errno.h>
++#include <fcntl.h>
+ #include <netinet/in.h>
+ #include <poll.h>
+ #include <sys/mman.h>
+@@ -744,6 +745,85 @@
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++vtest_bo_create_from_dma_buf(struct vn_renderer *renderer, VkDeviceSize size, int fd,
++                             VkMemoryPropertyFlags flags,
++                             struct vn_renderer_bo **out_bo)
++{
++   struct vtest *vtest = (struct vtest *)renderer;
++   if (!renderer->info.has_dma_buf_import)
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
++   /* Properties queries supply no allocation size. Use the DMA-BUF extent. */
++   const off_t extent = lseek(fd, 0, SEEK_END);
++   if (extent <= 0 || (size && size > (uint64_t)extent))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   if (!size)
++      size = extent;
++
++   int owned_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++   if (owned_fd < 0)
++      return VK_ERROR_TOO_MANY_OBJECTS;
++
++   uint32_t request[] = {
++      VCMD_RESOURCE_IMPORT_DMABUF_SIZE, VCMD_RESOURCE_IMPORT_DMABUF,
++      (uint32_t)size, (uint32_t)((uint64_t)size >> 32),
++   };
++   char tag = 0;
++   struct iovec iov = { .iov_base = &tag, .iov_len = 1 };
++   union {
++      struct cmsghdr align;
++      char bytes[CMSG_SPACE(sizeof(int))];
++   } control = { 0 };
++   struct msghdr msg = {
++      .msg_iov = &iov, .msg_iovlen = 1,
++      .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
++   };
++   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++   cmsg->cmsg_level = SOL_SOCKET;
++   cmsg->cmsg_type = SCM_RIGHTS;
++   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++   memcpy(CMSG_DATA(cmsg), &owned_fd, sizeof(owned_fd));
++
++   uint32_t reply[VTEST_HDR_SIZE + 1];
++   mtx_lock(&vtest->sock_mutex);
++   vtest_write(vtest, request, sizeof(request));
++   ssize_t sent;
++   do {
++      sent = sendmsg(vtest->sock_fd, &msg, MSG_NOSIGNAL);
++   } while (sent < 0 && errno == EINTR);
++   if (sent != 1) {
++      /* The server is waiting for the FD. Invalidate the incomplete stream. */
++      shutdown(vtest->sock_fd, SHUT_RDWR);
++      mtx_unlock(&vtest->sock_mutex);
++      close(owned_fd);
++      return VK_ERROR_DEVICE_LOST;
++   }
++   vtest_read(vtest, reply, sizeof(reply));
++   mtx_unlock(&vtest->sock_mutex);
++
++   uint32_t res_id = reply[VTEST_HDR_SIZE];
++   if (reply[VTEST_CMD_LEN] != 1 ||
++       reply[VTEST_CMD_ID] != VCMD_RESOURCE_IMPORT_DMABUF || !res_id) {
++      close(owned_fd);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   struct vtest_bo *bo = util_sparse_array_get(&vtest->bo_array, res_id);
++   *bo = (struct vtest_bo){
++      .base = {
++         .refcount = VN_REFCOUNT_INIT(1),
++         .res_id = res_id,
++         .mmap_size = size,
++      },
++      .res_fd = owned_fd,
++      .blob_flags = vtest_bo_blob_flags(flags,
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT),
++   };
++   *out_bo = &bo->base;
++   return VK_SUCCESS;
++}
++
+ static void
+ vtest_shmem_destroy_now(struct vn_renderer *renderer,
+                         struct vn_renderer_shmem *_shmem)
+@@ -886,7 +966,7 @@
+    info->pci.vendor_id = VTEST_PCI_VENDOR_ID;
+    info->pci.device_id = VTEST_PCI_DEVICE_ID;
+ 
+-   info->has_dma_buf_import = false;
++   info->has_dma_buf_import = vtest->protocol_version >= 5;
+    info->has_external_sync = false;
+    info->has_timeline_sync = !VN_PERF(NO_TIMELINE_SYNC);
+    info->has_implicit_fencing = false;
+@@ -1032,7 +1112,7 @@
+ 
+    vtest->base.bo_ops.create_from_device_memory =
+       vtest_bo_create_from_device_memory;
+-   vtest->base.bo_ops.create_from_dma_buf = NULL;
++   vtest->base.bo_ops.create_from_dma_buf = vtest_bo_create_from_dma_buf;
+    vtest->base.bo_ops.destroy = vtest_bo_destroy;
+    vtest->base.bo_ops.export_dma_buf = vtest_bo_export_dma_buf;
+    vtest->base.bo_ops.export_sync_file =

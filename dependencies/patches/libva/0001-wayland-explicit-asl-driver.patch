@@ -1,0 +1,35 @@
+diff --git a/va/wayland/va_wayland.c b/va/wayland/va_wayland.c
+index 759b055..53aa521 100644
+--- a/va/wayland/va_wayland.c
++++ b/va/wayland/va_wayland.c
+@@ -108,6 +108,15 @@ static const struct va_wayland_backend g_backends[] = {
+     { NULL, }
+ };
+ 
++static VAStatus
++va_wayland_explicit_driver_names(VADisplayContextP ctx, char **drivers,
++                                  unsigned int *num_drivers)
++{
++    (void)ctx;
++    (void)drivers;
++    *num_drivers = 0;
++    return VA_STATUS_SUCCESS;
++}
+ VADisplay
+ vaGetDisplayWl(struct wl_display *display)
+ {
+@@ -142,6 +151,14 @@ vaGetDisplayWl(struct wl_display *display)
+         g_backends[i].destroy(pDisplayContext);
+     }
+ 
++    /* ASL exports DMA-BUFs through its codec bridge without a DRM device.
++     * Let libva resolve the explicitly selected driver after device discovery. */
++    const char *driver = getenv("LIBVA_DRIVER_NAME");
++    if (driver && strcmp(driver, "asl") == 0) {
++        pDisplayContext->vaGetDriverNames = va_wayland_explicit_driver_names;
++        return (VADisplay)pDisplayContext;
++    }
++
+ error:
+     va_DisplayContextDestroy(pDisplayContext);
+     return NULL;

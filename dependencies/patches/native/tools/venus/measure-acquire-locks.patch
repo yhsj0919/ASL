@@ -1,0 +1,50 @@
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -490,10 +490,12 @@
+ 
+    measure_start = os_time_get_nano();
+    vn_wsi_chains_lock(dev, queue->async_present.info, /*all=*/false);
++   const int64_t chains_locked = os_time_get_nano();
+    if (can_unlock_queue)
+       simple_mtx_lock(&queue->async_present.queue_mutex);
+-   fprintf(stderr, "ASL_TIMING present_relock start_ns=%lld duration_ns=%lld\n",
+-           (long long)measure_start, (long long)(os_time_get_nano() - measure_start));
++   fprintf(stderr, "ASL_TIMING present_relock start_ns=%lld chains_ns=%lld queue_ns=%lld\n",
++           (long long)measure_start, (long long)(chains_locked - measure_start),
++           (long long)(os_time_get_nano() - chains_locked));
+ 
+    if (result != VK_SUCCESS)
+       return result;
+@@ -960,10 +962,16 @@
+    struct vn_swapchain *chain =
+       vn_wsi_chain_lookup(dev, pAcquireInfo->swapchain);
+ 
++   const int64_t acquire_start = os_time_get_nano();
+    simple_mtx_lock(&chain->acquire_mutex);
++   const int64_t acquire_locked = os_time_get_nano();
+    result = wsi_common_acquire_next_image2(&dev->physical_device->wsi_device,
+                                            device, pAcquireInfo, pImageIndex);
++   const int64_t acquire_done = os_time_get_nano();
+    simple_mtx_unlock(&chain->acquire_mutex);
++   fprintf(stderr, "ASL_TIMING acquire start_ns=%lld mutex_wait_ns=%lld hold_ns=%lld result=%d\n",
++           (long long)acquire_start, (long long)(acquire_locked - acquire_start),
++           (long long)(acquire_done - acquire_locked), result);
+ 
+    if (VN_DEBUG(WSI) && result != VK_SUCCESS) {
+       const int idx = result >= VK_SUCCESS ? *pImageIndex : -1;
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -3020,9 +3020,13 @@
+       }
+ 
+       /* Try to dispatch potential events. */
++      const int64_t dispatch_start = os_time_get_nano();
+       int ret = loader_wayland_dispatch(wsi_wl_surface->display->wl_display,
+                                         wsi_wl_surface->display->queue,
+                                         &end_time);
++      fprintf(stderr, "ASL_TIMING acquire_dispatch start_ns=%lld duration_ns=%lld result=%d\n",
++              (long long)dispatch_start,
++              (long long)(os_time_get_nano() - dispatch_start), ret);
+       if (ret == -1)
+          return VK_ERROR_OUT_OF_DATE_KHR;
+ 

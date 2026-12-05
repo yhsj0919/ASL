@@ -1,0 +1,196 @@
+--- a/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
++++ b/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
+@@ -20,7 +20,7 @@
+ #include "gpu_clock_pin.h"
+ #include "clock_domain.h"
+ 
+-extern int droiddeck_wayland_run(void);
++extern int droiddeck_wayland_run(const char *runtime_dir);
+ extern void droiddeck_wayland_set_scale_mode(int mode, int alignment);
+ extern void droiddeck_wayland_send_pointer(int action, int x, int y);
+ extern void droiddeck_wayland_send_touch(int action, int pointer_id, int x, int y);
+@@ -216,7 +216,7 @@
+ #define COMPOSITOR_NICE (-8)
+ 
+ static void *comp_thread(void *arg) {
+-    (void)arg;
++    char *runtime_dir = arg;
+     __android_log_print(ANDROID_LOG_INFO, TAG, "compositor thread starting");
+     pthread_setname_np(pthread_self(), "wl-compositor");
+     const id_t tid = (id_t)gettid();
+@@ -231,28 +231,30 @@
+                    (int)tid, after, refused > 0 ? strerror(refused) : "?");
+     else
+         droiddeck_log("perf", "compositor thread %d \"wl-compositor\": nice %d -> %d", (int)tid, before, after);
+-    droiddeck_wayland_run();
++    droiddeck_wayland_run(runtime_dir);
++    free(runtime_dir);
+     __android_log_print(ANDROID_LOG_INFO, TAG, "compositor thread exited");
+     if (t_attached) (*g_jvm)->DetachCurrentThread(g_jvm);
+     t_env = NULL; t_attached = 0;
+     return NULL;
+ }
+ 
+-static void set_runtime_dir(JNIEnv *env, jstring xdgRuntimeDir) {
+-    if (!xdgRuntimeDir) return;
+-    const char *dir = (*env)->GetStringUTFChars(env, xdgRuntimeDir, NULL);
+-    if (dir) {
+-        setenv("XDG_RUNTIME_DIR", dir, 1);
+-        (*env)->ReleaseStringUTFChars(env, xdgRuntimeDir, dir);
++static char *dup_jstr(JNIEnv *env, jstring s);
++
++static void start_thread(JNIEnv *env, jstring runtime_dir) {
++    const char *fallback = getenv("XDG_RUNTIME_DIR");
++    char *path = runtime_dir ? dup_jstr(env, runtime_dir) : (fallback ? strdup(fallback) : NULL);
++    if (!path) {
++        __android_log_print(ANDROID_LOG_ERROR, TAG, "missing compositor runtime directory");
++        return;
+     }
+-}
+-
+-static void start_thread(void) {
+-    pthread_t t;
+-    if (pthread_create(&t, NULL, comp_thread, NULL) == 0)
+-        pthread_detach(t);
+-    else
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, comp_thread, path) == 0) {
++        pthread_detach(thread);
++    } else {
++        free(path);
+         __android_log_print(ANDROID_LOG_ERROR, TAG, "pthread_create failed");
++    }
+ }
+ 
+ JNIEXPORT jint JNICALL
+@@ -282,8 +284,7 @@
+ JNIEXPORT void JNICALL
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeStart(JNIEnv *env, jclass clazz,
+                                                              jstring xdgRuntimeDir) {
+-    set_runtime_dir(env, xdgRuntimeDir);
+-    start_thread();
++    start_thread(env, xdgRuntimeDir);
+ }
+ 
+ static char *dup_jstr(JNIEnv *env, jstring s) {
+@@ -298,7 +299,6 @@
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeStartWithSurface(
+         JNIEnv *env, jclass clazz, jobject surface, jstring xdgRuntimeDir,
+         jstring driverPath, jstring libraryName, jstring nativeLibDir, jboolean allowDriverFallback) {
+-    set_runtime_dir(env, xdgRuntimeDir);
+     char *dp = dup_jstr(env, driverPath);
+     char *ln = dup_jstr(env, libraryName);
+     char *nl = dup_jstr(env, nativeLibDir);
+@@ -310,7 +310,7 @@
+         vk_present_set_window(win);
+         __android_log_print(ANDROID_LOG_INFO, TAG, "output window bound (%p)", (void *)win);
+     }
+-    start_thread();
++    start_thread(env, xdgRuntimeDir);
+ }
+ 
+ JNIEXPORT void JNICALL
+--- a/app/src/main/cpp/waylandcomp/src/compositor.c
++++ b/app/src/main/cpp/waylandcomp/src/compositor.c
+@@ -137,6 +137,7 @@
+ #define INPUT_SPACE_H 1080
+ 
+ static struct wl_display *g_display;
++static _Thread_local const char *runtime_path;
+ 
+ static struct client_info *g_clients;
+ 
+@@ -2929,9 +2930,8 @@
+     if (!k) { wl_client_post_no_memory(c); return; }
+     wl_resource_set_implementation(k, &keyboard_impl, NULL, keyboard_res_destroy);
+     if (g_nkbs < MAX_PTRS) { g_kbs[g_nkbs].kb = k; g_kbs[g_nkbs].focus = NULL; g_nkbs++; }
+-    const char *rt = getenv("XDG_RUNTIME_DIR");
+     char path[512];
+-    snprintf(path, sizeof(path), "%s/keymap.xkb", rt ? rt : ".");
++    snprintf(path, sizeof(path), "%s/keymap.xkb", runtime_path);
+     int fd = open(path, O_RDONLY | O_CLOEXEC);
+     if (fd >= 0) {
+         struct stat st;
+@@ -4362,12 +4362,10 @@
+ }
+ 
+ static void start_test_input(struct wl_event_loop *loop) {
+-    const char *rt = getenv("XDG_RUNTIME_DIR");
+     char path[512];
+     int fd;
+ 
+-    if (!rt || !*rt) return;
+-    snprintf(path, sizeof(path), "%s/test-input", rt);
++    snprintf(path, sizeof(path), "%s/test-input", runtime_path);
+     unlink(path);
+     if (mkfifo(path, 0600) != 0) return;
+     if ((fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC)) < 0) return;
+@@ -4377,7 +4375,8 @@
+ 
+ static struct wl_listener g_client_created = { .notify = on_client_created };
+ 
+-int droiddeck_wayland_run(void) {
++int droiddeck_wayland_run(const char *runtime_dir) {
++    runtime_path = runtime_dir;
+     wl_list_init(&g_surfaces);
+     wl_list_init(&g_toplevels);
+     wl_list_init(&g_outputs);
+@@ -4395,18 +4394,15 @@
+         return 1;
+     }
+ 
+-    const char *rt = getenv("XDG_RUNTIME_DIR");
+-    if (rt && *rt) {
+-        char p[512];
+-        snprintf(p, sizeof(p), "%s/wayland-0", rt);      unlink(p);
+-        snprintf(p, sizeof(p), "%s/wayland-0.lock", rt); unlink(p);
+-    }
+-    if (wl_display_add_socket(display, "wayland-0") != 0) {
+-        WLOGE("add_socket(wayland-0) failed in XDG_RUNTIME_DIR=%s (errno path/perms?)",
+-              rt ? rt : "(null)");
++    char socket_path[512];
++    int length = snprintf(socket_path, sizeof(socket_path), "%s/wayland-0", runtime_dir);
++    if (length < 0 || length >= (int)sizeof(socket_path) ||
++        wl_display_add_socket(display, socket_path) != 0) {
++        WLOGE("add_socket failed in compositor runtime directory %s", runtime_dir);
++        wl_display_destroy(display);
+         return 1;
+     }
+-    droiddeck_log("display", "Wayland compositor listening on %s/wayland-0", rt ? rt : "?");
++    droiddeck_log("display", "Wayland compositor listening on %s", socket_path);
+     wl_log_set_handler_server(wl_log_to_session);
+     /* A client that falls behind reading (gamescope at a few fps) must not be dropped for a full
+      * event buffer: libwayland's default is 4 KB per direction. */
+@@ -4430,7 +4426,7 @@
+     wl_global_create(display, &zwp_relative_pointer_manager_v1_interface, 1, NULL, bind_relative_pointer_manager);
+     droiddeck_ext_init(display);
+     ahb_swapchain_init(display);
+-    display_buffers_init(display);
++    display_buffers_init(display, runtime_dir);
+ 
+ 
+     droiddeck_color_init(display);
+--- a/app/src/main/cpp/waylandcomp/src/display_buffers.c
++++ b/app/src/main/cpp/waylandcomp/src/display_buffers.c
+@@ -318,9 +318,8 @@
+     }
+ }
+ 
+-void display_buffers_init(struct wl_display *display) {
++void display_buffers_init(struct wl_display *display, const char *dir) {
+     wl_list_init(&g_entries);
+-    const char *dir = getenv("XDG_RUNTIME_DIR");
+     struct sockaddr_un addr = {.sun_family = AF_UNIX};
+     if (!ahb_swapchain_advertised() || !dir) return;
+     if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/" DISPLAY_BUFFERS_SOCKET, dir) >= (int)sizeof(addr.sun_path)) {
+--- a/app/src/main/cpp/waylandcomp/src/display_buffers.h
++++ b/app/src/main/cpp/waylandcomp/src/display_buffers.h
+@@ -4,7 +4,7 @@
+ 
+ struct dmabuf_buffer;
+ 
+-void display_buffers_init(struct wl_display *display);
++void display_buffers_init(struct wl_display *display, const char *dir);
+ int display_buffers_offer_ubwc(uint32_t drm);
+ void display_buffers_withdraw_ubwc(void);
+ void display_buffers_match(struct wl_client *c, struct wl_resource *buffer, struct dmabuf_buffer *b);

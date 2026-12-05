@@ -1,0 +1,228 @@
+--- a/dependencies/runtime/codec/venc_proto.h
++++ b/dependencies/runtime/codec/venc_proto.h
+@@ -6,7 +6,7 @@
+ #define VENC_MAX_BUFFERS 16
+ #define VDEC_MAX_SURFACES 128
+ 
+-enum venc_msg { VENC_CONFIG = 1, VENC_FRAME = 2, VENC_DONE = 3, VENC_BITRATE = 4, VENC_TOUCH = 5, VDEC_CONFIG = 6, VDEC_CAPTURE = 7, VDEC_PACKET = 8, VDEC_RESULT = 9, VDEC_SUBMIT = 10, VDEC_RECEIVE = 11, VDEC_DRAIN = 12, VDEC_FLUSH = 13, VDEC_EVENT = 14, VDEC_PEEK = 15, VDEC_RECEIVE_PENDING = 16, VDEC_CONFIG_SURFACE = 17, VDEC_RAW_GET = 18, VDEC_RAW_RELEASE = 19 };
++enum venc_msg { VENC_CONFIG = 1, VENC_FRAME = 2, VENC_DONE = 3, VENC_BITRATE = 4, VENC_TOUCH = 5, VDEC_CONFIG = 6, VDEC_CAPTURE = 7, VDEC_PACKET = 8, VDEC_RESULT = 9, VDEC_SUBMIT = 10, VDEC_RECEIVE = 11, VDEC_DRAIN = 12, VDEC_FLUSH = 13, VDEC_EVENT = 14, VDEC_PEEK = 15, VDEC_RECEIVE_PENDING = 16, VDEC_CONFIG_SURFACE = 17, VDEC_RAW_GET = 18, VDEC_RAW_RELEASE = 19, VDEC_RECEIVE_PENDING_WITH_RAW = 20 };
+ enum venc_touch_action { VENC_TOUCH_DOWN = 0, VENC_TOUCH_MOVE = 1, VENC_TOUCH_UP = 2 };
+ enum venc_codec { VENC_H264 = 0, VENC_HEVC = 1, VDEC_HEVC_MAIN10 = 2 };
+ 
+@@ -98,4 +98,9 @@
+     int64_t pts_us;
+ };
+ 
++struct vdec_pending_reply {
++    struct vdec_event event;
++    struct vdec_raw_layout layout;
++};
++
+ #endif
+--- a/dependencies/runtime/codec/decode_client.h
++++ b/dependencies/runtime/codec/decode_client.h
+@@ -35,7 +35,7 @@
+ int asl_decoder_peek(asl_decoder *decoder, struct asl_decode_frame *frame);
+ int asl_decoder_receive(asl_decoder *decoder, uint32_t index, struct asl_decode_frame *frame);
+ int asl_decoder_receive_pending(asl_decoder *decoder, const int64_t *tokens, const uint8_t *keep_backing,
+-                                struct asl_decode_frame *frame);
++                                struct asl_decode_frame *frame, struct asl_nv12_surface *raw);
+ int asl_decoder_get_raw(asl_decoder *, uint32_t, struct asl_nv12_surface *);
+ int asl_decoder_release_raw(asl_decoder *, uint32_t);
+ int asl_decoder_drain(asl_decoder *decoder);
+--- a/dependencies/runtime/codec/decode_client.c
++++ b/dependencies/runtime/codec/decode_client.c
+@@ -2,6 +2,7 @@
+ #include "decode_client.h"
+ #include "venc_proto.h"
+ #include <errno.h>
++#include <stdbool.h>
+ #include <fcntl.h>
+ #include <linux/dma-heap.h>
+ #include <stdlib.h>
+@@ -201,14 +202,57 @@
+ }
+ 
+ int asl_decoder_receive_pending(asl_decoder *decoder, const int64_t *tokens, const uint8_t *keep_backing,
+-                                struct asl_decode_frame *frame) {
+-    struct vdec_receive_pending message = {.type = VDEC_RECEIVE_PENDING};
++                                struct asl_decode_frame *frame, struct asl_nv12_surface *raw) {
++    struct vdec_receive_pending message = {.type = VDEC_RECEIVE_PENDING_WITH_RAW};
+     memcpy(message.tokens, tokens, sizeof(message.tokens));
+     memcpy(message.keep_backing, keep_backing, sizeof(message.keep_backing));
+-    struct vdec_event event;
+-    int result = request(decoder, &message, sizeof(message), &event);
+-    if (result == 0) *frame = (struct asl_decode_frame){event.pts_us, event.flags, event.reserved};
+-    return result;
++    if (send_message(decoder->socket, &message, sizeof(message), -1) < 0) return -1;
++
++    struct vdec_pending_reply reply = {0};
++    struct iovec payload = {&reply, sizeof(reply)};
++    union { struct cmsghdr alignment; char bytes[CMSG_SPACE(sizeof(int) * 2)]; } control = {0};
++    struct msghdr response = {
++        .msg_iov = &payload, .msg_iovlen = 1,
++        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
++    };
++    ssize_t received;
++    do { received = recvmsg(decoder->socket, &response, MSG_CMSG_CLOEXEC); }
++    while (received < 0 && errno == EINTR);
++    if (received < 0) return -1;
++    int fd = -1;
++    unsigned count = 0;
++    for (struct cmsghdr *c = CMSG_FIRSTHDR(&response); c; c = CMSG_NXTHDR(&response, c)) {
++        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0))
++            continue;
++        const unsigned n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++        for (unsigned i = 0; i < n; ++i) {
++            int next;
++            memcpy(&next, CMSG_DATA(c) + i * sizeof(int), sizeof(next));
++            if (count++ == 0) fd = next;
++            else close(next);
++        }
++    }
++    const struct vdec_event event = reply.event;
++    const struct vdec_raw_layout layout = reply.layout;
++    const bool wants_fd = event.status == 0 && (event.flags & VDEC_EVENT_FRAME) && event.reserved == 1;
++    if (received != sizeof(reply) || (response.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
++        event.type != VDEC_EVENT || event.status < -1 || event.status > 1 || event.reserved > 1 ||
++        count != (unsigned)wants_fd ||
++        (wants_fd && (layout.status || !layout.stride || !layout.uv_offset ||
++                      layout.uv_offset >= layout.size || layout.uv_offset % layout.stride))) {
++        if (fd >= 0) close(fd);
++        return invalid(EPROTO);
++    }
++    if (event.status != 0) return event.status < 0 ? invalid(EIO) : event.status;
++    *frame = (struct asl_decode_frame){event.pts_us, event.flags, event.reserved};
++    if (wants_fd) {
++        raw->fd = fd;
++        raw->stride = layout.stride;
++        raw->uv_offset = layout.uv_offset;
++        raw->rows = layout.uv_offset / layout.stride;
++        raw->size = layout.size;
++    }
++    return 0;
+ }
+ 
+ static int control(asl_decoder *decoder, uint32_t type) {
+--- a/dependencies/runtime/codec/va_driver.c
++++ b/dependencies/runtime/codec/va_driver.c
+@@ -566,22 +566,25 @@
+         }
+     }
+     struct asl_decode_frame frame;
+-    int result=asl_decoder_receive_pending(c->decoder,tokens,keep_backing,&frame);
++    struct asl_nv12_surface raw={.fd=-1};
++    int result=asl_decoder_receive_pending(c->decoder,tokens,keep_backing,&frame,&raw);
+     if (result || !(frame.flags&VDEC_EVENT_FRAME))
+         return result ? result : ((frame.flags & VDEC_EVENT_EOS) ? -1 : 1);
+     for (unsigned i=0;i<VDEC_MAX_SURFACES;i++) {
+         if (tokens[i] && tokens[i]==frame.pts_us) {
+             struct surface *s=&drv->surfaces[c->surfaces[i]-1];
+             if (frame.raw) {
+-                s->raw_allocation=s->allocation;
+-                s->raw_fd=asl_decoder_get_raw(c->decoder,i,&s->raw_allocation);
+-                if (s->raw_fd<0) return -1;
++                raw.width=s->allocation.width;
++                raw.height=s->allocation.height;
++                s->raw_allocation=raw;
++                s->raw_fd=raw.fd;
+                 if (drv->trace_raw) fprintf(stderr,"ASL RAW lease slot=%u token=%lld\n",i,(long long)s->token);
+             }
+             s->state=SURFACE_READY;
+             return 0;
+         }
+     }
++    if (raw.fd>=0) close(raw.fd);
+     return -1;
+ }
+ static VAStatus end(VADriverContextP ctx,VAContextID id) {
+--- a/dependencies/runtime/codec/venc_server.cpp
++++ b/dependencies/runtime/codec/venc_server.cpp
+@@ -473,12 +473,14 @@
+         ATrace_endSection();
+     }
+ 
+-    vdec_event receive_pending(const vdec_receive_pending &request, ssize_t *deferred_release) {
++    vdec_event receive_pending(const vdec_receive_pending &request, ssize_t *deferred_release, uint32_t *selected) {
+         auto output = receive(0, true);
+         if (output.status || !(output.flags & VDEC_EVENT_FRAME)) return output;
+         for (uint32_t slot = 0; slot < VDEC_MAX_SURFACES; ++slot) {
+-            if (request.tokens[slot] && request.tokens[slot] == output.pts_us)
++            if (request.tokens[slot] && request.tokens[slot] == output.pts_us) {
++                *selected = slot;
+                 return receive(slot, false, deferred_release, request.keep_backing[slot]);
++            }
+         }
+         output.status = -1;
+         return output;
+@@ -863,15 +865,22 @@
+                 vdec_receive request;
+                 memcpy(&request, buf, sizeof request);
+                 send_event(decoder_.receive(request.capture));
+-            } else if (nfds == 0 && type == VDEC_RECEIVE_PENDING && n == (ssize_t)sizeof(vdec_receive_pending)) {
++            } else if (nfds == 0 && (type == VDEC_RECEIVE_PENDING || type == VDEC_RECEIVE_PENDING_WITH_RAW) &&
++                       n == (ssize_t)sizeof(vdec_receive_pending)) {
+                 vdec_receive_pending request;
+                 memcpy(&request, buf, sizeof request);
+                 ssize_t deferred_release = -1;
+-                const auto event = decoder_.receive_pending(request, &deferred_release);
++                uint32_t slot = VDEC_MAX_SURFACES;
++                const auto event = decoder_.receive_pending(request, &deferred_release, &slot);
+                 // The client reads the independent capture buffer. It can prepare
+                 // its next request while this thread returns the codec buffer.
+                 ATrace_beginSection("ASL decode output reply");
+-                send_event(event);
++                if (type == VDEC_RECEIVE_PENDING_WITH_RAW) {
++                    const struct vdec_pending_reply reply{event, decoder_.raw_layout(slot)};
++                    send_with_fd(&reply, sizeof(reply), event.reserved ? decoder_.raw_fd(slot) : -1);
++                } else {
++                    send_event(event);
++                }
+                 ATrace_endSection();
+                 decoder_.release_output(deferred_release);
+             } else if (nfds == 0 && (type == VDEC_RAW_GET || type == VDEC_RAW_RELEASE) &&
+@@ -882,18 +891,7 @@
+                 else {
+                     int fd=decoder_.raw_fd(request.capture);
+                     auto layout=decoder_.raw_layout(request.capture);
+-                    iovec iov{&layout,sizeof(layout)};
+-                    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+-                    msghdr msg{};
+-                    msg.msg_iov=&iov; msg.msg_iovlen=1;
+-                    if (fd>=0) {
+-                        msg.msg_control=control; msg.msg_controllen=sizeof(control);
+-                        auto *header=CMSG_FIRSTHDR(&msg);
+-                        header->cmsg_level=SOL_SOCKET; header->cmsg_type=SCM_RIGHTS;
+-                        header->cmsg_len=CMSG_LEN(sizeof(int));
+-                        memcpy(CMSG_DATA(header),&fd,sizeof(fd));
+-                    }
+-                    sendmsg(fd_,&msg,MSG_NOSIGNAL);
++                    send_with_fd(&layout, sizeof(layout), fd);
+                 }
+             } else if (nfds == 0 && type == VDEC_PEEK && n == (ssize_t)sizeof(uint32_t)) {
+                 send_event(decoder_.receive(0, true));
+@@ -909,6 +907,24 @@
+     }
+ 
+ private:
++    void send_with_fd(const void *data, size_t bytes, int fd) {
++        iovec payload{const_cast<void *>(data), bytes};
++        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
++        msghdr message{};
++        message.msg_iov = &payload;
++        message.msg_iovlen = 1;
++        if (fd >= 0) {
++            message.msg_control = control;
++            message.msg_controllen = sizeof(control);
++            auto *header = CMSG_FIRSTHDR(&message);
++            header->cmsg_level = SOL_SOCKET;
++            header->cmsg_type = SCM_RIGHTS;
++            header->cmsg_len = CMSG_LEN(sizeof(int));
++            memcpy(CMSG_DATA(header), &fd, sizeof(fd));
++        }
++        while (sendmsg(fd_, &message, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
++    }
++
+     void send_event(const vdec_event &event) {
+         send(fd_, &event, sizeof event, MSG_NOSIGNAL);
+     }

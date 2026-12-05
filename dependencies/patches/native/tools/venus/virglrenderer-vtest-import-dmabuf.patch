@@ -1,0 +1,179 @@
+--- a/vtest/vtest_protocol.h
++++ b/vtest/vtest_protocol.h
+@@ -27,7 +27,9 @@
+ 
+ #define VTEST_DEFAULT_SOCKET_NAME "/tmp/.virgl_test"
+ 
+-#define VTEST_PROTOCOL_VERSION 4
++#define VTEST_PROTOCOL_VERSION 5
++#define VCMD_RESOURCE_IMPORT_DMABUF 63
++#define VCMD_RESOURCE_IMPORT_DMABUF_SIZE 2
+ 
+ /* 32-bit length field */
+ /* 32-bit cmd field */
+--- a/vtest/vtest.h
++++ b/vtest/vtest.h
+@@ -88,6 +88,7 @@
+ int vtest_get_capset(uint32_t length_dw);
+ int vtest_context_init(uint32_t length_dw);
+ int vtest_resource_create_blob(uint32_t length_dw);
++int vtest_resource_import_dmabuf(uint32_t length_dw);
+ 
+ int vtest_sync_create(uint32_t length_dw);
+ int vtest_sync_unref(uint32_t length_dw);
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -473,41 +473,51 @@
+ static int
+ vtest_receive_fd(int socket_fd)
+ {
+-   struct cmsghdr *cmsgh;
+-   struct msghdr msgh = { 0 };
+-   char buf[CMSG_SPACE(sizeof(int))], c;
+-   struct iovec iovec;
+-
+-   iovec.iov_base = &c;
+-   iovec.iov_len = sizeof(char);
+-
+-   msgh.msg_name = NULL;
+-   msgh.msg_namelen = 0;
+-   msgh.msg_iov = &iovec;
+-   msgh.msg_iovlen = 1;
+-   msgh.msg_control = buf;
+-   msgh.msg_controllen = sizeof(buf);
+-   msgh.msg_flags = 0;
+-
+-   int size = recvmsg(socket_fd, &msgh, 0);
+-   if (size < 0) {
+-     return report_failure("recvmsg failed", -EINVAL);
+-   }
+-
+-   cmsgh = CMSG_FIRSTHDR(&msgh);
+-   if (!cmsgh) {
+-     return report_failure("No headers available", -EINVAL);
+-   }
+-
+-   if (cmsgh->cmsg_level != SOL_SOCKET) {
+-     return report_failure("invalid cmsg_level", -EINVAL);
+-   }
+-
+-   if (cmsgh->cmsg_type != SCM_RIGHTS) {
+-     return report_failure("invalid cmsg_type", -EINVAL);
+-   }
+-
+-   return *((int *) CMSG_DATA(cmsgh));
++   char byte;
++   struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
++   union {
++      struct cmsghdr align;
++      char bytes[CMSG_SPACE(sizeof(int))];
++   } control;
++   struct msghdr msg = {
++      .msg_iov = &iov,
++      .msg_iovlen = 1,
++      .msg_control = control.bytes,
++      .msg_controllen = sizeof(control.bytes),
++   };
++
++   ssize_t size;
++   do {
++      size = recvmsg(socket_fd, &msg, MSG_CMSG_CLOEXEC);
++   } while (size < 0 && errno == EINTR);
++   if (size <= 0)
++      return report_failure("recvmsg failed", -EINVAL);
++
++   int fd = -1;
++   bool valid = !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
++   for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg;
++        cmsg = CMSG_NXTHDR(&msg, cmsg)) {
++      if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
++         continue;
++      unsigned count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++      for (unsigned i = 0; i < count; i++) {
++         int received;
++         memcpy(&received, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(received));
++         if (fd < 0) {
++            fd = received;
++         } else {
++            close(received);
++            valid = false;
++         }
++      }
++   }
++
++   if (!valid || fd < 0) {
++      if (fd >= 0)
++         close(fd);
++      return report_failure("expected one file descriptor", -EINVAL);
++   }
++   return fd;
+ }
+ 
+ int vtest_buf_read(struct vtest_input *input, void *buf, int size)
+@@ -1447,6 +1457,56 @@
+    return 0;
+ }
+ 
++int vtest_resource_import_dmabuf(uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t size_words[VCMD_RESOURCE_IMPORT_DMABUF_SIZE];
++   uint32_t reply[] = { 1, VCMD_RESOURCE_IMPORT_DMABUF, 0 };
++
++   if (ctx->protocol_version < 5 || ctx->input->read != vtest_block_read ||
++       length_dw != VCMD_RESOURCE_IMPORT_DMABUF_SIZE ||
++       ctx->input->read(ctx->input, size_words, sizeof(size_words)) != sizeof(size_words))
++      return -EINVAL;
++
++   int fd = vtest_receive_fd(ctx->input->data.fd);
++   if (fd < 0)
++      return fd;
++
++   uint64_t size = size_words[0] | ((uint64_t)size_words[1] << 32);
++   off_t extent = lseek(fd, 0, SEEK_END);
++   struct vtest_resource *res = NULL;
++   if (extent > 0 && size && size <= (uint64_t)extent)
++      res = vtest_new_resource(0);
++   if (!res) {
++      close(fd);
++      return vtest_block_write(ctx->out_fd, reply, sizeof(reply));
++   }
++
++   const struct virgl_renderer_resource_import_blob_args args = {
++      .res_handle = res->res_id,
++      .blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D,
++      .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF,
++      .size = size,
++      .fd = fd,
++   };
++   /* Valid arguments transfer ownership even when resource allocation fails. */
++   if (virgl_renderer_resource_import_blob(&args)) {
++      vtest_unref_resource(res);
++      return vtest_block_write(ctx->out_fd, reply, sizeof(reply));
++   }
++
++   virgl_renderer_ctx_attach_resource(ctx->ctx_id, res->res_id);
++   reply[VTEST_CMD_DATA_START] = res->res_id;
++   int ret = vtest_block_write(ctx->out_fd, reply, sizeof(reply));
++   if (ret < 0) {
++      vtest_unref_resource(res);
++      return ret;
++   }
++
++   util_hash_table_set(ctx->resource_table, intptr_to_pointer(res->res_id), res);
++   return 0;
++}
++
+ int vtest_resource_unref(UNUSED uint32_t length_dw)
+ {
+    struct vtest_context *ctx = vtest_get_current_context();
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -706,6 +706,7 @@
+    HANDLER(GET_CAPSET,              get_capset,            false),
+    HANDLER(CONTEXT_INIT,            context_init,          false),
+    HANDLER(RESOURCE_CREATE_BLOB,    resource_create_blob,  true ),
++   HANDLER(RESOURCE_IMPORT_DMABUF,  resource_import_dmabuf, true ),
+    HANDLER(SYNC_CREATE,             sync_create,           true ),
+    HANDLER(SYNC_UNREF,              sync_unref,            true ),
+    HANDLER(SYNC_READ,               sync_read,             true ),

@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Linux 子系统</string>
+    <string name="runtime_pending">Linux 运行时尚未接入</string>
+    <string name="xwayland_installing">正在安装 Xwayland 基础依赖</string>
+    <string name="xwayland_ready">Xwayland 基础依赖已就绪</string>
+    <string name="xwayland_failed">Xwayland 安装失败，请重新打开 ASL 重试</string>
+    <string name="open_with_asl">用 ASL 打开</string>
+    <string name="install_in_asl">安装到 ASL</string>
+</resources>

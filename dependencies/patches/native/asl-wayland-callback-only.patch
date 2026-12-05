@@ -1,0 +1,59 @@
+diff --git a/app/src/main/cpp/waylandcomp/src/compositor.c b/app/src/main/cpp/waylandcomp/src/compositor.c
+--- a/app/src/main/cpp/waylandcomp/src/compositor.c
++++ b/app/src/main/cpp/waylandcomp/src/compositor.c
+@@ -308,6 +308,7 @@
+     g_pace.distinct++;
+ }
+ static int64_t g_last_vsync_ns;
++static int g_callback_only_pending;
+ static int64_t g_tick_vsync_ns;
+ static int64_t g_refresh_ns = 16666667;
+ static struct wl_event_source *g_fallback_timer;
+@@ -1344,6 +1345,14 @@
+ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
+     struct surface *s = wl_resource_get_user_data(r);
+     struct surface *child;
++    const struct droiddeck_color *before_color = droiddeck_color_of(s->resource);
++    unsigned before_identity = before_color ? before_color->identity : 0;
++    int callback_only = (s->role == ROLE_SUBSURFACE && s->sub_desync && s->dmabuf && s->has_content) &&
++        !s->pending_attach && !s->pending_dst_set && !s->pending_src_set &&
++        !s->pending_opaque_set && !s->pending_damage_buf.n && !s->pending_damage_local.n &&
++        wl_list_empty(&s->pending_feedback) &&
++        !wl_list_empty(&s->pending_frames) &&
++        g_last_vsync_ns && now_ns() - g_last_vsync_ns < 100000000LL;
+ 
+     if (s->xdg_toplevel && !s->toplevel_committed) {
+         s->toplevel_committed = 1;
+@@ -1414,6 +1423,7 @@
+ 
+     wl_list_for_each(child, &s->children, child_link) {
+         if (child->sub_pending) {
++            callback_only = 0;
+             child->sub_x = child->sub_pending_x;
+             child->sub_y = child->sub_pending_y;
+             child->sub_pending = 0;
+@@ -1431,7 +1441,11 @@
+         if (s->has_content) map_toplevel(s);
+         else unmap_toplevel(s);
+     }
+-    schedule_render();
++    const struct droiddeck_color *after_color = droiddeck_color_of(s->resource);
++    if (callback_only && before_identity == (after_color ? after_color->identity : 0))
++        g_callback_only_pending = 1;
++    else
++        schedule_render();
+ }
+ static void surface_set_buffer_transform(struct wl_client *c, struct wl_resource *r, int32_t t) {}
+ static void surface_set_buffer_scale(struct wl_client *c, struct wl_resource *r, int32_t s) {}
+@@ -2999,6 +3013,11 @@
+     }
+     if (g_dirty && scene_held_for_limit(now, g_scene_due_ns, g_fps_limit, g_release_unpaced)) return;
+     if (g_dirty && !scene_waits_for_game(now)) render_scene();
++    else if (!g_dirty && g_callback_only_pending) {
++        fire_all_frames();
++        wl_display_flush_clients(g_display);
++    }
++    g_callback_only_pending = 0;
+ }
+ 
+ 

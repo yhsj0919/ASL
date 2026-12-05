@@ -1,0 +1,59 @@
+egl: keep accelerated Zink distinct from the software EGL device
+
+--- a/src/egl/main/egldevice.h
++++ b/src/egl/main/egldevice.h
+@@ -41,6 +41,7 @@
+ #endif
+ 
+ extern _EGLDevice _eglSoftwareDevice;
++extern _EGLDevice _eglDrmlessAcceleratedDevice;
+ 
+ void
+ _eglFiniDevice(void);
+--- a/src/egl/main/egldevice.c
++++ b/src/egl/main/egldevice.c
+@@ -90,10 +90,16 @@
+    _eglGlobal.DeviceList = NULL;
+ }
+ 
++/* A display can render via Vulkan without an enumerable DRM device. */
++_EGLDevice _eglDrmlessAcceleratedDevice = { .extensions = "" };
++
+ EGLBoolean
+ _eglCheckDeviceHandle(EGLDeviceEXT device)
+ {
+    _EGLDevice *cur;
++
++   if (device == (EGLDeviceEXT)&_eglDrmlessAcceleratedDevice)
++      return EGL_TRUE;
+ 
+    simple_mtx_lock(_eglGlobal.Mutex);
+    cur = _eglGlobal.DeviceList;
+@@ -328,10 +334,7 @@
+ {
+ #ifdef HAVE_LIBDRM
+    drmDevicePtr device = _eglDeviceDrm(dev);
+-   /* Software device does not have render node. */
+-   const char *render_node =
+-      _eglDeviceSupports(dev, _EGL_DEVICE_SOFTWARE) ?
+-      "" : device->nodes[DRM_NODE_RENDER];
++   const char *render_node = device ? device->nodes[DRM_NODE_RENDER] : "";
+ #endif
+ 
+    switch (name) {
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -814,6 +814,13 @@
+    struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+    _EGLDevice *dev;
+    int render_fd;
++
++   /* The software loader can host a hardware-accelerated pipe screen. */
++   if (software && dri2_dpy->fd_render_gpu < 0 &&
++       dri2_dpy->dri_screen_render_gpu->base.screen->caps.accelerated) {
++      disp->Device = &_eglDrmlessAcceleratedDevice;
++      return EGL_TRUE;
++   }
+ 
+    /* If we're not software, we need a DRM node FD */
+    assert(software || dri2_dpy->fd_render_gpu >= 0);

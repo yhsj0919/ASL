@@ -1,0 +1,76 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -261,6 +261,7 @@
+     int below_parent;
+     int sub_desync;
+     int dialog_configure_width, dialog_configure_height;
++    int startup_dialog;
+     int fullscreen;
+     int toplevel_committed;
+ 
+@@ -1747,6 +1748,10 @@
+ static void xdg_toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *id) {
+     struct surface *s = wl_resource_get_user_data(r);
+     if (s && id && !strcmp(id, "droiddeck-cardboard-vr")) s->keep_on_top = 1;
++    if (s && id && !strcmp(id, "org.asl.Xwayland.dialog")) {
++        s->startup_dialog = 1;
++        if (s->xdg_surface && s->toplevel_committed) send_toplevel_configure(s);
++    }
+ }
+ static void xdg_toplevel_show_menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat,
+                                    uint32_t serial, int32_t x, int32_t y) {}
+@@ -1765,9 +1770,10 @@
+         st = wl_array_add(&states, sizeof(uint32_t));
+         *st = XDG_TOPLEVEL_STATE_FULLSCREEN;
+     }
+-    int width = s->parent ? s->dialog_configure_width : g_output_w;
+-    int height = s->parent ? s->dialog_configure_height : g_output_h;
+-    if (s->parent && wl_resource_get_version(s->xdg_toplevel) >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION)
++    const int dialog = s->parent || s->startup_dialog;
++    int width = dialog ? s->dialog_configure_width : g_output_w;
++    int height = dialog ? s->dialog_configure_height : g_output_h;
++    if (dialog && wl_resource_get_version(s->xdg_toplevel) >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION)
+         xdg_toplevel_send_configure_bounds(s->xdg_toplevel, g_output_w * 4 / 5, g_output_h * 4 / 5);
+     xdg_toplevel_send_configure(s->xdg_toplevel, width > 0 ? width : 0,
+                                 height > 0 ? height : 0, &states);
+@@ -2189,7 +2195,7 @@
+         dl->cap = cap;
+     }
+     int blend = surface_translucent(s, dw, dh) ? VKP_BLEND_ALPHA : 0;
+-    if (s->parent) {
++    if (s->parent || s->startup_dialog) {
+         if (s->role == ROLE_TOPLEVEL) blend |= VKP_BLEND_DIALOG;
+         else if (s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "xdg_popup"))
+             blend |= VKP_BLEND_MENU;
+@@ -2247,12 +2253,15 @@
+     if (g_desktop && g_desktop_w > 0) { *w = g_desktop_w; *h = g_desktop_h; return; }
+     *w = *h = 0;
+     wl_list_for_each(s, &g_toplevels, toplevel_link) {
+-        if (s->parent) continue;
++        if (s->parent || s->startup_dialog) continue;
+         int sw, sh;
+         surface_size(s, &sw, &sh);
+         if ((long long)sw * sh > best) { best = (long long)sw * sh; *w = sw; *h = sh; }
+     }
+-    if (*w <= 0 || *h <= 0) { *w = INPUT_SPACE_W; *h = INPUT_SPACE_H; }
++    if (*w <= 0 || *h <= 0) {
++        *w = g_output_w > 0 ? g_output_w : INPUT_SPACE_W;
++        *h = g_output_h > 0 ? g_output_h : INPUT_SPACE_H;
++    }
+ }
+ 
+ static void fire_all_frames(void) {
+@@ -2658,6 +2667,13 @@
+     if (g_desktop && !g_hide_shell) add_tree(&dl, g_desktop, 0, 0, 0);
+     wl_list_for_each(s, &g_toplevels, toplevel_link) {
+         if (s->parent || (g_desktop && !s->placed)) continue;
++        if (s->startup_dialog) {
++            int sw, sh;
++            surface_size(s, &sw, &sh);
++            s->x = w > sw ? (w - sw) / 2 : 0;
++            s->y = h > sh ? (h - sh) / 2 : 0;
++            s->placed = 1;
++        }
+         place_dialogs(s);
+         if (g_hide_shell && !strcmp(client_name(wl_resource_get_client(s->resource)), "explorer.exe")) continue;
+         add_tree(&dl, s, s->placed ? s->x : 0, s->placed ? s->y : 0, 0);

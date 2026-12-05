@@ -1,0 +1,70 @@
+--- a/hw/xwayland/xwayland-shm.c
++++ b/hw/xwayland/xwayland-shm.c
+@@ -54,6 +54,8 @@
+     struct wl_buffer *buffer;
+     void *data;
+     size_t size;
++    int linear_fd;
++    Bool imported_linear;
+ };
+ 
+ #ifndef HAVE_MKOSTEMP
+@@ -362,8 +364,17 @@
+         return NULL;
+     }
+ 
++    backing->linear_fd = fcntl(fds[0], F_DUPFD_CLOEXEC, 0);
++    if (backing->linear_fd < 0) {
++        munmap(backing->data, backing->size);
++        free(backing);
++        return NULL;
++    }
++    backing->imported_linear = TRUE;
++
+     pixmap = fbCreatePixmap(screen, 0, 0, depth, 0);
+     if (!pixmap) {
++        close(backing->linear_fd);
+         munmap(backing->data, backing->size);
+         free(backing);
+         return NULL;
+@@ -383,6 +394,23 @@
+ }
+ 
+ static int
++xwl_shm_export_linear(ScreenPtr screen, PixmapPtr pixmap, int *fds,
++                      uint32_t *strides, uint32_t *offsets, uint64_t *modifier)
++{
++    struct xwl_pixmap *backing = xwl_pixmap_get(pixmap);
++    if (!backing || !backing->imported_linear)
++        return 0;
++
++    fds[0] = fcntl(backing->linear_fd, F_DUPFD_CLOEXEC, 0);
++    if (fds[0] < 0)
++        return 0;
++    strides[0] = pixmap->devKind;
++    offsets[0] = 0;
++    *modifier = DRM_FORMAT_MOD_LINEAR;
++    return 1;
++}
++
++static int
+ xwl_shm_linear_formats(ScreenPtr screen, CARD32 *count, CARD32 **formats)
+ {
+     *formats = malloc(2 * sizeof(**formats));
+@@ -425,6 +453,7 @@
+     static const dri3_screen_info_rec info = {
+         .version = 2,
+         .pixmap_from_fds = xwl_shm_import_linear,
++        .fds_from_pixmap = xwl_shm_export_linear,
+         .get_formats = xwl_shm_linear_formats,
+         .get_modifiers = xwl_shm_linear_modifiers,
+         .get_drawable_modifiers = xwl_shm_linear_drawable_modifiers,
+@@ -449,6 +478,8 @@
+         if (xwl_pixmap->buffer)
+             wl_buffer_destroy(xwl_pixmap->buffer);
+         munmap(xwl_pixmap->data, xwl_pixmap->size);
++        if (xwl_pixmap->imported_linear)
++            close(xwl_pixmap->linear_fd);
+         free(xwl_pixmap);
+     }
+ 

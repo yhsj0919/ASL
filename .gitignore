@@ -1,0 +1,12 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+*.jks
+
+# Local copies of superseded build archives.
+/dependencies/runtime/codec/experiments/ffmpeg-asl-eof/prebuilt/8.0.1-3ubuntu2+asl1-arm64/
+/dependencies/runtime/codec/experiments/ffmpeg-asl-eof/prebuilt/8.0.4-3ubuntu2+asl1-arm64/
+/dependencies/runtime/codec/experiments/ffmpeg-asl-eof/prebuilt/8.0.4-3ubuntu2+asl2-arm64/
+/dependencies/runtime/codec/experiments/ffmpeg-asl-eof/prebuilt/8.0.4-3ubuntu2+asl3-arm64/ASL-debug-ffmpeg-8.0.4-3ubuntu2+asl3.apk
+/dependencies/runtime/codec/experiments/ffmpeg-asl-eof/prebuilt/8.0.4-3ubuntu2+asl3-arm64/ASL-debug-ffmpeg-8.0.4-3ubuntu2+asl3.apk.sha256

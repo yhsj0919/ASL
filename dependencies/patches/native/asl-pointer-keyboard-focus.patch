@@ -1,0 +1,15 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -4014,7 +4014,11 @@
+     }
+     if (button && pressed && !(k && k->is_lock)) {
+         struct surface *clicked = toplevel_at(g_ptr_x, g_ptr_y);
+-        if (clicked) g_ime_click = clicked;
++        if (clicked) {
++            g_ime_click = clicked;
++            if (keyboard_for(wl_resource_get_client(clicked->resource)))
++                keyboard_focus(clicked->resource);
++        }
+         droiddeck_text_input_refocus();
+     }
+     wl_display_flush_clients(g_display);

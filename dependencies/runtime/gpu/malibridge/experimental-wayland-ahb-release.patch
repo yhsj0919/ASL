@@ -1,0 +1,11 @@
+--- a/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
++++ b/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
+@@ -111,7 +111,7 @@
+ static void send_deferred_release(struct ahb_buf *ab) {
+     if (vkp_completion_unknown()) return;
+     if (ab->release_pending && ab->resource)
+-        droiddeck_release_buffer(ab->surface, ab->resource, ab->surface != NULL, ab->deferred_ns);
++        droiddeck_release_buffer(ab->surface, ab->resource, 0, ab->deferred_ns);
+     ab->release_pending = 0;
+     ab->surface = NULL;
+ }

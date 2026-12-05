@@ -1,0 +1,432 @@
+--- a/app/src/main/cpp/waylandcomp/src/compositor.c
++++ b/app/src/main/cpp/waylandcomp/src/compositor.c
+@@ -683,6 +683,7 @@
+ static unsigned g_vsync_reads;
+ static int g_input_pipe[2] = {-1, -1};
+ struct input_msg { int type; int p1; int p2; int p3; int p4; };
++enum { INPUT_STOP = 23 };
+ 
+ struct surface;
+ static void constraints_surface_gone(struct surface *s);
+@@ -4043,6 +4044,15 @@
+     (void)n;
+ }
+ 
++bool droiddeck_wayland_request_stop(void) {
++    if (g_input_pipe[1] < 0) return false;
++    const struct input_msg message = { .type = INPUT_STOP };
++    ssize_t size;
++    do { size = write(g_input_pipe[1], &message, sizeof(message)); }
++    while (size < 0 && errno == EINTR);
++    return size == (ssize_t)sizeof(message);
++}
++
+ static int on_input_readable(int fd, uint32_t mask, void *data) {
+     struct input_msg m;
+     int vsync = 0;
+@@ -4069,6 +4079,9 @@
+         case 20: stream_take(); break;
+         case 21: if (!m.p1) stream_forget_all(); schedule_render(); break;
+         case 22: schedule_render(); break;
++        case INPUT_STOP:
++            wl_display_terminate(g_display);
++            return 0;
+         default: deliver_pointer(&m); break;
+         }
+     }
+@@ -4361,6 +4374,12 @@
+     return 0;
+ }
+ 
++extern void droiddeck_dmabuf_close_format_table(void);
++extern void droiddeck_ext_shutdown(void);
++extern void ahb_swapchain_shutdown(void);
++static int g_test_input_fd = -1;
++static struct wl_event_source *g_test_input_source;
++
+ static void start_test_input(struct wl_event_loop *loop) {
+     const char *rt = getenv("XDG_RUNTIME_DIR");
+     char path[512];
+@@ -4372,6 +4391,7 @@
+     if (mkfifo(path, 0600) != 0) return;
+     if ((fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC)) < 0) return;
+-    wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, on_test_input, NULL);
++    g_test_input_source = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, on_test_input, NULL);
++    g_test_input_fd = fd;
+ }
+ 
+ 
+@@ -4446,7 +4466,8 @@
+     g_display = display;
++    struct wl_event_source *input_source = NULL;
+     if (pipe2(g_input_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+-        wl_event_loop_add_fd(wl_display_get_event_loop(display), g_input_pipe[0],
++        input_source = wl_event_loop_add_fd(wl_display_get_event_loop(display), g_input_pipe[0],
+                              WL_EVENT_READABLE, on_input_readable, NULL);
+     } else {
+         WLOGE("input pipe creation failed");
+     }
+@@ -4457,6 +4478,35 @@
+     g_output_announced_refresh_mhz = atomic_load(&g_output_refresh_mhz);
+     wl_display_run(display);
+ 
++    vk_present_set_window(NULL);
++    vkp_apply_window_request();
++    wl_display_destroy_clients(display);
++    stream_forget_all();
++    struct wl_event_source *sources[] = {
++        g_render_idle, g_frame_timer, g_fallback_timer, g_stats_timer,
++        g_release_source, g_test_input_source, input_source,
++    };
++    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++)
++        if (sources[i]) wl_event_source_remove(sources[i]);
++    display_buffers_shutdown();
++    droiddeck_ext_shutdown();
++    ahb_swapchain_shutdown();
++    droiddeck_dmabuf_close_format_table();
++    for (int i = 0; i < 2; i++) {
++        if (g_input_pipe[i] >= 0) close(g_input_pipe[i]);
++        g_input_pipe[i] = -1;
++    }
+     wl_display_destroy(display);
++    g_display = NULL;
++    g_render_idle = g_frame_timer = g_fallback_timer = g_stats_timer = g_release_source = NULL;
++    if (g_release_timer_fd >= 0) close(g_release_timer_fd);
++    g_release_timer_fd = -1;
++    if (g_test_input_fd >= 0) close(g_test_input_fd);
++    g_test_input_fd = -1;
++    vkp_shutdown();
++    pthread_mutex_lock(&g_log_lock);
++    if (g_log) fclose(g_log);
++    g_log = NULL;
++    pthread_mutex_unlock(&g_log_lock);
+     return 0;
+ }
+--- a/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
++++ b/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
+@@ -30,6 +30,7 @@
+ extern int droiddeck_hud_frame_times(float *out, int len, int64_t *total);
+ extern void droiddeck_wayland_send_key(int evdev, int state);
+ extern void droiddeck_wayland_close_focused_toplevel(void);
++extern bool droiddeck_wayland_request_stop(void);
+ extern int  droiddeck_focus_takes_touch(void);
+ extern int  droiddeck_cursor_input_pos(int *x, int *y);
+ extern void droiddeck_wayland_send_scene_input(int type, int a, int b);
+@@ -384,6 +385,14 @@
+ }
+ 
+ JNIEXPORT jboolean JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeRequestStop(
++        JNIEnv *env, jclass clazz) {
++    (void)env;
++    (void)clazz;
++    return droiddeck_wayland_request_stop() ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jboolean JNICALL
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeFocusTakesTouch(
+         JNIEnv *env, jclass clazz) {
+     (void)env; (void)clazz;
+--- a/app/src/main/cpp/waylandcomp/src/wl_dmabuf.c
++++ b/app/src/main/cpp/waylandcomp/src/wl_dmabuf.c
+@@ -188,6 +188,12 @@
+ struct dmabuf_fmt_entry { uint32_t format; uint32_t pad; uint64_t modifier; };
+ 
+ static int g_fmt_table_fd = -1;
++
++void droiddeck_dmabuf_close_format_table(void) {
++    if (g_fmt_table_fd >= 0) close(g_fmt_table_fd);
++    g_fmt_table_fd = -1;
++}
++
+ static size_t g_fmt_table_size;
+ static uint16_t g_fmt_table_n;
+ dev_t g_main_device;
+--- a/app/src/main/cpp/waylandcomp/src/vk_present.h
++++ b/app/src/main/cpp/waylandcomp/src/vk_present.h
+@@ -11,6 +11,7 @@
+ 
+ void vk_present_set_window(ANativeWindow *window);
+ int vkp_apply_window_request(void);
++void vkp_shutdown(void);
+ 
+ int vkp_quest_layer_presentation(void);
+ 
+--- a/app/src/main/cpp/waylandcomp/src/vk_present.c
++++ b/app/src/main/cpp/waylandcomp/src/vk_present.c
+@@ -2977,3 +2977,49 @@
+     if (g_dev_state == 1)
+         g_vk.EndCommandBuffer(g_cmds[0]);
+ }
++
++void vkp_shutdown(void) {
++    if (vkp_completion_unknown()) return;
++    if (g_dev) {
++        if (g_dev_state == 1 && g_vk.DeviceWaitIdle(g_dev) != VK_SUCCESS) return;
++        if (g_dev_state == 1) {
++            vkp_image_destroy(g_rb);
++            g_rb = NULL;
++        }
++        vkp_effects_destroy();
++        hdrc_destroy();
++        destroy_scene_image();
++        struct vkp_img_slot *slots[] = {&g_mixed, &g_hdrscene, &g_fgscene};
++        for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
++            struct vkp_img_slot *slot = slots[i];
++            if (slot->img) blendp_forget_image(slot->img);
++            if (slot->img) g_vk.DestroyImage(g_dev, slot->img, NULL);
++            if (slot->mem) g_vk.FreeMemory(g_dev, slot->mem, NULL);
++        }
++        if (g_black_img) g_vk.DestroyImage(g_dev, g_black_img, NULL);
++        if (g_black_mem) g_vk.FreeMemory(g_dev, g_black_mem, NULL);
++        for (int i = 0; i < MAX_PRESENTS; i++) {
++            if (g_acqs[i]) g_vk.DestroySemaphore(g_dev, g_acqs[i], NULL);
++            if (g_rnds[i]) g_vk.DestroySemaphore(g_dev, g_rnds[i], NULL);
++        }
++        if (g_wait_sem) g_vk.DestroySemaphore(g_dev, g_wait_sem, NULL);
++        if (g_swapchain) g_vk.DestroySwapchainKHR(g_dev, g_swapchain, NULL);
++        PFN_vkDestroyFence destroy_fence =
++            (PFN_vkDestroyFence)g_vk.GetDeviceProcAddr(g_dev, "vkDestroyFence");
++        PFN_vkDestroyCommandPool destroy_pool =
++            (PFN_vkDestroyCommandPool)g_vk.GetDeviceProcAddr(g_dev, "vkDestroyCommandPool");
++        PFN_vkDestroyDevice destroy_device =
++            (PFN_vkDestroyDevice)g_vk.GetDeviceProcAddr(g_dev, "vkDestroyDevice");
++        if (g_fence) destroy_fence(g_dev, g_fence, NULL);
++        if (g_pool) destroy_pool(g_dev, g_pool, NULL);
++        destroy_device(g_dev, NULL);
++        g_dev = VK_NULL_HANDLE;
++    }
++    if (g_surface) g_vk.DestroySurfaceKHR(g_inst, g_surface, NULL);
++    if (g_inst) g_vk.DestroyInstance(g_inst, NULL);
++    g_inst = VK_NULL_HANDLE;
++    free(g_images);
++    vk_loader_close();
++    vk_present_set_driver(NULL, NULL, NULL);
++    g_dev_state = -1;
++}
+--- a/app/src/main/cpp/waylandcomp/src/droiddeck_ext.c
++++ b/app/src/main/cpp/waylandcomp/src/droiddeck_ext.c
+@@ -21,6 +21,8 @@
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+ static struct host_msg *g_head, *g_tail;
++static struct wl_event_source *g_wake_source;
++static int g_stopped;
+ static int g_wake[2] = {-1, -1};
+ 
+ static void host_post(enum host_kind kind, const char *text, size_t len, int a, int b) {
+@@ -35,14 +37,20 @@
+         m->len = len;
+     }
+     pthread_mutex_lock(&g_mu);
++    if (g_stopped) {
++        pthread_mutex_unlock(&g_mu);
++        free(m->text);
++        free(m);
++        return;
++    }
+     if (g_tail) g_tail->next = m; else g_head = m;
+     g_tail = m;
+-    pthread_mutex_unlock(&g_mu);
+     if (g_wake[1] >= 0) {
+         char c = 1;
+         ssize_t n = write(g_wake[1], &c, 1);
+         (void)n;
+     }
++    pthread_mutex_unlock(&g_mu);
+ }
+ 
+ void droiddeck_host_clipboard_text(const char *utf8, int len) {
+@@ -104,7 +112,7 @@
+ void droiddeck_ext_init(struct wl_display *display) {
+     struct wl_event_loop *loop = wl_display_get_event_loop(display);
+     if (pipe2(g_wake, O_CLOEXEC | O_NONBLOCK) == 0) {
+-        wl_event_loop_add_fd(loop, g_wake[0], WL_EVENT_READABLE, on_wake, NULL);
++        g_wake_source = wl_event_loop_add_fd(loop, g_wake[0], WL_EVENT_READABLE, on_wake, NULL);
+         pthread_mutex_lock(&g_mu);
+         int queued = g_head != NULL;
+         pthread_mutex_unlock(&g_mu);
+@@ -116,3 +124,21 @@
+     toplevel_icon_init(display);
+     single_pixel_init(display);
+ }
++
++void droiddeck_ext_shutdown(void) {
++    if (g_wake_source) wl_event_source_remove(g_wake_source);
++    pthread_mutex_lock(&g_mu);
++    g_stopped = 1;
++    for (int i = 0; i < 2; i++) {
++        if (g_wake[i] >= 0) close(g_wake[i]);
++        g_wake[i] = -1;
++    }
++    while (g_head) {
++        struct host_msg *message = g_head;
++        g_head = message->next;
++        free(message->text);
++        free(message);
++    }
++    g_tail = NULL;
++    pthread_mutex_unlock(&g_mu);
++}
+--- a/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
++++ b/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
+@@ -63,6 +63,7 @@
+ static pthread_mutex_t g_rel_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct released *g_rel;
+ static int g_rel_n, g_rel_cap;
++static struct wl_event_source *g_rel_source;
+ static int g_rel_pipe[2] = {-1, -1};
+ 
+ struct chain_seen { struct wl_client *client; int w, h; uint32_t image_count; uint64_t modifier; uint32_t format; };
+@@ -173,6 +174,11 @@
+ 
+ void ahb_swapchain_layer_released(void *token, int release_fd) {
+     pthread_mutex_lock(&g_rel_lock);
++    if (g_rel_pipe[1] < 0) {
++        pthread_mutex_unlock(&g_rel_lock);
++        if (release_fd >= 0) close(release_fd);
++        return;
++    }
+     if (g_rel_n == g_rel_cap) {
+         int cap = g_rel_cap ? g_rel_cap * 2 : 16;
+         struct released *n = realloc(g_rel, (size_t)cap * sizeof(*n));
+@@ -180,8 +186,9 @@
+         g_rel = n; g_rel_cap = cap;
+     }
+     g_rel[g_rel_n++] = (struct released){(uint64_t)(uintptr_t)token, release_fd};
++    char c = 1;
++    if (write(g_rel_pipe[1], &c, 1) < 0) {}
+     pthread_mutex_unlock(&g_rel_lock);
+-    if (g_rel_pipe[1] >= 0) { char c = 1; if (write(g_rel_pipe[1], &c, 1) < 0) {} }
+ }
+ 
+ 
+@@ -426,7 +433,7 @@
+         g_rel_pipe[0] = g_rel_pipe[1] = -1;
+         return;
+     }
+-    wl_event_loop_add_fd(g_loop, g_rel_pipe[0], WL_EVENT_READABLE, on_release_pipe, NULL);
++    g_rel_source = wl_event_loop_add_fd(g_loop, g_rel_pipe[0], WL_EVENT_READABLE, on_release_pipe, NULL);
+     if (!wl_global_create(display, &droiddeck_ahb_v1_interface, 2, NULL, bind_ahb)) {
+         droiddeck_log("error", "zero-copy: droiddeck_ahb_v1 global creation failed");
+         return;
+@@ -435,3 +442,18 @@
+     droiddeck_log("layer", "zero-copy: droiddeck_ahb_v1 version 2 advertised (games built for it present their own gralloc buffers while the switch is on)");
+     ahb_swapchain_set_mode(g_zero_copy, 0);
+ }
++
++void ahb_swapchain_shutdown(void) {
++    if (g_rel_source) wl_event_source_remove(g_rel_source);
++    pthread_mutex_lock(&g_rel_lock);
++    for (int i = 0; i < 2; i++) {
++        if (g_rel_pipe[i] >= 0) close(g_rel_pipe[i]);
++        g_rel_pipe[i] = -1;
++    }
++    for (int i = 0; i < g_rel_n; i++)
++        if (g_rel[i].fd >= 0) close(g_rel[i].fd);
++    free(g_rel);
++    g_rel = NULL;
++    g_rel_n = g_rel_cap = 0;
++    pthread_mutex_unlock(&g_rel_lock);
++}
+--- a/app/src/main/cpp/waylandcomp/src/display_buffers.h
++++ b/app/src/main/cpp/waylandcomp/src/display_buffers.h
+@@ -5,6 +5,7 @@
+ struct dmabuf_buffer;
+ 
+ void display_buffers_init(struct wl_display *display);
++void display_buffers_shutdown(void);
+ int display_buffers_offer_ubwc(uint32_t drm);
+ void display_buffers_withdraw_ubwc(void);
+ void display_buffers_match(struct wl_client *c, struct wl_resource *buffer, struct dmabuf_buffer *b);
+--- a/app/src/main/cpp/waylandcomp/src/display_buffers.c
++++ b/app/src/main/cpp/waylandcomp/src/display_buffers.c
+@@ -46,6 +46,7 @@
+     int logged_w, logged_h;
+     uint32_t logged_format;
+     struct wl_event_source *src;
++    struct wl_list link;
+ };
+ 
+ struct entry {
+@@ -59,7 +60,10 @@
+     struct wl_list link;
+ };
+ 
+-static struct wl_list g_entries;
++static struct wl_list g_entries, g_peers;
++static struct wl_event_source *g_listener;
++static int g_listen_fd = -1;
++static struct sockaddr_un g_socket;
+ static struct wl_event_loop *g_loop;
+ static uint64_t g_next_id = 1;
+ static int g_refused_logged;
+@@ -259,6 +263,7 @@
+         if (e->peer == p) entry_free(e);
+     wl_event_source_remove(p->src);
+     close(p->fd);
++    wl_list_remove(&p->link);
+     free(p);
+ }
+ 
+@@ -294,7 +299,8 @@
+     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0) p->pid = cred.pid;
+     p->fd = c;
+     p->src = wl_event_loop_add_fd(g_loop, c, WL_EVENT_READABLE, on_peer, p);
+-    if (!p->src) { close(c); free(p); }
++    if (!p->src) { close(c); free(p); return 0; }
++    wl_list_insert(&g_peers, &p->link);
+     return 0;
+ }
+ 
+@@ -320,6 +326,7 @@
+ 
+ void display_buffers_init(struct wl_display *display) {
+     wl_list_init(&g_entries);
++    wl_list_init(&g_peers);
+     const char *dir = getenv("XDG_RUNTIME_DIR");
+     struct sockaddr_un addr = {.sun_family = AF_UNIX};
+     if (!ahb_swapchain_advertised() || !dir) return;
+@@ -332,12 +339,28 @@
+     unlink(addr.sun_path);
+     struct wl_event_loop *loop = wl_display_get_event_loop(display);
+     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0 ||
+-        !wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, on_listen, NULL)) {
++        !(g_listener = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, on_listen, NULL))) {
+         droiddeck_log("layer", "display buffers: socket %s failed (%s), not offered", addr.sun_path, strerror(errno));
++        unlink(addr.sun_path);
+         close(fd);
+         return;
+     }
++    g_socket = addr;
++    g_listen_fd = fd;
+     g_loop = loop;
+     droiddeck_log("layer", "display buffers: offered on %s (programs whose driver asks render into gralloc buffers while "
+                "zero-copy is on)", addr.sun_path);
+ }
++
++void display_buffers_shutdown(void) {
++    struct peer *peer, *next;
++    wl_list_for_each_safe(peer, next, &g_peers, link) peer_gone(peer);
++    if (g_listener) wl_event_source_remove(g_listener);
++    if (g_listen_fd >= 0) {
++        close(g_listen_fd);
++        unlink(g_socket.sun_path);
++        g_listen_fd = -1;
++    }
++    g_listener = NULL;
++    g_loop = NULL;
++}
+--- a/app/src/main/cpp/waylandcomp/src/sc_layer.c
++++ b/app/src/main/cpp/waylandcomp/src/sc_layer.c
+@@ -1202,6 +1202,10 @@
+     layers_init();
+     for (int i = SC_LAYER_COUNT - 1; i >= 0; i--) retire_sc(&g_layers[i]);
+     drain_and_free_pools();
++    if (g_blank) {
++        AHardwareBuffer_release(g_blank);
++        g_blank = NULL;
++    }
+ }
+ 
+ void sc_layer_aim_take(unsigned *next, unsigned *later, unsigned *even) {

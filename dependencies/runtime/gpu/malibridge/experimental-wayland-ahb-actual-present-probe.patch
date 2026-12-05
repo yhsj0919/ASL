@@ -1,0 +1,37 @@
+--- a/app/src/main/cpp/waylandcomp/src/sc_layer.c
++++ b/app/src/main/cpp/waylandcomp/src/sc_layer.c
+@@ -320,7 +320,7 @@
+         droiddeck_log("fenceqa", "present token=%llu at=%lld latch=%lld complete=%lld",
+                       (unsigned long long)(uintptr_t)ctx->next_token, fence_time(present),
+                       (long long)(api.latchTime ? api.latchTime(stats) : -1), (long long)now_ns());
+-        if (present >= 0) close(present);
++        if (present >= 0) ahb_swapchain_layer_released((void *)((uintptr_t)ctx->next_token | (UINT64_C(1) << 63)), present);
+     }
+     if (ctx->prev_token) {
+         int fd = (stats && ctx->sc) ? api.prevReleaseFence(stats, ctx->sc) : -1;
+--- a/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
++++ b/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
+@@ -145,8 +145,9 @@
+ 
+ static int sample_signal(int fd, uint32_t mask, void *data) {
+     struct fence_sample *sample = data;
+-    droiddeck_log("fenceqa", "release-signal token=%llu at=%lld readable=%d",
+-                  (unsigned long long)sample->token, (long long)now_ns(),
++    droiddeck_log("fenceqa", "%s token=%llu at=%lld readable=%d",
++                  (sample->token >> 63) ? "actual-present-signal" : "release-signal",
++                  (unsigned long long)(sample->token & ~(UINT64_C(1) << 63)), (long long)now_ns(),
+                   !!(mask & WL_EVENT_READABLE));
+     close_sample(sample);
+     return 0;
+@@ -168,6 +169,11 @@
+ }
+ 
+ static void handle_released(uint64_t id, int fd) {
++    if (id & (UINT64_C(1) << 63)) {
++        sample_release_fence(id, fd);
++        if (fd >= 0) close(fd);
++        return;
++    }
+     struct ahb_buf *ab = find_buf(id);
+     if (!ab) { if (fd >= 0) close(fd); return; }
+     ab->on_layer = 0;

@@ -1,0 +1,40 @@
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -890,11 +890,36 @@
+     return FALSE;
+ }
+ 
++static Bool
++asl_x11_needs_frame(struct xwl_window *xwl_window)
++{
++    if (!xwl_window->xwl_screen->rootless || !getenv("ASL_XWAYLAND_ROOTLESS_XDG"))
++        return FALSE;
++    WindowPtr window = xwl_window->toplevel;
++    if (!window || window->overrideRedirect)
++        return FALSE;
++
++    PropertyPtr property = NULL;
++    Atom motif = MakeAtom("_MOTIF_WM_HINTS", strlen("_MOTIF_WM_HINTS"), TRUE);
++    if (dixLookupProperty(&property, window, motif, serverClient, DixReadAccess) == Success &&
++        property && property->format == 32 && property->size >= 3) {
++        const CARD32 *hints = property->data;
++        const CARD32 decorations_specified = 1u << 1;
++        if (hints[0] & decorations_specified)
++            return hints[2] != 0;
++    }
++
++    Atom gtk_frame = MakeAtom("_GTK_FRAME_EXTENTS", strlen("_GTK_FRAME_EXTENTS"), TRUE);
++    return !(dixLookupProperty(&property, window, gtk_frame, serverClient, DixReadAccess) == Success &&
++             property && property->format == 32 && property->size == 4);
++}
++
+ static void
+ xwl_window_rootful_set_app_id(struct xwl_window *xwl_window)
+ {
+     const char *app_id = asl_startup_dialog(xwl_window) ?
+-        "org.asl.Xwayland.dialog" : "org.freedesktop.Xwayland";
++        "org.asl.Xwayland.dialog" : asl_x11_needs_frame(xwl_window) ?
++        "org.asl.Xwayland.server-frame" : "org.freedesktop.Xwayland";
+ 
+ #ifdef XWL_HAS_LIBDECOR
+     if (xwl_window->libdecor_frame)

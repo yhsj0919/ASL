@@ -1,0 +1,57 @@
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -137,6 +137,7 @@
+        * games that cannot handle SUBOPTIMAL correctly. */
+       bool ignore_suboptimal;
+       bool retry_cpu_on_dri3_rejection;
++      bool require_dri3_device_match;
+    } x11;
+ 
+    struct {
+@@ -268,6 +269,7 @@
+    bool sw_device;
+    bool extra_xwayland_image;
+    bool x11_retry_cpu_on_dri3_rejection;
++   bool x11_require_dri3_device_match;
+    bool emulate_24as32;
+ };
+ 
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -88,6 +88,7 @@
+    wsi->supports_scanout = true;
+    wsi->sw = device_options->sw_device || (WSI_DEBUG & WSI_DEBUG_SW);
+    wsi->x11.retry_cpu_on_dri3_rejection = device_options->x11_retry_cpu_on_dri3_rejection;
++   wsi->x11.require_dri3_device_match = device_options->x11_require_dri3_device_match;
+    wsi->wants_linear = (WSI_DEBUG & WSI_DEBUG_LINEAR) != 0;
+    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
+    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -183,6 +183,7 @@
+          .sw_device = use_sw_device,
+          .extra_xwayland_image = true,
+          .x11_retry_cpu_on_dri3_rejection = VN_DEBUG(VTEST),
++         .x11_require_dri3_device_match = VN_DEBUG(VTEST),
+       });
+    if (result != VK_SUCCESS)
+       return result;
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -162,12 +162,12 @@
+       xcb_setup_roots_iterator(xcb_get_setup(conn));
+    xcb_screen_t *screen = screen_iter.data;
+ 
+-   /* Open the DRI3 device from the X server. If we do not retrieve one we
+-    * assume our local device is compatible.
+-    */
++   /* A forwarded renderer with no matching DRI3 device cannot assume
++    * its native image layout is visible to the X server. Use the normal
++    * PRIME buffer blit, which exports an explicitly linear stride. */
+    int dri3_fd = wsi_dri3_open(conn, screen->root, None);
+    if (dri3_fd == -1)
+-      return true;
++      return !wsi_dev->x11.require_dri3_device_match;
+ 
+    bool match = wsi_dev->can_present_on_device(wsi_dev->pdevice, dri3_fd);
+ 

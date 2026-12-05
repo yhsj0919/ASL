@@ -1,0 +1,136 @@
+package dev.asl.audio
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.*
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.zstandard.ZstdCompressorInputStream
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+internal object LinuxAudioOutput {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    private var configuration: Pair<Boolean, Boolean>? = null
+    private var process: Process? = null
+    private var recovery: Job? = null
+
+    fun socket(context: Context) = File(context.filesDir, "ubuntu/run/asl-audio/pulse")
+    private fun settings(context: Context) = context.getSharedPreferences("audio_output", Context.MODE_PRIVATE)
+    fun enabled(context: Context) = settings(context).getBoolean("enabled", false)
+
+    fun setEnabled(context: Context, enabled: Boolean) {
+        settings(context).edit().putBoolean("enabled", enabled).apply()
+        applySettings(context)
+    }
+
+    fun ensureRunning(context: Context) {
+        context.contentResolver.call(
+            android.net.Uri.parse("content://${context.packageName}.audio"), "ensureRunning", null, null,
+        )
+    }
+
+    fun applySettings(context: Context) {
+        val app = context.applicationContext
+        scope.launch {
+            if (reconcile(app) && recovery?.isActive != true) {
+                recovery = scope.launch {
+                    do {
+                        delay(2_000)
+                    } while (reconcile(app))
+                }
+            }
+        }
+    }
+
+    private fun reconcile(app: Context): Boolean {
+        val desired = enabled(app) to LinuxMicrophone.enabled(app)
+        if (desired != configuration) {
+            process?.let {
+                it.destroy()
+                if (!it.waitFor(2, TimeUnit.SECONDS)) it.destroyForcibly().waitFor()
+            }
+            process = null
+            socket(app).delete()
+            configuration = desired
+        }
+        if (!desired.first && !desired.second) return false
+        if (!File(app.filesDir, "ubuntu/usr/bin/bash").isFile) return false
+        if (process?.isAlive == true) return true
+
+        process?.let { Log.w("ASL", "Linux audio server exited (${it.exitValue()}); restarting") }
+        configureAlsa(app)
+        try {
+            process = start(app, desired.first, desired.second)
+        } catch (error: java.io.IOException) {
+            Log.e("ASL", "Could not start Linux audio output", error)
+        }
+        return true
+    }
+
+    private fun configureAlsa(context: Context) {
+        val directory = File(context.filesDir, "ubuntu/etc/alsa/conf.d")
+        val example = File(directory, "99-pulseaudio-default.conf.example")
+        val target = File(directory, "99-asl-pulse.conf")
+        if (example.isFile && !target.exists()) {
+            try {
+                example.copyTo(target)
+            } catch (error: java.io.IOException) {
+                Log.w("ASL", "Could not set the Ubuntu ALSA output", error)
+            }
+        }
+    }
+
+    private fun start(context: Context, output: Boolean, input: Boolean): Process {
+        val home = File(context.filesDir, "pulse-output").apply { mkdirs() }
+        val modules = File(home, "modules")
+        val marker = File(home, "droiddeck-c6169cba-pipe-source")
+        if (!marker.isFile) {
+            val selected = setOf("module-native-protocol-unix.so", "libprotocol-native.so",
+                "module-aaudio-classic-sink.so", "module-pipe-source.so")
+            modules.mkdirs()
+            context.assets.open("runtime/pulseaudio.tzst").use { archive ->
+                TarArchiveInputStream(ZstdCompressorInputStream(archive.buffered())).use { tar ->
+                    while (true) {
+                        val entry = tar.nextEntry ?: break
+                        val name = entry.name.substringAfterLast('/')
+                        if (entry.isFile && name in selected) File(modules, name).outputStream().use { tar.copyTo(it) }
+                    }
+                }
+            }
+            if (selected.any { !File(modules, it).isFile }) throw java.io.IOException("PulseAudio component incomplete")
+            marker.writeText("")
+        }
+        val socket = socket(context)
+        socket.parentFile.mkdirs()
+        socket.delete()
+        // Keep client volume changes separate from Android's media volume.
+        val daemonConfig = File(home, ".config/pulse/daemon.conf")
+        daemonConfig.parentFile.mkdirs()
+        daemonConfig.writeText("flat-volumes = no\n")
+        val config = File(home, "default.pa")
+        LinuxMicrophone.pipe(context).delete()
+        config.writeText(buildList {
+            add("load-module module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0 socket=${socket.path}")
+            if (output) {
+                add("load-module module-aaudio-classic-sink sink_name=ASL")
+                add("set-default-sink ASL")
+                add("set-sink-volume ASL 65536")
+            }
+            if (input) {
+                add("load-module module-pipe-source source_name=asl_microphone file=${LinuxMicrophone.pipe(context).path} format=s16le rate=48000 channels=1")
+                add("set-default-source asl_microphone")
+            }
+        }.joinToString("\n", postfix = "\n"))
+        val native = context.applicationInfo.nativeLibraryDir
+        return ProcessBuilder("/system/bin/linker64", "$native/libpulseaudio.so",
+            "--disable-shm=true", "--fail=true", "-n", "--file=${config.path}",
+            "--daemonize=false", "--use-pid-file=false", "--exit-idle-time=-1",
+            "--dl-search-path=${modules.path}", "--log-level=info")
+            .directory(home).redirectErrorStream(true).redirectOutput(File(home, "pulse.log"))
+            .also {
+                it.environment()["LD_LIBRARY_PATH"] = "$native:${modules.path}"
+                it.environment()["HOME"] = home.path
+                it.environment()["TMPDIR"] = home.path
+            }.start()
+    }
+}

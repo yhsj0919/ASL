@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D image_yuv;
+layout(set=0,binding=1,std430) buffer Output { uint bytes4[]; } output_buffer;
+layout(push_constant) uniform Size { uint w; uint h; uint stride; uint rows; } size;
+uvec3 raw_at(uint x,uint y) {
+ return uvec3(round(clamp(textureLod(image_yuv,(vec2(x,y)+vec2(.5))/vec2(textureSize(image_yuv,0)),0).rgb,0.,1.)*255.));
+}
+void main(){
+ uint groupx=gl_GlobalInvocationID.x, y=gl_GlobalInvocationID.y;
+ uint x=groupx*4;
+ if(x>=size.w || y>=size.h)return;
+ uvec3 a=raw_at(x,y), b=raw_at(x+1,y), c=raw_at(x+2,y), d=raw_at(x+3,y);
+ output_buffer.bytes4[(y*size.stride+x)/4]=a.g|(b.g<<8)|(c.g<<16)|(d.g<<24);
+ if((y&1)==0)
+  output_buffer.bytes4[(size.stride*size.rows+(y/2)*size.stride+x)/4]=a.b|(a.r<<8)|(c.b<<16)|(c.r<<24);
+}

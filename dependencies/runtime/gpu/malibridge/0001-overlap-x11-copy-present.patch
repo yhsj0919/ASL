@@ -1,0 +1,51 @@
+diff --git a/client/wsi.c b/client/wsi.c
+--- a/client/wsi.c
++++ b/client/wsi.c
+@@ -703,21 +703,23 @@ VkResult vkb_wsi_wait_frame(vkb_swapchain *sc, VkFence fence) { return wait_fram
+  */
+ #define PRESENT_HOLD_DEFAULT_MS 500u
+ 
+-static uint64_t present_hold_ns(void)
++static uint64_t present_hold_ns(const vkb_swapchain *sc)
+ {
+-    static uint64_t v = UINT64_MAX - 1;
+-    uint64_t c = __atomic_load_n(&v, __ATOMIC_RELAXED);
++    static uint64_t v[2] = { UINT64_MAX - 1, UINT64_MAX - 1 };
++    const int x11 = sc->backend == &vkb_wsi_x11_backend;
++    uint64_t c = __atomic_load_n(&v[x11], __ATOMIC_RELAXED);
+     if (c != UINT64_MAX - 1) return c;
+-    uint64_t ms = PRESENT_HOLD_DEFAULT_MS;
++    /* Let X11 upload run on the existing worker while the app prepares the next frame. */
++    uint64_t ms = x11 ? 0 : PRESENT_HOLD_DEFAULT_MS;
+     const char *e = getenv("VKBRIDGE_PRESENT_HOLD_MS");
+     if (e && *e) {
+         char *end;
+         unsigned long long n = strtoull(e, &end, 10);
+         if (!*end && *e != '-') ms = n > 3600000ull ? 3600000ull : n;
+-        else VKB_ONCE(VKB_LOG_WARN, "VKBRIDGE_PRESENT_HOLD_MS=%.40s is not a number of milliseconds; %u used", e, PRESENT_HOLD_DEFAULT_MS);
++        else VKB_ONCE(VKB_LOG_WARN, "VKBRIDGE_PRESENT_HOLD_MS=%.40s is not a number of milliseconds; %u used", e, (unsigned)ms);
+     }
+     c = ms * 1000000ull;
+-    __atomic_store_n(&v, c, __ATOMIC_RELAXED);
++    __atomic_store_n(&v[x11], c, __ATOMIC_RELAXED);
+     return c;
+ }
+ 
+@@ -804,7 +806,7 @@ static int late_hand_over(vkb_swapchain *sc, uint32_t index, uint64_t pid, uint6
+     }
+     if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+         VKB_INFO("swapchain: a frame not rendered within %llu ms is shown by the swapchain's thread once it is; the app's present "
+-                 "returns (VKBRIDGE_PRESENT_HOLD_MS)", (unsigned long long)(present_hold_ns() / 1000000ull));
++                 "returns (VKBRIDGE_PRESENT_HOLD_MS)", (unsigned long long)(present_hold_ns(sc) / 1000000ull));
+     sc->images[index].acquired = 0;
+     sc->images[index].busy = 1; /* not acquirable until shown */
+     sc->late_index = index;
+@@ -851,7 +853,7 @@ VkResult vkb_wsi_wait_rendering(vkb_swapchain *sc, VkQueue queue, uint32_t index
+     }
+     VkResult r = vkb_sm_queue_submit(queue, 1, &si, sc->fence);
+     if (r != VK_SUCCESS) return r;
+-    uint64_t t0 = wsi_now_ns(), hold = present_hold_ns();
++    uint64_t t0 = wsi_now_ns(), hold = present_hold_ns(sc);
+     vkb_hitch_in_present = 1; /* the swapchain's wait, not the app's (hitch.c) */
+     r = vkb_sm_wait_fences(sc->dev, 1, &sc->fence, VK_TRUE, hold);
+     vkb_hitch_in_present = 0;

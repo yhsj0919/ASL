@@ -1,0 +1,204 @@
+--- a/app/src/main/cpp/waylandcomp/src/sc_layer.c
++++ b/app/src/main/cpp/waylandcomp/src/sc_layer.c
+@@ -10,6 +10,8 @@
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <math.h>
++#include <linux/sync_file.h>
++#include <android/surface_control.h>
+ #include <poll.h>
+ #include <pthread.h>
+ #include <stdatomic.h>
+@@ -57,6 +59,8 @@
+     void (*setBufferTransparency)(ASurfaceTransaction *, ASurfaceControl *, int8_t);
+     void (*reparent)(ASurfaceTransaction *, ASurfaceControl *, ASurfaceControl *);
+     void (*setOnComplete)(ASurfaceTransaction *, void *, sc_complete_fn);
++    int (*presentFence)(ASurfaceTransactionStats *);
++    int64_t (*latchTime)(ASurfaceTransactionStats *);
+     int (*prevReleaseFence)(ASurfaceTransactionStats *, ASurfaceControl *);
+     void (*setFrameRate)(ASurfaceTransaction *, ASurfaceControl *, float, int8_t);
+     void (*setFrameRateStrategy)(ASurfaceTransaction *, ASurfaceControl *, float, int8_t, int8_t);
+@@ -101,6 +105,8 @@
+     SYM(setBufferTransparency, "ASurfaceTransaction_setBufferTransparency");
+     SYM(reparent, "ASurfaceTransaction_reparent");
+     SYM(setOnComplete, "ASurfaceTransaction_setOnComplete");
++    SYM(presentFence, "ASurfaceTransactionStats_getPresentFenceFd");
++    SYM(latchTime, "ASurfaceTransactionStats_getLatchTime");
+     SYM(prevReleaseFence, "ASurfaceTransactionStats_getPreviousReleaseFenceFd");
+     SYM(setFrameRate, "ASurfaceTransaction_setFrameRate");
+     SYM(setFrameRateStrategy, "ASurfaceTransaction_setFrameRateWithChangeStrategy");
+@@ -223,6 +229,7 @@
+     int layer;
+     int prev_slot;
+     void *prev_token;
++    void *next_token;
+     int retire;
+ };
+ 
+@@ -283,6 +290,19 @@
+     api.setDesiredPresentTime(tx, target - period / 2);
+ }
+ 
++static long long fence_time(int fd) {
++    struct sync_fence_info entries[16];
++    struct sync_file_info info = {0};
++    if (fd < 0 || ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0 ||
++        info.status != 1 || info.num_fences > 16) return -1;
++    info.sync_fence_info = (uint64_t)(uintptr_t)entries;
++    if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0) return -1;
++    long long last = 0;
++    for (unsigned i = 0; i < info.num_fences; i++)
++        if ((long long)entries[i].timestamp_ns > last) last = entries[i].timestamp_ns;
++    return last;
++}
++
+ static void on_complete(void *context, ASurfaceTransactionStats *stats) {
+     struct complete_ctx *ctx = context;
+     pthread_mutex_lock(&g_lock);
+@@ -295,8 +315,17 @@
+     }
+     if (g_pending_cb > 0) g_pending_cb--;
+     pthread_mutex_unlock(&g_lock);
++    if (stats && ctx->next_token) {
++        int present = api.presentFence ? api.presentFence(stats) : -1;
++        droiddeck_log("fenceqa", "present token=%llu at=%lld latch=%lld complete=%lld",
++                      (unsigned long long)(uintptr_t)ctx->next_token, fence_time(present),
++                      (long long)(api.latchTime ? api.latchTime(stats) : -1), (long long)now_ns());
++        if (present >= 0) close(present);
++    }
+     if (ctx->prev_token) {
+         int fd = (stats && ctx->sc) ? api.prevReleaseFence(stats, ctx->sc) : -1;
++        droiddeck_log("fenceqa", "previous token=%llu fence=%lld complete=%lld fd=%d",
++                      (unsigned long long)(uintptr_t)ctx->prev_token, fence_time(fd), (long long)now_ns(), fd);
+         ahb_swapchain_layer_released(ctx->prev_token, fd);
+     }
+     if (ctx->retire && ctx->sc) api.release(ctx->sc);
+@@ -304,11 +333,11 @@
+ }
+ 
+ static int add_complete_on(ASurfaceTransaction *tx, struct layer *l, ASurfaceControl *sc,
+-                           int prev_slot, void *prev_token, int retire) {
++                           int prev_slot, void *prev_token, int retire, void *next_token) {
+     struct complete_ctx *ctx = calloc(1, sizeof(*ctx));
+     if (!ctx) return -1;
+     ctx->sc = sc; ctx->layer = (int)(l - g_layers); ctx->prev_slot = prev_slot;
+-    ctx->prev_token = prev_token; ctx->retire = retire;
++    ctx->prev_token = prev_token; ctx->retire = retire; ctx->next_token = next_token;
+     pthread_mutex_lock(&g_lock);
+     g_pending_cb++;
+     pthread_mutex_unlock(&g_lock);
+@@ -317,7 +346,7 @@
+ }
+ 
+ static int add_complete(ASurfaceTransaction *tx, struct layer *l, int prev_slot, void *prev_token, int retire) {
+-    return add_complete_on(tx, l, l->sc, prev_slot, prev_token, retire);
++    return add_complete_on(tx, l, l->sc, prev_slot, prev_token, retire, NULL);
+ }
+ 
+ static AHardwareBuffer *blank_buffer(void) {
+@@ -848,7 +877,7 @@
+     apply_colour(tx, l, color);
+     if (!l->shown) api.setVisibility(tx, l->sc, ASC_VISIBILITY_SHOW);
+     if (old) retire_ops(tx, old);
+-    if (add_complete_on(tx, l, old ? old : l->sc, l->cur_slot, l->cur_token, old ? 1 : 0) != 0 && old)
++    if (add_complete_on(tx, l, old ? old : l->sc, l->cur_slot, l->cur_token, old ? 1 : 0, NULL) != 0 && old)
+         api.release(old);
+     pthread_mutex_lock(&g_lock);
+     s->busy = 1;
+@@ -915,13 +944,14 @@
+     if (!l->shown) api.setVisibility(tx, l->sc, ASC_VISIBILITY_SHOW);
+     if (old) retire_ops(tx, old);
+     if (add_complete_on(tx, l, old ? old : l->sc, l->cur_slot,
+-                        l->cur_token == token ? NULL : l->cur_token, old ? 1 : 0) != 0) {
++                        l->cur_token == token ? NULL : l->cur_token, old ? 1 : 0, token) != 0) {
+         api.txDelete(tx);
+         if (old) api.release(old);
+         l->ds_applied = -1; l->md_applied = 0; l->hr_applied = -1.0f;
+         return -1;
+     }
+     apply_present_time(tx, 1);
++    droiddeck_log("fenceqa", "submit token=%llu at=%lld", (unsigned long long)(uintptr_t)token, (long long)now_ns());
+     api.txApply(tx);
+     api.txDelete(tx);
+     l->cur_slot = -1;
+--- a/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
++++ b/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
+@@ -7,6 +7,7 @@
+ #include "droiddeck-ahb-v1-server-protocol.h"
+ #include <android/hardware_buffer.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <pthread.h>
+@@ -112,6 +113,7 @@
+     if (vkp_completion_unknown()) return;
+     if (ab->release_pending && ab->resource)
+         droiddeck_release_buffer(ab->surface, ab->resource, 0, ab->deferred_ns);
++    if (ab->release_pending && ab->resource) droiddeck_log("fenceqa", "release token=%llu wl=%u at=%lld", (unsigned long long)ab->id, wl_resource_get_id(ab->resource), (long long)now_ns());
+     ab->release_pending = 0;
+     ab->surface = NULL;
+ }
+@@ -127,10 +129,53 @@
+     return 0;
+ }
+ 
++/* Probe duplicates never participate in the producer's buffer ownership. */
++struct fence_sample {
++    struct wl_event_source *source;
++    int fd;
++    uint64_t token;
++};
++static struct fence_sample samples[16];
++
++static void close_sample(struct fence_sample *sample) {
++    wl_event_source_remove(sample->source);
++    close(sample->fd);
++    sample->source = NULL;
++}
++
++static int sample_signal(int fd, uint32_t mask, void *data) {
++    struct fence_sample *sample = data;
++    droiddeck_log("fenceqa", "release-signal token=%llu at=%lld readable=%d",
++                  (unsigned long long)sample->token, (long long)now_ns(),
++                  !!(mask & WL_EVENT_READABLE));
++    close_sample(sample);
++    return 0;
++}
++
++static void sample_release_fence(uint64_t token, int fd) {
++    if (fd < 0) return;
++    for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {
++        struct fence_sample *sample = &samples[i];
++        if (sample->source) continue;
++        int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++        if (copy < 0) return;
++        sample->token = token;
++        sample->fd = copy;
++        sample->source = wl_event_loop_add_fd(g_loop, copy, WL_EVENT_READABLE, sample_signal, sample);
++        if (!sample->source) close(copy);
++        return;
++    }
++}
++
+ static void handle_released(uint64_t id, int fd) {
+     struct ahb_buf *ab = find_buf(id);
+     if (!ab) { if (fd >= 0) close(fd); return; }
+     ab->on_layer = 0;
++    struct pollfd status = {.fd = fd, .events = POLLIN};
++    const int ready = fd >= 0 && poll(&status, 1, 0) > 0 && (status.revents & POLLIN);
++    droiddeck_log("fenceqa", "release-readable token=%llu at=%lld ready=%d", (unsigned long long)id, (long long)now_ns(), ready);
++    sample_release_fence(id, fd);
++    droiddeck_log("fenceqa", "release-handler token=%llu at=%lld fd=%d", (unsigned long long)id, (long long)now_ns(), fd);
+     if (fd >= 0) {
+         struct droiddeck_dma_buf_sync_file imp = {.flags = DROIDDECK_DMA_BUF_SYNC_READ, .fd = fd};
+         int dmabuf_fd = droiddeck_dmabuf_fd(ab->b);
+@@ -451,6 +496,8 @@
+ }
+ 
+ void ahb_swapchain_shutdown(void) {
++    for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); i++)
++        if (samples[i].source) close_sample(&samples[i]);
+     if (g_rel_source) wl_event_source_remove(g_rel_source);
+     pthread_mutex_lock(&g_rel_lock);
+     for (int i = 0; i < 2; i++) {

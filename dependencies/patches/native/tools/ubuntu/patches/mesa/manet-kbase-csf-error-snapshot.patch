@@ -1,0 +1,14 @@
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -886,6 +886,11 @@
+       if (cell->error) {
+          mesa_loge("kbase: CS error 0x%x on subqueue %u", cell->error,
+                    subqueue);
++         mesa_loge("kbase: fault target %" PRIu64 ", completed %" PRIu64 ", insert %" PRIu64
++                   ", extract %" PRIu64 ", active %u, previous ring offset %u",
++                   target_seqno, (uint64_t)cell->seqno, insert, extract, active,
++                   last_last_job_offset);
++         kbase_log_subqueue_state(queue, subqueue, "CS error snapshot");
+          return vk_queue_set_lost(&queue->vk,
+                                   "kbase: CS error 0x%x on subqueue %u",
+                                   cell->error, subqueue);

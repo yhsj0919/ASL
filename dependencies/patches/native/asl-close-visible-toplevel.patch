@@ -1,0 +1,35 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -4024,15 +4024,14 @@
+     wl_display_flush_clients(g_display);
+ }
+ 
+-static void close_focused_toplevel(void) {
+-    for (int i = 0; i < g_nkbs; i++) {
+-        if (!g_kbs[i].focus) continue;
+-        struct surface *s = wl_resource_get_user_data(g_kbs[i].focus);
+-        if (s && s->mapped && s->xdg_toplevel) {
+-            xdg_toplevel_send_close(s->xdg_toplevel);
+-            wl_display_flush_clients(g_display);
+-            return;
+-        }
++static void close_visible_toplevel(void) {
++    struct surface *s;
++    /* Android window chrome can request close without a focused Wayland keyboard. */
++    wl_list_for_each_reverse(s, &g_toplevels, toplevel_link) {
++        if (!s->mapped || !s->xdg_toplevel || s == g_desktop) continue;
++        xdg_toplevel_send_close(s->xdg_toplevel);
++        wl_display_flush_clients(g_display);
++        return;
+     }
+ }
+ 
+@@ -4065,7 +4064,7 @@
+         case 11: axis_event(m.p1, m.p2, 0); break;
+         case 12: axis_event(m.p1, m.p2, 1); break;
+         case 13: deliver_pen(&m); break;
+-        case 14: close_focused_toplevel(); break;
++        case 14: close_visible_toplevel(); break;
+         case 20: stream_take(); break;
+         case 21: if (!m.p1) stream_forget_all(); schedule_render(); break;
+         case 22: schedule_render(); break;

@@ -1,0 +1,177 @@
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -136,6 +136,7 @@
+       /* Never report VK_SUBOPTIMAL_KHR. Used to workaround
+        * games that cannot handle SUBOPTIMAL correctly. */
+       bool ignore_suboptimal;
++      bool retry_cpu_on_dri3_rejection;
+    } x11;
+ 
+    struct {
+@@ -266,6 +267,7 @@
+ struct wsi_device_options {
+    bool sw_device;
+    bool extra_xwayland_image;
++   bool x11_retry_cpu_on_dri3_rejection;
+    bool emulate_24as32;
+ };
+ 
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -87,6 +87,7 @@
+    wsi->pdevice = pdevice;
+    wsi->supports_scanout = true;
+    wsi->sw = device_options->sw_device || (WSI_DEBUG & WSI_DEBUG_SW);
++   wsi->x11.retry_cpu_on_dri3_rejection = device_options->x11_retry_cpu_on_dri3_rejection;
+    wsi->wants_linear = (WSI_DEBUG & WSI_DEBUG_LINEAR) != 0;
+    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
+    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
+@@ -2886,7 +2887,7 @@
+ #endif
+       }
+ 
+-      if (wsi->sw) {
++      if (wsi->sw || swapchain->image_info.image_type == WSI_IMAGE_TYPE_CPU) {
+          wsi->WaitForFences(vk_device_to_handle(dev),
+                             1, &swapchain->fences[image_index], true, ~0ull);
+       }
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -182,6 +182,7 @@
+       &(struct wsi_device_options){
+          .sw_device = use_sw_device,
+          .extra_xwayland_image = true,
++         .x11_retry_cpu_on_dri3_rejection = VN_DEBUG(VTEST),
+       });
+    if (result != VK_SUCCESS)
+       return result;
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1261,6 +1261,7 @@
+ struct x11_swapchain {
+    struct wsi_swapchain                        base;
+ 
++   bool                                         cpu_present;
+    bool                                         has_dri3_modifiers;
+    bool                                         has_mit_shm;
+    bool                                         has_async_may_tear;
+@@ -2098,7 +2099,7 @@
+    x11_capture_trace(chain);
+ 
+    VkResult result;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm)
++   if (chain->cpu_present && !chain->has_mit_shm)
+       result = x11_present_to_x11_sw(chain, image_index);
+    else
+ #ifdef HAVE_X11_DRM
+@@ -2651,7 +2652,7 @@
+       return result;
+ 
+    image->update_region = None;
+-   if (chain->base.wsi->sw && !chain->has_mit_shm)
++   if (chain->cpu_present && !chain->has_mit_shm)
+       return VK_SUCCESS;
+ 
+ #ifdef HAVE_X11_DRM
+@@ -2662,7 +2663,7 @@
+    image->update_region = xcb_generate_id(chain->conn);
+    xcb_xfixes_create_region(chain->conn, image->update_region, 0, NULL);
+ 
+-   if (chain->base.wsi->sw) {
++   if (chain->cpu_present) {
+       image->shmseg = xcb_generate_id(chain->conn);
+ 
+       xcb_shm_attach(chain->conn,
+@@ -2738,6 +2739,14 @@
+ 
+    error = xcb_request_check(chain->conn, cookie);
+    if (error != NULL) {
++      if (chain->base.wsi->x11.retry_cpu_on_dri3_rejection) {
++         mesa_logi("X11 DRI3 rejected a swapchain pixmap (X error %u, request %u.%u); retrying with CPU presentation",
++                   error->error_code, error->major_code, error->minor_code);
++         free(error);
++         xcb_xfixes_destroy_region(chain->conn, image->update_region);
++         wsi_destroy_image(&chain->base, &image->base);
++         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      }
+       free(error);
+       goto fail_image;
+    }
+@@ -2804,7 +2813,7 @@
+                  struct x11_image *image)
+ {
+    xcb_void_cookie_t cookie;
+-   if (!chain->base.wsi->sw || chain->has_mit_shm) {
++   if (!chain->cpu_present || chain->has_mit_shm) {
+ #ifdef HAVE_X11_DRM
+       cookie = xcb_sync_destroy_fence(chain->conn, image->sync_fence);
+       xcb_discard_reply(chain->conn, cookie.sequence);
+@@ -3110,12 +3119,13 @@
+  *
+  */
+ static VkResult
+-x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+-                             VkDevice device,
+-                             struct wsi_device *wsi_device,
+-                             const VkSwapchainCreateInfoKHR *pCreateInfo,
+-                             const VkAllocationCallbacks* pAllocator,
+-                             struct wsi_swapchain **swapchain_out)
++x11_create_swapchain(VkIcdSurfaceBase *icd_surface,
++                     VkDevice device,
++                     struct wsi_device *wsi_device,
++                     const VkSwapchainCreateInfoKHR *pCreateInfo,
++                     const VkAllocationCallbacks *pAllocator,
++                     struct wsi_swapchain **swapchain_out,
++                     bool cpu_present)
+ {
+    struct x11_swapchain *chain;
+    xcb_void_cookie_t cookie;
+@@ -3225,7 +3235,8 @@
+    struct wsi_base_image_params *image_params = NULL;
+    struct wsi_cpu_image_params cpu_image_params;
+    uint64_t *modifiers[2] = {NULL, NULL};
+-   if (wsi_device->sw) {
++   chain->cpu_present = cpu_present;
++   if (cpu_present) {
+       cpu_image_params = (struct wsi_cpu_image_params) {
+          .base.image_type = WSI_IMAGE_TYPE_CPU,
+          .alloc_shm = wsi_conn->has_mit_shm ? &alloc_shm : NULL,
+@@ -3432,8 +3443,10 @@
+    for (uint32_t j = 0; j < image; j++)
+       x11_image_finish(chain, pAllocator, &chain->images[j]);
+ 
++   xcb_free_gc(chain->conn, chain->gc);
+ fail_register:
+ #ifdef HAVE_X11_DRM
++   xcb_present_select_input(chain->conn, chain->event_id, chain->window, 0);
+    xcb_unregister_for_special_event(chain->conn, chain->special_event);
+ #endif
+    wsi_swapchain_finish(&chain->base);
+@@ -3442,6 +3455,27 @@
+    vk_free(pAllocator, chain);
+ 
+    assert(result != VK_SUCCESS);
++   return result;
++}
++
++static VkResult
++x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
++                             VkDevice device,
++                             struct wsi_device *wsi_device,
++                             const VkSwapchainCreateInfoKHR *pCreateInfo,
++                             const VkAllocationCallbacks *pAllocator,
++                             struct wsi_swapchain **swapchain_out)
++{
++   VK_FROM_HANDLE(wsi_swapchain, old_swapchain, pCreateInfo->oldSwapchain);
++   const bool cpu_present = wsi_device->sw ||
++      (old_swapchain && ((struct x11_swapchain *)old_swapchain)->cpu_present);
++   VkResult result = x11_create_swapchain(icd_surface, device, wsi_device,
++                                          pCreateInfo, pAllocator, swapchain_out,
++                                          cpu_present);
++   if (result == VK_ERROR_INVALID_EXTERNAL_HANDLE &&
++       !cpu_present && wsi_device->x11.retry_cpu_on_dri3_rejection)
++      result = x11_create_swapchain(icd_surface, device, wsi_device,
++                                    pCreateInfo, pAllocator, swapchain_out, true);
+    return result;
+ }
+ 

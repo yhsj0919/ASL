@@ -1,0 +1,120 @@
+package dev.asl.runtime
+
+import java.io.File
+import java.util.Locale
+
+internal data class LinuxApplication(val id: String, val name: String, val command: List<String>, val icon: File?, val mimeTypes: Set<String>, val desktopFile: String, val newWindowCommand: List<String>? = null)
+
+internal class LinuxApplications(private val root: File) {
+    fun list(): List<LinuxApplication> {
+        val seen = mutableSetOf<String>()
+        return sequenceOf("home/asl/.local/share", "usr/local/share", "usr/share")
+            .flatMap { base ->
+                val directory = File(root, "$base/applications")
+                directory.walkTopDown().filter { it.isFile && it.extension == "desktop" }
+                    .sortedBy { it.path }.map { it.relativeTo(directory).invariantSeparatorsPath.replace('/', '-') to it }
+            }
+            .filter { (id, _) -> seen.add(id) }
+            .mapNotNull { (id, file) -> read(id, file) }
+            .sortedBy { it.name.lowercase(Locale.ROOT) }
+            .toList()
+    }
+
+    private fun read(id: String, file: File): LinuxApplication? {
+        val lines = file.readLines()
+        val fields = lines.dropWhile { it.trim() != "[Desktop Entry]" }.drop(1)
+            .takeWhile { !it.trimStart().startsWith('[') }
+            .filter { '=' in it && !it.trimStart().startsWith('#') }
+            .associate { it.substringBefore('=') to it.substringAfter('=') }
+        if (fields["Type"] != "Application" || listOf("Hidden", "NoDisplay", "Terminal").any { fields[it] == "true" }) return null
+        if (fields.containsKey("OnlyShowIn") || fields["NotShowIn"]?.split(';')?.contains("ASL") == true) return null
+        val language = Locale.getDefault()
+        val locale = "${language.language}_${language.country}"
+        val name = fields["Name[$locale]"] ?: fields["Name[${language.language}]"] ?: fields["Name"] ?: return null
+        val exec = fields["Exec"] ?: return null
+        if (fields["TryExec"]?.let { executable(it) == null } == true) return null
+        val desktopFile = "/" + file.relativeTo(root).invariantSeparatorsPath
+        val command = command(exec, name, desktopFile, fields["Icon"]) ?: return null
+        val action = fields["Actions"].orEmpty().split(';').firstOrNull {
+            it.replace("-", "").replace("_", "").equals("newwindow", ignoreCase = true)
+        }
+        val actionExec = action?.let {
+            lines.dropWhile { line -> line.trim() != "[Desktop Action $it]" }.drop(1)
+                .takeWhile { line -> !line.trimStart().startsWith('[') }
+                .firstOrNull { line -> line.startsWith("Exec=") }?.substringAfter('=')
+        }
+        val newWindow = actionExec?.let { command(it, name, desktopFile, fields["Icon"]) }
+            ?: if (id == "org.xfce.mousepad.desktop") command + "--disable-server" else null
+        return LinuxApplication(id, name, command, fields["Icon"]?.let(::icon),
+            fields["MimeType"].orEmpty().split(';').filter { it.isNotEmpty() }.toSet(), desktopFile, newWindow)
+    }
+
+    private fun command(exec: String, name: String, desktopFile: String, iconName: String?): List<String>? {
+        val tokens = splitLaunchArguments(exec) ?: return null
+        val program = tokens.firstOrNull()?.let(::executable) ?: return null
+        val args = tokens.drop(1).flatMap {
+            when (it) {
+                "%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%v", "%m" -> emptyList()
+                "%c" -> listOf(name)
+                "%k" -> listOf(desktopFile)
+                "%i" -> iconName?.let { icon -> listOf("--icon", icon) }.orEmpty()
+                else -> {
+                    val literal = it.replace("%%", "%")
+                    if ('%' in it.replace("%%", "")) return null
+                    listOf(literal)
+                }
+            }
+        }
+        val chromiumBrowser = program.substringAfterLast('/') in setOf(
+            "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",
+            "chromium", "chromium-browser",
+            "brave-browser", "brave-browser-stable", "brave-browser-beta", "brave-browser-nightly",
+            "microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta", "microsoft-edge-dev",
+            "vivaldi", "vivaldi-stable", "vivaldi-snapshot",
+        )
+        // Linux Chromium cannot create its sandbox from the Android app UID.
+        if (chromiumBrowser && "--no-sandbox" !in args.takeWhile { it != "--" }) {
+            return listOf(program, "--no-sandbox") + args
+        }
+        return listOf(program) + args
+    }
+
+    private fun executable(name: String): String? {
+        val candidates = if (name.startsWith('/')) listOf(name)
+            else listOf("/usr/local/bin/$name", "/usr/bin/$name", "/bin/$name")
+        return candidates.firstOrNull { File(root, it.removePrefix("/")).canExecute() }
+    }
+
+    private fun icon(name: String): File? {
+        val paths = if (name.startsWith('/')) listOf(name.removePrefix("/")) else listOf(
+            "usr/share/icons/hicolor/48x48/apps/$name.png",
+            "usr/share/icons/hicolor/64x64/apps/$name.png",
+            "usr/share/pixmaps/$name.png",
+        )
+        return paths.asSequence().map { File(root, it) }.firstOrNull { it.isFile }
+    }
+}
+
+internal fun splitLaunchArguments(value: String): List<String>? {
+    val tokens = mutableListOf<String>()
+    val token = StringBuilder()
+    var quoted = false
+    var escaped = false
+    var started = false
+    for (char in value) {
+        when {
+            escaped -> { token.append(char); escaped = false }
+            char == '\\' -> { escaped = true; started = true }
+            char == '"' -> { quoted = !quoted; started = true }
+            char.isWhitespace() && !quoted -> if (started) {
+                tokens += token.toString()
+                token.clear()
+                started = false
+            }
+            else -> { token.append(char); started = true }
+        }
+    }
+    if (quoted || escaped) return null
+    if (started) tokens += token.toString()
+    return tokens
+}

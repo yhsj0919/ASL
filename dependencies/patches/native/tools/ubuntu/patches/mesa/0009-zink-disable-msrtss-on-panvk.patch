@@ -1,0 +1,21 @@
+Subject: [PATCH] zink: disable MSRTSS on PanVK
+
+Backport the PanVK memory workaround in upstream zink_screen.c
+(snapshot 0752d8b08d1774b9b45547e751ccb75fd3f3df21).
+PanVK can reserve multisample shadow images for otherwise single-sample
+textures. Keep Zink on its existing fallback for this driver.
+
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -2918,6 +2918,10 @@ init_driver_workarounds(struct zink_screen *screen)
+    if (zink_debug & ZINK_DEBUG_NOGENERAL)
+       screen->driver_workarounds.general_layout = false;
+ 
++   /* PanVK reserves multisample shadows for single-sample images with MSRTSS. */
++   if (zink_driverid(screen) == VK_DRIVER_ID_MESA_PANVK)
++      screen->info.have_EXT_multisampled_render_to_single_sampled = false;
++
+    if (!screen->resizable_bar)
+       screen->info.have_EXT_host_image_copy = false;
+ }

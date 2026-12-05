@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.asl
+Interfaces=org.freedesktop.impl.portal.Settings;
+UseIn=ASL;

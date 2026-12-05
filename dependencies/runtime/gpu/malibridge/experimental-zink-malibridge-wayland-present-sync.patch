@@ -1,0 +1,17 @@
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -825,7 +825,13 @@
+    cpi->info.pResults = &error;
+ 
+    simple_mtx_lock(screen->queue_lock);
+-   if (screen->driver_workarounds.implicit_sync && cdt->type != KOPPER_WIN32) {
++   /* MaliBridge Wayland WSI consumes the render semaphore before attaching
++    * the image. A session can opt in to letting that WSI own the wait. */
++   const bool bridge_owns_sync =
++      cdt->type == KOPPER_WAYLAND &&
++      debug_get_bool_option("ASL_MALIBRIDGE_WSI_SYNC", false);
++   if (screen->driver_workarounds.implicit_sync && cdt->type != KOPPER_WIN32 &&
++       !bridge_owns_sync) {
+       if (!screen->fence) {
+          VkFenceCreateInfo fci = {0};
+          fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;

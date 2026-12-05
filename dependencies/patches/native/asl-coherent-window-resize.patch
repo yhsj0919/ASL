@@ -1,0 +1,155 @@
+--- a/waylandcomp/src/vk_present.h
++++ b/waylandcomp/src/vk_present.h
+@@ -11,6 +11,8 @@
+ 
+ void vk_present_set_window(ANativeWindow *window);
+ int vkp_apply_window_request(void);
++int vkp_resize_ready(int width, int height);
++void vkp_set_resize_fill(int fill);
+ void vkp_shutdown(void);
+ 
+ int vkp_quest_layer_presentation(void);
+--- a/waylandcomp/src/vk_present.c
++++ b/waylandcomp/src/vk_present.c
+@@ -118,6 +118,7 @@
+ static VkImage *g_images;
+ static uint32_t g_nimg;
+ static VkExtent2D g_extent;
++static int g_resize_fill;
+ 
+ static int g_first_frame_done;
+ 
+@@ -400,7 +401,7 @@
+ }
+ 
+ static void update_map(int scene_w, int scene_h) {
+-    int mode = g_mode, align = g_align;
++    int mode = (g_resize_fill && (scene_w != (int)g_extent.width || scene_h != (int)g_extent.height)) ? VKP_MODE_STRETCH : g_mode, align = g_align;
+     int W = (int)g_extent.width, H = (int)g_extent.height;
+     if (g_map.valid && g_map.scene_w == scene_w && g_map.scene_h == scene_h && g_map.out_w == W &&
+         g_map.out_h == H && g_map.mode == mode && g_map.align == align)
+@@ -2072,6 +2073,26 @@
+                g_caps_extent.width, g_caps_extent.height, caps.currentExtent.width, caps.currentExtent.height,
+                (int)g_surface_transform, (int)caps.currentTransform);
+     destroy_swapchain();
++}
++
++void vkp_set_resize_fill(int fill) { g_resize_fill = fill; }
++
++int vkp_resize_ready(int width, int height) {
++    vkp_apply_window_request();
++    if (!g_window || ANativeWindow_getWidth(g_window) != width ||
++        ANativeWindow_getHeight(g_window) != height) return 0;
++    if (!g_swapchain) return 1;
++    if (g_extent.width == (uint32_t)width && g_extent.height == (uint32_t)height) return 1;
++
++    /* A layout callback supplies the expected extent. Bypass the periodic check. */
++    VkSurfaceCapabilitiesKHR caps;
++    if (g_vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(g_pd, g_surface, &caps) != VK_SUCCESS)
++        return 0;
++    if (caps.currentExtent.width != UINT32_MAX &&
++        (caps.currentExtent.width != (uint32_t)width || caps.currentExtent.height != (uint32_t)height))
++        return 0;
++    destroy_swapchain();
++    return 1;
+ }
+ 
+ int vkp_base_black(int scene_w, int scene_h) {
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -375,6 +375,8 @@
+ static int g_output_announced_refresh_mhz = 60000;
+ 
+ volatile int g_output_w, g_output_h;
++static int64_t g_resize_deadline_ns;
++static int g_configured_w, g_configured_h;
+ struct pending_release {
+     struct wl_resource *buffer;
+     struct wl_listener destroy;
+@@ -2462,8 +2464,8 @@
+         surface_size(s, &sw, &sh);
+         if ((long long)sw * sh > best) {
+             best = (long long)sw * sh;
+-            *w = sw > g_output_w ? sw : g_output_w;
+-            *h = sh > g_output_h ? sh : g_output_h;
++            *w = g_configured_w > 0 ? sw : (sw > g_output_w ? sw : g_output_w);
++            *h = g_configured_h > 0 ? sh : (sh > g_output_h ? sh : g_output_h);
+         }
+     }
+     if (*w <= 0 || *h <= 0) {
+@@ -2841,7 +2843,39 @@
+     return due > 0 && now - due < interval ? due + interval : now + interval;
+ }
+ 
++static bool has_resizable_root(void) {
++    struct surface *s;
++    wl_list_for_each(s, &g_toplevels, toplevel_link)
++        if (!s->parent && !natural_toplevel(s) && s->has_content) return true;
++    return false;
++}
++
++static int resize_frame_ready(void) {
++    int width = g_configured_w, height = g_configured_h;
++
++    if (!g_desktop) {
++        struct surface *s;
++        wl_list_for_each(s, &g_toplevels, toplevel_link) {
++            if (s->parent || natural_toplevel(s) || !s->has_content) continue;
++            int sw, sh;
++            surface_size(s, &sw, &sh);
++            if (sw != width || sh != height) return 0;
++            break;
++        }
++    }
++    return vkp_resize_ready(width, height);
++}
++
+ static void render_scene(void) {
++    /* Keep the last presented frame and input map while resize is in flight.
++     * Bound the wait for clients that cannot match the configured size. */
++    if (g_resize_deadline_ns) {
++        if (now_ns() < g_resize_deadline_ns && !resize_frame_ready()) {
++            schedule_render();
++            return;
++        }
++        g_resize_deadline_ns = 0;
++    }
+     g_scene_due_ns = scene_next_due(now_ns(), g_scene_due_ns, g_fps_limit);
+     if (atomic_load(&g_stream_on)) { g_dirty_since_ns = 0; render_stream(); return; }
+     struct draw_list dl = {0};
+@@ -2866,6 +2900,7 @@
+     g_hdr_unimported = NULL;
+     wl_list_for_each(s, &g_surfaces, link) s->drawn = 0;
+     scene_size(&w, &h);
++    vkp_set_resize_fill(!g_desktop && has_resizable_root());
+     if (w != g_scene_w || h != g_scene_h) {
+         if (g_desktop) droiddeck_log("desktop", "size %dx%d", w, h);
+         else droiddeck_log("desktop", "no desktop: showing %dx%d (largest window)", w, h);
+@@ -3124,7 +3159,7 @@
+     g_dirty = 1;
+     if (!g_display) return;
+     if (g_last_vsync_ns && now_ns() - g_last_vsync_ns < 100000000LL) {
+-        if (render_on_commit())
++        if (!g_resize_deadline_ns && render_on_commit())
+             g_render_idle = wl_event_loop_add_idle(wl_display_get_event_loop(g_display), on_commit_idle, NULL);
+         return;
+     }
+@@ -4438,11 +4473,18 @@
+ 
+ static void output_resized(void) {
+     struct surface *s;
++    if (g_configured_w != g_output_w || g_configured_h != g_output_h) {
++        if (g_scene_w > 0 && g_scene_h > 0)
++            g_resize_deadline_ns = now_ns() + 50000000LL;
++        g_configured_w = g_output_w;
++        g_configured_h = g_output_h;
++    }
+     output_notify_mode();
+     wl_list_for_each(s, &g_surfaces, link)
+         if (s->xdg_toplevel && s->toplevel_committed) send_toplevel_configure(s);
+     droiddeck_log("display", "output resized to %dx%d", g_output_w, g_output_h);
+     wl_display_flush_clients(g_display);
++    schedule_render();
+ }
+ 
+ static bool request_toplevel_close(struct surface *s) {

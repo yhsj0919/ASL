@@ -1,0 +1,143 @@
+Format: 1.8
+Date: Fri, 04 Dec 2026 08:04:37 +0000
+Source: ffmpeg
+Binary: ffmpeg ffmpeg-doc libavcodec-dev libavcodec-extra libavcodec-extra62 libavcodec62 libavdevice-dev libavdevice62 libavfilter-dev libavfilter-extra libavfilter-extra11 libavfilter11 libavformat-dev libavformat-extra libavformat-extra62 libavformat62 libavutil-dev libavutil60 libswresample-dev libswresample6 libswscale-dev libswscale9
+Built-For-Profiles: derivative.ubuntu noudeb
+Architecture: arm64 all
+Version: 7:8.0.4-3ubuntu2+asl3
+Distribution: resolute
+Urgency: medium
+Maintainer: Debian Multimedia Maintainers <debian-multimedia@lists.debian.org>
+Changed-By: ASL <asl@localhost>
+Description:
+ ffmpeg     - Tools for transcoding, streaming and playing of multimedia files
+ ffmpeg-doc - Documentation of the FFmpeg multimedia framework
+ libavcodec-dev - FFmpeg library with de/encoders for audio/video codecs - developm
+ libavcodec-extra - FFmpeg library with extra codecs (metapackage)
+ libavcodec-extra62 - FFmpeg library with additional de/encoders for audio/video codecs
+ libavcodec62 - FFmpeg library with de/encoders for audio/video codecs - runtime
+ libavdevice-dev - FFmpeg library for handling input and output devices - developmen
+ libavdevice62 - FFmpeg library for handling input and output devices - runtime fi
+ libavfilter-dev - FFmpeg library containing media filters - development files
+ libavfilter-extra - FFmpeg library with extra filters (metapackage)
+ libavfilter-extra11 - FFmpeg library with extra media filters - runtime files
+ libavfilter11 - FFmpeg library containing media filters - runtime files
+ libavformat-dev - FFmpeg library with (de)muxers for multimedia containers - develo
+ libavformat-extra - FFmpeg library with extra (de)muxers (metapackage)
+ libavformat-extra62 - FFmpeg library with additional (de)muxers for multimedia containe
+ libavformat62 - FFmpeg library with (de)muxers for multimedia containers - runtim
+ libavutil-dev - FFmpeg library with functions for simplifying programming - devel
+ libavutil60 - FFmpeg library with functions for simplifying programming - runti
+ libswresample-dev - FFmpeg library for audio resampling, rematrixing etc. - developme
+ libswresample6 - FFmpeg library for audio resampling, rematrixing etc. - runtime f
+ libswscale-dev - FFmpeg library for image scaling and various conversions - develo
+ libswscale9 - FFmpeg library for image scaling and various conversions - runtim
+Changes:
+ ffmpeg (7:8.0.4-3ubuntu2+asl3) resolute; urgency=medium
+ .
+   * Update FFmpeg to 8.0.4 and retain ASL VA-API drain and reset.
+Checksums-Sha1:
+ a83e0cd1d233ff521cca80d417b80b505d101505 935810 ffmpeg-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ cb43576dc57a340d7545ab889837199f73a44b91 2250900 ffmpeg-doc_8.0.4-3ubuntu2+asl3_all.deb
+ 33041c4b107bee8599dee6e9bc5fe7372c0ddf8d 37298 ffmpeg_8.0.4-3ubuntu2+asl3_arm64.buildinfo
+ 0e7af74e312c641c3bba96978db177efde8f1322 2038074 ffmpeg_8.0.4-3ubuntu2+asl3_arm64.deb
+ 0c603ee4ef1d330324deac78af4fcfb4438f87e0 7841268 libavcodec-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 51e468bf0c04aa5cfaad338ee153f3c587865796 22748898 libavcodec-extra62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ bfb0dd136193f0e99df5ceb2e1d957fa457cc11e 9509964 libavcodec-extra62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 3d8d4336bc05bc8dcb8d28f6fa2ec6f6ed953b5c 22298 libavcodec-extra_8.0.4-3ubuntu2+asl3_arm64.deb
+ 813dde4d292d103a7598373baea63472953083b7 22728250 libavcodec62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 9dcfd3ea0a121c2ad838ea776befd0041d325c88 9502552 libavcodec62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 1eca2c6bb675ea5f8a5e79f78a453b26bf5e1c28 92806 libavdevice-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ a09f5875c479e3feaad4f640e4585382667f3c2c 182080 libavdevice62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ c4866aff8b6d1d117b21876192ee87cbab027ea4 78588 libavdevice62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 8389e1a0acd48aa38e8f7ecee4f0d9e80862f2d3 2558888 libavfilter-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 8df289e1cc353d20336cd4c29b334ebd6d2bdd1c 7459404 libavfilter-extra11-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 6ebbe4f9febed996b7afed6f89f5ea4caf5b613a 4736610 libavfilter-extra11_8.0.4-3ubuntu2+asl3_arm64.deb
+ a68fc57a2db718629194b5280ac951878c05cea8 22294 libavfilter-extra_8.0.4-3ubuntu2+asl3_arm64.deb
+ 835ea3322c965dd42757b1ab33b3e135ff409226 7454942 libavfilter11-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ ae38a2089d510191292c4e165e90657db7bb7b1e 4738942 libavfilter11_8.0.4-3ubuntu2+asl3_arm64.deb
+ fd243124ff4e98569e52311f648b9d7ddc3ef0c5 1660962 libavformat-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ d47f136bd992285567a187fbd812f00f20a83698 3765870 libavformat-extra62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 3f82ffdb4ca1a244feda445a6b96e098e74182b1 1353178 libavformat-extra62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 268117c21bce0142ec58a9a0f581106de79042e8 22306 libavformat-extra_8.0.4-3ubuntu2+asl3_arm64.deb
+ ea8d6a87f975274def70fa5cd058aa8c81057895 3757210 libavformat62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 6842afcd0ce66e93009b0d6fd55e07f7b3362b17 1350886 libavformat62_8.0.4-3ubuntu2+asl3_arm64.deb
+ b4eb748e553473deb3f91d9e76638f2ee5b3eaba 623562 libavutil-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 44026fa2d272ce3c4c0d5e091d994adbfef8076d 1081824 libavutil60-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 40069b4f6755fdfe43b989cc8fea076ef2355ae3 443462 libavutil60_8.0.4-3ubuntu2+asl3_arm64.deb
+ 524afc3bdff9a43e76c1ffe4059589518221be94 87698 libswresample-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ c8b373a15b95d8c7310df4cc88a24099cccb2bde 106118 libswresample6-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ a2c60a5e0cd8e01b7d1a8bd22921078468995bce 74686 libswresample6_8.0.4-3ubuntu2+asl3_arm64.deb
+ 6d676c7d568c2557ad84ce1f81ca4abc97594ab5 434828 libswscale-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 96d2503a163a207dda35c14248d81eb40b358ed5 1033334 libswscale9-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ f6eaa229af14ef65e235407a7e9de5b08cac2abe 398688 libswscale9_8.0.4-3ubuntu2+asl3_arm64.deb
+Checksums-Sha256:
+ 605d9a7a5277cbae11e90c31989d1e0c4f7c6cec4e66394af67e808b28c73216 935810 ffmpeg-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 1f24242459a52d7fb1233f2f5bb66017b042c2d0e665fb74b8ba434eabe650a4 2250900 ffmpeg-doc_8.0.4-3ubuntu2+asl3_all.deb
+ f27efe9bc5eaab3e3651e83473a4e2175b3c2515a7e94830c86e07cdf24e7fb0 37298 ffmpeg_8.0.4-3ubuntu2+asl3_arm64.buildinfo
+ 9f736d26dbfbad5ac6fc176f79677ec8743c98bb2d06aa84e3576ccf12c6a6ab 2038074 ffmpeg_8.0.4-3ubuntu2+asl3_arm64.deb
+ a427a626765971ff4fcebf5b543927bd7299c7184fddeefe60fb6490ea613ab9 7841268 libavcodec-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ b8f1071e54773c40c95904ff63f3c5cb5ac97f883f39cf1bbfd22ee07233788d 22748898 libavcodec-extra62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ e11c2968faf1949c95bb286c2f1b61d81df31b4acef2aed5a5c83a6adf4e8d71 9509964 libavcodec-extra62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 2466d968b36d6b7e0042ce72d078533f231b7767150f749f9480cfd0fafe7c28 22298 libavcodec-extra_8.0.4-3ubuntu2+asl3_arm64.deb
+ c5b0fb235a825f31d81be8f780980a0f66055af540ea03ea31c67cf5d3cf3c5d 22728250 libavcodec62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 73f4ed87663bbbcd7483f87620173aef6d12dc3471da65e232adf23ea28b1265 9502552 libavcodec62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 1a70bf85c74bb04fcde2c5a054cae730a8a38bc71a0b0d0c4e2b1b4a47d986e7 92806 libavdevice-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 1a9126bb50538e04d359fa7e060659dbe563359db978d1920117e70a28fc7a79 182080 libavdevice62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ d65d32926ac0e6809d6f5a672cdd4220f944f28fbb96ca91be96b682f9262f60 78588 libavdevice62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 95373ec49c76055a9e800b50014c87f42bcde3efcd324a9f893015d89fe1cdb5 2558888 libavfilter-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 5bde9ed6943a6258c028a2ada6077c0538ee0041fca231970f49097afef21af8 7459404 libavfilter-extra11-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ eb512af11f19898e69f81bb031787643ad4576b0d1bfb1fae8afb784bfbb4e2c 4736610 libavfilter-extra11_8.0.4-3ubuntu2+asl3_arm64.deb
+ 464a725cee171a2038b05585d995b52a5aa6382f5101ea632c3082fcac0ba840 22294 libavfilter-extra_8.0.4-3ubuntu2+asl3_arm64.deb
+ f798b85ee7363e96defd9c2dd375ec9ae730eb085a44e5f3db1a15157d325cf3 7454942 libavfilter11-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 683a2d411f541a242b35de002b7cfa4d762d13d72b7a03edfc9d2427b286c518 4738942 libavfilter11_8.0.4-3ubuntu2+asl3_arm64.deb
+ bdd93a635dab51ad182431f29c61a27f5cf14655b232a3973674958b16c7193b 1660962 libavformat-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ aae7deb06e990b2e44a53b49a2060fbe023f9feca2a81fd0b8820417e02ba0b5 3765870 libavformat-extra62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ b095959106e5e27cf1462b4797319bc01db6f712d330b01c7692efcdc83095ca 1353178 libavformat-extra62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 557beb171658af1fc77032dadf5825f59210b8c5d3e673ccfd634a714973c1aa 22306 libavformat-extra_8.0.4-3ubuntu2+asl3_arm64.deb
+ 135c97f107ec7fd8ff3d74f1360db584902b542008fd4c22cf5b348a9ebca10b 3757210 libavformat62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 456baa1a2c2e0312bcb606bf4176ed493e2644b5810b54962938a36bd828fc68 1350886 libavformat62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 80f57e0be2bdfe8438d2c2ef3ece512783f8bbfd1cecf387493a251b8ba13100 623562 libavutil-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 1cf5630d84090b9fb8c27505902c43ccaf9c74803bb04e7d38a84d122f66ae64 1081824 libavutil60-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 054c691f3146ceb4419ec709fb8e894225414b5400910f15b60ff38baa3e5e1a 443462 libavutil60_8.0.4-3ubuntu2+asl3_arm64.deb
+ 47db2937e16bac697aee58d8eaf33f91a3e6c288dd76c4bc17a884cef8501673 87698 libswresample-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 6b921086aa6711ade2a6b3cdfc41d056e23f112b0a88a6bd643fb45c3d30e137 106118 libswresample6-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 0fbe76c8120a77fe4e74a60605f7318f7751dbee18c3e5087561e653ff4d490e 74686 libswresample6_8.0.4-3ubuntu2+asl3_arm64.deb
+ b7e9ce638c89fae137d2d82ed59842f4a8a02eb1d1f43c32af61d93291a176f6 434828 libswscale-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 7f5a77e2c155d1975f40da1ae8acbd2d7e2ba0290c1d6cd3d4018ada4639630e 1033334 libswscale9-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ f86634b6331d0fb21bb408dbac2174f1a948df808d9e709ed5b624e8434562b5 398688 libswscale9_8.0.4-3ubuntu2+asl3_arm64.deb
+Files:
+ 0b84187d189efa9aa92e35b39badc734 935810 debug optional ffmpeg-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 3a1847a8e6210eeda80d852a136f7515 2250900 doc optional ffmpeg-doc_8.0.4-3ubuntu2+asl3_all.deb
+ 270d444b554b53e8b1eef55a7992ed40 37298 video optional ffmpeg_8.0.4-3ubuntu2+asl3_arm64.buildinfo
+ 7be3a4434499982fd04f2728395ebc4f 2038074 video optional ffmpeg_8.0.4-3ubuntu2+asl3_arm64.deb
+ 7d70e7d1a19eaf4582568d90e6997ff3 7841268 libdevel optional libavcodec-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ bcaa0574e52b05aaec5fd6bb06d46ca3 22748898 debug optional libavcodec-extra62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 02c52f44e5080ea52f33dff08b68adfc 9509964 libs optional libavcodec-extra62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 6820c5421b70e63c7fd9716702f2a063 22298 metapackages optional libavcodec-extra_8.0.4-3ubuntu2+asl3_arm64.deb
+ f17f4dd42f4b894e05c324a0a9ffeb1c 22728250 debug optional libavcodec62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ d822f18821c40849e013a689dd4a7aa5 9502552 libs optional libavcodec62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 80b075fde62dc148f87a24c62e40d4c0 92806 libdevel optional libavdevice-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 7d047e9ac87e3c292024c72220722c35 182080 debug optional libavdevice62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 32b19dc0a0be68dc4a146ee02ce8e7b8 78588 libs optional libavdevice62_8.0.4-3ubuntu2+asl3_arm64.deb
+ f8438d816bff1ee9c98dea6b90d3e5aa 2558888 libdevel optional libavfilter-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 46c0dcc06665bfd33861781af72731d5 7459404 debug optional libavfilter-extra11-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ c02ef8d7c5624b267093bbc0dc41e736 4736610 libs optional libavfilter-extra11_8.0.4-3ubuntu2+asl3_arm64.deb
+ efab5edefbdf37ab6475653204b5c75e 22294 metapackages optional libavfilter-extra_8.0.4-3ubuntu2+asl3_arm64.deb
+ 15cff0f32fff18ee145919dbae65a488 7454942 debug optional libavfilter11-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ ef32ca714b673c448dcceaa60fdfdc42 4738942 libs optional libavfilter11_8.0.4-3ubuntu2+asl3_arm64.deb
+ f7520655d33d1d8f8bd87193723fd635 1660962 libdevel optional libavformat-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ c3c83782dc5fdfb4e29b87db90f18c41 3765870 debug optional libavformat-extra62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ d58e3efe9cb6b0af77faa1ef7fa39a1c 1353178 libs optional libavformat-extra62_8.0.4-3ubuntu2+asl3_arm64.deb
+ 4bf659ca8494d42ea11956fbb39eee54 22306 metapackages optional libavformat-extra_8.0.4-3ubuntu2+asl3_arm64.deb
+ 9a1302783a1b305887bda8549d12e240 3757210 debug optional libavformat62-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ 251568af36ad1bee3584c954a6ba6bcc 1350886 libs optional libavformat62_8.0.4-3ubuntu2+asl3_arm64.deb
+ f2e4cca07835053cd89c8d67fe5cf821 623562 libdevel optional libavutil-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ efc1185f588d319565ed7e39a115edfb 1081824 debug optional libavutil60-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ cb3f32909c5441cba04e7e0b1482a0a4 443462 libs optional libavutil60_8.0.4-3ubuntu2+asl3_arm64.deb
+ df712e056058a9cf5e31f9669c5d56c8 87698 libdevel optional libswresample-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ e7d6c960eafd6c3a3acb99bc22f70afe 106118 debug optional libswresample6-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ cdbe441c39af50b2879c04c1787a2938 74686 libs optional libswresample6_8.0.4-3ubuntu2+asl3_arm64.deb
+ 6de0d8f8f8e18d587da26e2ea274eabe 434828 libdevel optional libswscale-dev_8.0.4-3ubuntu2+asl3_arm64.deb
+ 6ca89cfbdac76daeac671e83ec701a37 1033334 debug optional libswscale9-dbgsym_8.0.4-3ubuntu2+asl3_arm64.ddeb
+ d953bb0e0e3197b2b54dbad69efa6325 398688 libs optional libswscale9_8.0.4-3ubuntu2+asl3_arm64.deb

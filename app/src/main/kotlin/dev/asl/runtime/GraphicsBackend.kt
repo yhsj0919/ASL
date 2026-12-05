@@ -1,0 +1,134 @@
+package dev.asl.runtime
+
+import android.content.Context
+import java.io.File
+import java.io.IOException
+import java.util.UUID
+import org.json.JSONObject
+
+internal enum class GraphicsBackend(val label: String, val description: String) {
+    AUTO("自动", "优先使用 Venus，启用视频硬解兼容时优先使用 Manet"),
+    MANET("Manet", "使用 Mali 开源 Vulkan 驱动"),
+    VENUS("Venus", "通过 Venus 使用 Android Vulkan 驱动"),
+    MALIBRIDGE("MaliBridge（实验）", "通过 ASL 内置桥接使用 Android Vulkan 驱动"),
+    SOFTWARE("软件渲染", "使用 Mesa 软件渲染");
+
+    companion object {
+        fun read(context: Context): GraphicsBackend {
+            val value = File(context.filesDir, "graphics-backend").takeIf { it.isFile }?.readText()?.trim()
+            return entries.firstOrNull { it.name == value } ?: AUTO
+        }
+    }
+
+    fun save(context: Context) {
+        val destination = File(context.filesDir, "graphics-backend")
+        val pending = File.createTempFile("graphics-", ".tmp", context.filesDir)
+        try {
+            pending.writeText(name)
+            android.system.Os.rename(pending.path, destination.path)
+        } finally {
+            pending.delete()
+        }
+    }
+}
+
+internal class SessionGraphics(
+    private val context: Context,
+    private val runtime: File,
+    private val backend: GraphicsBackend,
+) : AutoCloseable {
+    private var venus: Process? = null
+    private var maliBridge: Process? = null
+    private val assets = File(context.filesDir, "ubuntu/opt/asl-gpu").apply { mkdirs() }
+    private val apkUpdated = File(context.applicationInfo.sourceDir).lastModified()
+    private val socket = File(context.cacheDir, "vk-${UUID.randomUUID().toString().take(8)}")
+
+    fun environment(): Map<String, String> = buildMap {
+        put("ASL_GPU_MODE", backend.name)
+        if (backend != GraphicsBackend.SOFTWARE) {
+            val egl = stageAsset("libEGL_mesa.so.0.0.0")
+            stageAsset("libgallium-26.3.1.so")
+            // GLVND resolves GLX separately from EGL. Use the same Mesa build for both.
+            stageAsset("libGLX_mesa.so.0")
+            val vendor = File(runtime, "egl.json")
+            writeManifest(vendor, egl.path, null)
+            put("ASL_EGL_VENDOR", vendor.path)
+            put("ASL_MESA_LIBRARIES", assets.path)
+        }
+        if (backend == GraphicsBackend.AUTO || backend == GraphicsBackend.MANET) {
+            put("ASL_MANET_ICD", stage("manet", "1.1.274"))
+        }
+        if (backend == GraphicsBackend.MALIBRIDGE) {
+            val native = context.applicationInfo.nativeLibraryDir
+            try {
+                val icd = stage("droidbridge", "1.4.341")
+                val gallium = stageAsset("malibridge/libgallium-26.3.1.so")
+                maliBridge = ProcessBuilder("$native/libvkbridge_server.so", "--socket", socket.path)
+                    .directory(context.cacheDir).redirectErrorStream(true)
+                    .redirectOutput(File(runtime, "malibridge.log"))
+                    .start()
+                put("ASL_MALIBRIDGE_ICD", icd)
+                put("ASL_MALIBRIDGE_MESA_LIBRARIES", gallium.parentFile!!.path)
+                put("VKBRIDGE_SOCKET", socket.path)
+            } catch (e: IOException) {
+                android.util.Log.w("ASL", "MaliBridge unavailable", e)
+                close()
+            }
+        }
+        if (backend == GraphicsBackend.AUTO || backend == GraphicsBackend.VENUS) {
+            val native = context.applicationInfo.nativeLibraryDir
+            try {
+                venus = ProcessBuilder("$native/libvirgl_test_server.so", "--venus", "--no-virgl", "--socket-path", socket.path)
+                    .directory(context.cacheDir).redirectErrorStream(true)
+                    .redirectOutput(File(runtime, "venus.log"))
+                    .also {
+                        it.environment()["LD_LIBRARY_PATH"] = native
+                        it.environment()["RENDER_SERVER_EXEC_PATH"] = "$native/libvirgl_render_server.so"
+                        it.environment()["TMPDIR"] = context.cacheDir.path
+                    }.start()
+                put("ASL_VENUS_ICD", stage("virtio", "1.4.354"))
+                put("VTEST_SOCKET_NAME", socket.path)
+            } catch (e: IOException) {
+                android.util.Log.w("ASL", "Venus unavailable", e)
+                close()
+            }
+        }
+    }
+
+    private fun stage(name: String, version: String): String {
+        val lib = stageAsset("libvulkan_$name.so")
+        val manifest = File(runtime, "$name.json")
+        writeManifest(manifest, lib.path, version)
+        return manifest.path
+    }
+
+    private fun stageAsset(name: String): File {
+        val dest = File(assets, name)
+        if (dest.isFile && dest.lastModified() >= apkUpdated) return dest
+        val directory = checkNotNull(dest.parentFile).apply { mkdirs() }
+        val temporary = File.createTempFile("gpu-", ".tmp", directory)
+        try {
+            context.assets.open("runtime/gpu/$name").use { input ->
+                temporary.outputStream().use { input.copyTo(it) }
+            }
+            android.system.Os.rename(temporary.path, dest.path)
+            return dest
+        } finally {
+            temporary.delete()
+        }
+    }
+
+    private fun writeManifest(file: File, path: String, version: String?) {
+        val icd = JSONObject().put("library_path", path)
+        if (version != null) icd.put("api_version", version)
+        file.writeText(JSONObject().put("file_format_version", "1.0.0").put("ICD", icd).toString())
+    }
+
+    override fun close() {
+        venus?.destroy()
+        venus = null
+        maliBridge?.destroy()
+        maliBridge = null
+        socket.delete()
+    }
+}

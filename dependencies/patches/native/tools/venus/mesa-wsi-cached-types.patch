@@ -1,0 +1,73 @@
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -117,7 +117,7 @@
+     */
+    VkMemoryPropertyFlags renderer_memory_flags[VK_MAX_MEMORY_TYPES];
+-   /* A hidden cached type for the CPU copy of WSI images, or -1. */
++   /* Cached readback memory types hidden from guest allocations. */
+-   int wsi_readback_memory_type;
++   uint32_t wsi_readback_memory_types;
+ 
+    struct {
+       VkExternalMemoryHandleTypeFlagBits renderer_handle_type;
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -982,7 +982,7 @@
+       ring, vn_physical_device_to_handle(physical_dev), &props2);
+ 
+    physical_dev->memory_properties = props2.memoryProperties;
+-   physical_dev->wsi_readback_memory_type = -1;
++   physical_dev->wsi_readback_memory_types = 0;
+ 
+    /* Kernel makes every mapping coherent. If a memory type is truly
+     * incoherent, it's better to remove the host-visible flag than silently
+@@ -1007,8 +1007,8 @@
+          /* vtest maps the renderer's dma-buf itself and can sync the CPU
+           * cache around a read, which WSI does before copying a frame out.
+           */
+-         if (VN_DEBUG(VTEST) && physical_dev->wsi_readback_memory_type < 0)
+-            physical_dev->wsi_readback_memory_type = i;
++         if (VN_DEBUG(VTEST) && (*flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++            physical_dev->wsi_readback_memory_types |= BITFIELD_BIT(i);
+          *flags &= ~(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                      VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+       }
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -9,6 +9,8 @@
+  */
+ 
+ #include "vn_wsi.h"
++
++#include "util/bitscan.h"
+ 
+ #include "vk_enum_to_str.h"
+ #include "wsi_common_entrypoints.h"
+@@ -297,8 +299,8 @@
+                          const VkMemoryAllocateInfo *alloc_info)
+ {
+    const struct vn_physical_device *physical_dev = dev->physical_device;
+-   const int readback_type = physical_dev->wsi_readback_memory_type;
+-   if (readback_type < 0 || !physical_dev->wsi_device.sw)
++   const uint32_t cached_types = physical_dev->wsi_readback_memory_types;
++   if (!cached_types || !physical_dev->wsi_device.sw)
+       return alloc_info->memoryTypeIndex;
+ 
+    const VkMemoryDedicatedAllocateInfo *dedicated_info = NULL;
+@@ -325,12 +327,12 @@
+       physical_dev->memory_properties.memoryTypes[alloc_info->memoryTypeIndex]
+          .propertyFlags;
+    const struct vn_buffer *buf = vn_buffer_from_handle(dedicated_info->buffer);
+-   const uint32_t type_bits =
+-      buf->requirements.memory.memoryRequirements.memoryTypeBits;
+-   if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+-       !(type_bits & BITFIELD_BIT(readback_type)))
++   uint32_t compatible_types =
++      cached_types & buf->requirements.memory.memoryRequirements.memoryTypeBits;
++   if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || !compatible_types)
+       return alloc_info->memoryTypeIndex;
+ 
++   const uint32_t readback_type = u_bit_scan(&compatible_types);
+    return readback_type;
+ }
+ 

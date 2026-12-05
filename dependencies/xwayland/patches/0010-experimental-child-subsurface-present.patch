@@ -1,0 +1,462 @@
+--- a/hw/xwayland/xwayland-screen.h
++++ b/hw/xwayland/xwayland-screen.h
+@@ -100,6 +100,10 @@
+     struct wl_registry *registry;
+     struct wl_registry *input_registry;
+     struct wl_compositor *compositor;
++    struct wl_subcompositor *subcompositor;
++    Bool child_capture;
++    GetImageProcPtr child_get_image;
++    NameWindowPixmapProcPtr child_name_pixmap;
+     struct zwp_tablet_manager_v2 *tablet_manager;
+     struct wl_shm *shm;
+     struct xdg_wm_base *xdg_wm_base;
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -497,6 +497,10 @@
+         xwl_screen->compositor =
+             wl_registry_bind(registry, id, &wl_compositor_interface, request_version);
+     }
++    else if (strcmp(interface, wl_subcompositor_interface.name) == 0) {
++        xwl_screen->subcompositor =
++            wl_registry_bind(registry, id, &wl_subcompositor_interface, 1);
++    }
+     else if (strcmp(interface, wl_shm_interface.name) == 0) {
+         xwl_screen->shm = wl_registry_bind(registry, id, &wl_shm_interface, 1);
+     }
+--- a/hw/xwayland/xwayland-present.h
++++ b/hw/xwayland/xwayland-present.h
+@@ -46,6 +46,10 @@
+     CARD32 timer_armed;
+ 
+     struct wl_callback *sync_callback;
++    struct wl_callback *child_frame;
++    struct wl_surface *child_surface;
++    struct wl_surface *child_parent;
++    struct wl_subsurface *subsurface;
+ 
+     struct xorg_list wait_list;
+     struct xorg_list flip_queue;
+@@ -65,6 +69,8 @@
+ 
+     PixmapPtr pixmap;
+     Bool copy_executed;
++    Bool child_flip;
++    Bool child_released;
+ 
+     uint32_t options;
+     uint64_t divisor;
+--- a/hw/xwayland/xwayland-present.c
++++ b/hw/xwayland/xwayland-present.c
+@@ -40,6 +40,7 @@
+ #include "xwayland-shm.h"
+ #include "xwayland-window.h"
+ #include "xwayland-window-buffers.h"
++#include "xwayland-shm.h"
+ #include "xwayland-pixmap.h"
+ 
+ #include "tearing-control-v1-client-protocol.h"
+@@ -363,24 +364,47 @@
+ }
+ 
+ static void
++xwl_present_drop_child(struct xwl_present_window *present)
++{
++    if (!present->child_surface)
++        return;
++    if (present->child_frame)
++        wl_callback_destroy(present->child_frame);
++    present->child_frame = NULL;
++    wl_surface_attach(present->child_surface, NULL, 0, 0);
++    wl_surface_commit(present->child_surface);
++    wl_subsurface_destroy(present->subsurface);
++    wl_surface_destroy(present->child_surface);
++    present->subsurface = NULL;
++    present->child_surface = NULL;
++    present->child_parent = NULL;
++}
++
++static void
+ xwl_present_flips_stop(WindowPtr window)
+ {
+     struct xwl_present_window *xwl_present_window = xwl_present_window_priv(window);
+     present_vblank_ptr vblank, tmp;
+ 
++    xwl_present_drop_child(xwl_present_window);
++
+     /* Change back to the fast refresh rate */
+     xwl_present_reset_timer(xwl_present_window);
+ 
+     /* Free any left over idle vblanks */
+-    xorg_list_for_each_entry_safe(vblank, tmp, &xwl_present_window->idle_queue, event_queue)
+-        xwl_present_free_idle_vblank(vblank);
++    xorg_list_for_each_entry_safe(vblank, tmp, &xwl_present_window->idle_queue, event_queue) {
++        if (!xwl_present_event_from_vblank(vblank)->child_flip)
++            xwl_present_free_idle_vblank(vblank);
++    }
+ 
+     if (xwl_present_window->flip_active) {
+         struct xwl_present_event *event;
+ 
+         vblank = xwl_present_window->flip_active;
+         event = xwl_present_event_from_vblank(vblank);
+-        if (event->pixmap)
++        if (event->pixmap && event->child_flip && !event->child_released)
++            xorg_list_append(&vblank->event_queue, &xwl_present_window->idle_queue);
++        else if (event->pixmap)
+             xwl_present_free_idle_vblank(vblank);
+         else
+             xwl_present_free_event(event);
+@@ -414,7 +438,9 @@
+         struct xwl_present_event *event =
+             xwl_present_event_from_vblank(xwl_present_window->flip_active);
+ 
+-        if (!event->pixmap
++        if (event->child_released) {
++            xwl_present_free_idle_vblank(&event->vblank);
++        } else if (!event->pixmap
+ #ifdef DRI3
+             /* If this flip used explicit sync, we won't get a release event */
+             || (xwl_screen->explicit_sync && vblank->release_syncobj)
+@@ -481,6 +507,7 @@
+         xwl_present_window->sync_callback = NULL;
+     }
+ 
++    xwl_present_drop_child(xwl_present_window);
+     if (window_priv) {
+         /* Clear remaining events */
+         xorg_list_for_each_entry_safe(event, tmp, &window_priv->vblank, vblank.window_list)
+@@ -510,6 +537,14 @@
+         return;
+ 
+     vblank = &event->vblank;
++    xwl_present_window = xwl_present_window_priv(vblank->window);
++    /* Retain the latest readable frame even after the compositor lets go. */
++    if (event->child_flip &&
++        (xwl_present_window->flip_active == vblank ||
++         xwl_present_get_pending_flip(xwl_present_window) == vblank)) {
++        event->child_released = TRUE;
++        return;
++    }
+ 
+ #if defined(XWL_HAS_GLAMOR) && defined(DRI3)
+     if (vblank->release_syncobj) {
+@@ -750,6 +785,27 @@
+     return FALSE;
+ }
+ 
++/* The child is opaque, fully visible and contained in the shell surface. */
++static Bool
++xwl_present_child_eligible(struct xwl_window *parent, WindowPtr window, PixmapPtr pixmap)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++        enabled = getenv("ASL_XWAYLAND_CHILD_FLIP") != NULL;
++    if (!enabled || parent->xwl_screen->child_capture || !parent->xwl_screen->subcompositor || !parent->surface ||
++        !parent->allow_commits || parent->xwl_screen->glamor ||
++        window == parent->toplevel || window->firstChild ||
++        !window->viewable || window->drawable.depth != 24 ||
++        pixmap->drawable.depth != 24)
++        return FALSE;
++
++    BoxPtr bounds = RegionExtents(&window->winSize);
++    return RegionNumRects(&window->winSize) == 1 &&
++           RegionEqual(&window->clipList, &window->winSize) &&
++           RegionContainsRect(&parent->toplevel->winSize, bounds) == rgnIN &&
++           xwl_shm_pixmap_is_linear_dmabuf(pixmap);
++}
++
+ static Bool
+ xwl_present_check_flip(RRCrtcPtr crtc,
+                        WindowPtr present_window,
+@@ -791,6 +847,10 @@
+     if (!xwl_pixmap_get_wl_buffer(pixmap))
+         return xwl_present_trace_reject(present_window, toplvl_window, 5, "no-wayland-buffer");
+ 
++    if ((screen->GetWindowPixmap(xwl_window->surface_window) == screen->GetWindowPixmap(present_window)) &&
++        xwl_present_child_eligible(xwl_window, present_window, pixmap))
++        return TRUE;
++
+     /* Window must be same region as toplevel window */
+     if ( !RegionEqual(&present_window->winSize, &toplvl_window->winSize) )
+         return xwl_present_trace_reject(present_window, toplvl_window, 6, "toplevel-region");
+@@ -849,6 +909,15 @@
+ 
+     flip_pending = xwl_present_get_pending_flip(xwl_present_window);
+     flip_active = xwl_present_window->flip_active;
++
++    if (xwl_present_window->child_surface) {
++        xwl_present_drop_child(xwl_present_window);
++        if (flip_pending)
++            flip_pending->abort_flip = TRUE;
++        else if (flip_active)
++            xwl_present_flips_stop(window);
++        return;
++    }
+ 
+     if (flip_pending) {
+         if (!xwl_present_check_flip(flip_pending->crtc, flip_pending->window, flip_pending->pixmap,
+@@ -880,6 +949,19 @@
+     /* xwl_present_cleanup cleaned up everything */
+ }
+ 
++static void
++xwl_present_child_frame_done(void *data, struct wl_callback *callback, uint32_t time)
++{
++    struct xwl_present_window *present = data;
++    wl_callback_destroy(callback);
++    present->child_frame = NULL;
++    xwl_present_frame_callback(present);
++}
++
++static const struct wl_callback_listener child_frame_listener = {
++    xwl_present_child_frame_done,
++};
++
+ static Bool
+ xwl_present_flip(present_vblank_ptr vblank, RegionPtr damage)
+ {
+@@ -899,6 +981,41 @@
+     if (!buffer) {
+         ErrorF("present: Error getting buffer\n");
+         return FALSE;
++    }
++
++    Bool child = !RegionEqual(&present_window->winSize, &xwl_window->toplevel->winSize);
++    struct wl_surface *surface = xwl_window->surface;
++    if (child) {
++#ifdef DRI3
++        if (vblank->acquire_syncobj || vblank->release_syncobj)
++            return FALSE;
++#endif
++        if (!xwl_present_child_eligible(xwl_window, present_window, pixmap))
++            return FALSE;
++        if (xwl_present_window->child_parent != surface) {
++            xwl_present_drop_child(xwl_present_window);
++            xwl_present_window->child_surface =
++                wl_compositor_create_surface(xwl_window->xwl_screen->compositor);
++            if (!xwl_present_window->child_surface)
++                return FALSE;
++            xwl_present_window->subsurface = wl_subcompositor_get_subsurface(
++                xwl_window->xwl_screen->subcompositor, xwl_present_window->child_surface, surface);
++            if (!xwl_present_window->subsurface) {
++                wl_surface_destroy(xwl_present_window->child_surface);
++                xwl_present_window->child_surface = NULL;
++                return FALSE;
++            }
++            xwl_present_window->child_parent = surface;
++            wl_subsurface_set_desync(xwl_present_window->subsurface);
++            wl_subsurface_set_position(xwl_present_window->subsurface,
++                present_window->drawable.x - xwl_window->toplevel->drawable.x,
++                present_window->drawable.y - xwl_window->toplevel->drawable.y);
++            wl_surface_commit(surface);
++        }
++        surface = xwl_present_window->child_surface;
++        event->child_flip = TRUE;
++    } else {
++        xwl_present_drop_child(xwl_present_window);
+     }
+ 
+     damage_box = RegionExtents(damage);
+@@ -936,23 +1053,28 @@
+     }
+ 
+     /* We can flip directly to the main surface (full screen window without clips) */
+-    wl_surface_attach(xwl_window->surface, buffer, 0, 0);
+-
+-    if (xorg_list_is_empty(&xwl_present_window->frame_callback_list)) {
++    wl_surface_attach(surface, buffer, 0, 0);
++
++    if (child && !xwl_present_window->child_frame) {
++        xwl_present_window->child_frame = wl_surface_frame(surface);
++        wl_callback_add_listener(xwl_present_window->child_frame,
++                                 &child_frame_listener, xwl_present_window);
++    }
++    if (!child && xorg_list_is_empty(&xwl_present_window->frame_callback_list)) {
+         xorg_list_add(&xwl_present_window->frame_callback_list,
+                       &xwl_window->frame_callback_list);
+     }
+ 
+-    if (!xwl_window->frame_callback)
++    if (!child && !xwl_window->frame_callback)
+         xwl_window_create_frame_callback(xwl_window);
+ 
+-    xwl_surface_damage(xwl_window->xwl_screen, xwl_window->surface,
++    xwl_surface_damage(xwl_window->xwl_screen, surface,
+                        damage_box->x1 - present_window->drawable.x,
+                        damage_box->y1 - present_window->drawable.y,
+                        damage_box->x2 - damage_box->x1,
+                        damage_box->y2 - damage_box->y1);
+ 
+-    if (xwl_window->tearing_control) {
++    if (!child && xwl_window->tearing_control) {
+         uint32_t hint;
+         if (event->options & PresentOptionAsyncMayTear)
+             hint = WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC;
+@@ -962,7 +1084,7 @@
+         wp_tearing_control_v1_set_presentation_hint(xwl_window->tearing_control, hint);
+     }
+ 
+-    wl_surface_commit(xwl_window->surface);
++    wl_surface_commit(surface);
+ 
+     if (!vblank->sync_flip) {
+         xwl_present_window->sync_callback =
+@@ -1129,6 +1251,11 @@
+                 damage = RegionDuplicate(&window->clipList);
+ 
+             if (xwl_present_flip(vblank, damage)) {
++                if (event->child_flip) {
++                    /* Keep the top-level backing pixmap for the window chrome. */
++                    RegionDestroy(damage);
++                    goto flip_queued;
++                }
+                 WindowPtr toplvl_window = xwl_present_toplvl_pixmap_window(vblank->window);
+                 struct xwl_window *xwl_window = xwl_window_from_window(window);
+                 PixmapPtr old_pixmap = screen->GetWindowPixmap(window);
+@@ -1160,6 +1287,7 @@
+                 RegionEmpty(xwl_window_get_damage_region(xwl_window));
+                 xorg_list_del(&xwl_window->link_damage);
+ 
++flip_queued:
+                 /* Put pending flip at the flip queue head */
+                 xorg_list_add(&vblank->event_queue, &xwl_present_window->flip_queue);
+ 
+@@ -1177,6 +1305,7 @@
+         DebugPresent(("\tc %p %" PRIu64 ": %08" PRIx32 " -> %08" PRIx32 "\n",
+                       vblank, crtc_msc, vblank->pixmap->drawable.id, vblank->window->drawable.id));
+ 
++        xwl_present_drop_child(xwl_present_window);
+         if (flip_pending)
+             flip_pending->abort_flip = TRUE;
+         else if (xwl_present_window->flip_active)
+@@ -1300,6 +1429,7 @@
+ void
+ xwl_present_unrealize_window(struct xwl_present_window *xwl_present_window)
+ {
++    xwl_present_drop_child(xwl_present_window);
+     /* The pending frame callback may never be called, so drop it and shorten
+      * the frame timer interval.
+      */
+@@ -1371,6 +1501,83 @@
+     return TRUE;
+ }
+ 
++static int
++xwl_present_restore_child_pixels(WindowPtr window, void *unused)
++{
++    struct xwl_present_window *present = xwl_present_window_priv(window);
++    if (!present || !present->child_surface)
++        return WT_WALKCHILDREN;
++
++    present_vblank_ptr pending = xwl_present_get_pending_flip(present);
++    present_vblank_ptr latest = pending ? pending : present->flip_active;
++    if (latest) {
++        struct xwl_present_event *event = xwl_present_event_from_vblank(latest);
++        if (event->child_flip && event->pixmap && window->viewable)
++            present_copy_region(&window->drawable, event->pixmap, NULL, 0, 0);
++    }
++    xwl_present_drop_child(present);
++    if (pending)
++        pending->abort_flip = TRUE;
++    else
++        xwl_present_flips_stop(window);
++    return WT_WALKCHILDREN;
++}
++
++static void
++xwl_present_require_backing_pixels(ScreenPtr screen)
++{
++    struct xwl_screen *xwl_screen = xwl_screen_get(screen);
++    if (xwl_screen->child_capture)
++        return;
++
++    /* A named pixmap can be consumed asynchronously, without another X request. */
++    xwl_screen->child_capture = TRUE;
++    TraverseTree(screen->root, xwl_present_restore_child_pixels, NULL);
++}
++
++static int
++xwl_present_lookup_child_backing(WindowPtr window, void *data)
++{
++    struct xwl_present_window *present = xwl_present_window_priv(window);
++    ScreenPtr screen = window->drawable.pScreen;
++    if (present && present->child_surface &&
++        screen->GetWindowPixmap(window) == (PixmapPtr)data)
++        return WT_STOPWALKING;
++    return WT_WALKCHILDREN;
++}
++
++static void
++xwl_present_get_image(DrawablePtr drawable, int x, int y, int width, int height,
++                      unsigned format, unsigned long planes, char *pixels)
++{
++    ScreenPtr screen = drawable->pScreen;
++    struct xwl_screen *xwl_screen = xwl_screen_get(screen);
++    PixmapPtr backing = drawable->type == DRAWABLE_WINDOW ?
++        screen->GetWindowPixmap((WindowPtr)drawable) : (PixmapPtr)drawable;
++    if (!xwl_screen->child_capture && backing &&
++        TraverseTree(screen->root, xwl_present_lookup_child_backing, backing) == WT_STOPWALKING)
++        xwl_present_require_backing_pixels(screen);
++    screen->GetImage = xwl_screen->child_get_image;
++    screen->GetImage(drawable, x, y, width, height, format, planes, pixels);
++    xwl_screen->child_get_image = screen->GetImage;
++    screen->GetImage = xwl_present_get_image;
++}
++
++static int
++xwl_present_name_pixmap(WindowPtr window, PixmapPtr pixmap, CARD32 id)
++{
++    ScreenPtr screen = window->drawable.pScreen;
++    struct xwl_screen *xwl_screen = xwl_screen_get(screen);
++    xwl_present_require_backing_pixels(screen);
++    if (!xwl_screen->child_name_pixmap)
++        return Success;
++    screen->NameWindowPixmap = xwl_screen->child_name_pixmap;
++    int result = screen->NameWindowPixmap(window, pixmap, id);
++    xwl_screen->child_name_pixmap = screen->NameWindowPixmap;
++    screen->NameWindowPixmap = xwl_present_name_pixmap;
++    return result;
++}
++
+ Bool
+ xwl_present_init(ScreenPtr screen)
+ {
+@@ -1412,5 +1619,12 @@
+ 
+     screen_priv->abort_vblank = xwl_present_abort_vblank;
+ 
++    if (getenv("ASL_XWAYLAND_CHILD_FLIP")) {
++        xwl_screen->child_get_image = screen->GetImage;
++        screen->GetImage = xwl_present_get_image;
++        xwl_screen->child_name_pixmap = screen->NameWindowPixmap;
++        screen->NameWindowPixmap = xwl_present_name_pixmap;
++    }
++
+     return TRUE;
+ }
+--- a/hw/xwayland/xwayland-shm.h
++++ b/hw/xwayland/xwayland-shm.h
+@@ -38,4 +38,6 @@
+ Bool xwl_shm_destroy_pixmap(PixmapPtr pixmap);
+ struct wl_buffer *xwl_shm_pixmap_get_wl_buffer(PixmapPtr pixmap);
+ 
++Bool xwl_shm_pixmap_is_linear_dmabuf(PixmapPtr pixmap);
++
+ #endif /* XWAYLAND_SHM_H */
+--- a/hw/xwayland/xwayland-shm.c
++++ b/hw/xwayland/xwayland-shm.c
+@@ -336,6 +336,13 @@
+     return fbDestroyPixmap(pixmap);
+ }
+ 
++Bool
++xwl_shm_pixmap_is_linear_dmabuf(PixmapPtr pixmap)
++{
++    struct xwl_pixmap *backing = xwl_pixmap_get(pixmap);
++    return backing && backing->imported_linear && backing->buffer;
++}
++
+ struct wl_buffer *
+ xwl_shm_pixmap_get_wl_buffer(PixmapPtr pixmap)
+ {

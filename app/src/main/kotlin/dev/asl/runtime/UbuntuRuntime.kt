@@ -1,0 +1,693 @@
+package dev.asl.runtime
+
+import android.content.Context
+import android.content.res.Configuration
+import android.os.Environment
+import android.system.Os
+import dev.asl.setup.XwaylandInstaller
+import java.io.File
+import java.net.URL
+import java.nio.file.Files
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.zstandard.ZstdCompressorInputStream
+import org.json.JSONObject
+
+internal fun linuxWindowChromeColor(dark: Boolean): Int =
+    if (dark) 0xff1c1c1e.toInt() else 0xfff2f2f2.toInt()
+
+enum class InstallStep(val title: String, val description: String) {
+    CATALOG("读取发行信息", "从 DroidDeck 获取 Ubuntu ARM64 版本与校验值"),
+    DOWNLOAD("下载 Ubuntu", "保存运行时镜像，重试时复用已完成的下载"),
+    VERIFY("校验镜像", "核对 SHA-256"),
+    EXTRACT("展开系统文件", "安装到 ASL 私有存储"),
+    XWAYLAND("安装图形组件", "安装 Xwayland、窗口样式和图形会话组件"),
+    CHINESE("安装中文支持", "安装简体中文翻译和中文字体，生成 UTF-8 区域设置"),
+    FFMPEG("安装 FFmpeg", "安装 ASL 维护的 FFmpeg 和配套库"),
+    CHECK("检查运行时", "启动 Ubuntu 命令并验证文件读写"),
+}
+
+class UbuntuRuntime(private val context: Context) {
+    private val root = File(context.filesDir, "ubuntu")
+    private val staging = File(context.filesDir, "ubuntu.installing")
+    private val download = File(context.filesDir, "ubuntu.tar.zst")
+    val installedVersion get() = File(root, ".asl-ready").takeIf { it.isFile }?.readText()?.trim()
+    val chineseReady get() = File(root, ".asl-zh-cn").isFile && File(root, "usr/bin/ibus-daemon").canExecute() &&
+        File(root, "usr/libexec/at-spi-bus-launcher").canExecute() &&
+        File(root, "usr/lib/aarch64-linux-gnu/girepository-1.0/Atspi-2.0.typelib").isFile &&
+        File(root, "etc/dpkg/dpkg.cfg.d/zz-asl-chinese").isFile &&
+        File(root, "opt/asl-locale/zh_CN.utf8/LC_CTYPE").isFile
+    private val ffmpegAssets = context.assets.list("runtime/ffmpeg").orEmpty()
+        .filter { it.endsWith(".deb") }.sorted()
+    private val ffmpegVersion = if (ffmpegAssets.isEmpty()) null else
+        context.assets.open("runtime/ffmpeg/version").bufferedReader().use { it.readText().trim() }
+    val ffmpegReady get() = ffmpegReady(root)
+
+    private fun ffmpegReady(system: File): Boolean {
+        val version = ffmpegVersion ?: return true
+        val marker = File(system, ".asl-ffmpeg-version")
+        return marker.isFile && marker.readText().trim() == version &&
+            File(system, "usr/bin/ffmpeg").canExecute()
+    }
+
+    private val graphicsBuild get() = context.applicationInfo.sourceDir
+    private fun graphicsMarker(system: File) = File(system, ".asl-window-components")
+    private fun graphicsReady(system: File): Boolean =
+        graphicsMarker(system).takeIf { it.isFile }?.readText() == graphicsBuild &&
+            File(system, "opt/asl-x11/Xwayland").canExecute() &&
+            File(system, "opt/asl-x11/gtk/window.css").isFile &&
+            File(system, "opt/asl-x11/gtk/libasl-gtk-session-theme.so").isFile &&
+            File(system, "usr/share/xdg-desktop-portal/portals/asl-appearance.portal").isFile &&
+            File(system, "etc/xdg/xdg-desktop-portal/asl-portals.conf").isFile &&
+            File(system, "opt/asl-x11/session").isFile
+
+    val upgradeSteps get() = buildList {
+        if (!chineseReady) add(InstallStep.CHINESE)
+        if (!ffmpegReady) add(InstallStep.FFMPEG)
+        if (!graphicsReady(root)) add(InstallStep.XWAYLAND)
+    }
+    val installSteps get() = InstallStep.entries.filter { it != InstallStep.FFMPEG || ffmpegVersion != null }
+
+    val installed get() = File(root, ".asl-ready").isFile
+
+    @Synchronized
+    fun install(report: (InstallStep, Float?) -> Unit) {
+        if (installed) {
+            if (!chineseReady) {
+                report(InstallStep.CHINESE, null)
+                installChinese(root)
+            }
+            installFfmpeg(root, report)
+            if (!graphicsReady(root)) {
+                report(InstallStep.XWAYLAND, null)
+                installWindowComponents(root)
+            }
+            return
+        }
+        report(InstallStep.CATALOG, null)
+        val release = JSONObject(url("https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/linuxfs-ubuntu.json").bufferedReader().use { it.readText() })
+        val checksum = release.getString("sha256")
+        require(checksum.matches(Regex("[0-9a-fA-F]{64}"))) { "发行信息中的 SHA-256 无效" }
+        val size = release.optLong("size")
+        val version = release.getString("version")
+        val archive = File(download.parentFile, "ubuntu-$checksum.tar.zst")
+
+        report(InstallStep.DOWNLOAD, null)
+        if (!archive.isFile) {
+            url(release.getString("url")).use { input ->
+                download.outputStream().buffered().use { output ->
+                    var total = 0L
+                    val buffer = ByteArray(128 * 1024)
+                    var last = -1
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                        total += read
+                        if (size > 0) {
+                            val percent = (total * 100 / size).toInt().coerceAtMost(100)
+                            if (percent != last) {
+                                report(InstallStep.DOWNLOAD, percent / 100f)
+                                last = percent
+                            }
+                        }
+                    }
+                }
+            }
+            Os.rename(download.path, archive.path)
+        }
+
+        report(InstallStep.VERIFY, null)
+        val digest = MessageDigest.getInstance("SHA-256")
+        DigestInputStream(archive.inputStream().buffered(), digest).use { it.copyTo(java.io.OutputStream.nullOutputStream()) }
+        if (!digest.digest().joinToString("") { "%02x".format(it) }.equals(checksum, ignoreCase = true)) {
+            archive.delete()
+            error("Ubuntu 镜像校验失败，重试将重新下载")
+        }
+
+        report(InstallStep.EXTRACT, null)
+        if (staging.isDirectory) {
+            Files.walk(staging.toPath()).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
+            }
+        }
+        Files.createDirectory(staging.toPath())
+        extract(archive)
+        val hook = File(staging, "usr/lib/libddnatv-hook.so")
+        context.assets.open("runtime/libddnatv-hook.so").use { input -> hook.outputStream().use { input.copyTo(it) } }
+        File(staging, "home/asl").mkdirs()
+        listOf("usr/lib/ld-linux-aarch64.so.1", "usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+            "usr/lib/aarch64-linux-gnu/libc.so.6").map { File(staging, it) }
+            .filter { it.isFile }.distinctBy { it.canonicalPath }.forEach { ElfSeccompPatch.patchFile(it) }
+
+        report(InstallStep.XWAYLAND, null)
+        installWindowComponents(staging)
+        report(InstallStep.CHINESE, null)
+        installChinese(staging)
+        installFfmpeg(staging, report)
+        report(InstallStep.CHECK, null)
+        val terminal = shell(staging)
+        val probe = ProcessBuilder(terminal.command + listOf("-c", "set -e; p=$(mktemp); trap 'rm -f \"\$p\"' EXIT; printf ASL > \"\$p\"; test \"\$(cat \"\$p\")\" = ASL; test -x /opt/asl-x11/Xwayland; grep -q '^ID=ubuntu' /etc/os-release"))
+            .directory(terminal.directory)
+            .also { it.environment().putAll(terminal.environment) }
+            .redirectErrorStream(true)
+            .start()
+        val output = probe.inputStream.bufferedReader().use { it.readText() }
+        check(probe.waitFor() == 0) { "Ubuntu 检查失败 $output" }
+        File(staging, ".asl-ready").writeText(version)
+        Os.rename(staging.path, root.path)
+        archive.delete()
+    }
+
+    private fun installFfmpeg(system: File, report: (InstallStep, Float?) -> Unit) {
+        val version = ffmpegVersion ?: return
+        if (ffmpegReady(system)) return
+        report(InstallStep.FFMPEG, null)
+        val packagePath = "var/cache/asl-ffmpeg"
+        val directory = File(system, packagePath).apply { mkdirs() }
+        for (name in ffmpegAssets) {
+            context.assets.open("runtime/ffmpeg/$name").use { input ->
+                File(directory, name).outputStream().use { input.copyTo(it) }
+            }
+        }
+        val (code, output) = packageCommand(
+            listOf("/usr/bin/apt-get", "--no-remove", "--no-install-recommends", "-y", "install") +
+                ffmpegAssets.map { "/$packagePath/$it" },
+            system,
+        )
+        check(code == 0) { "FFmpeg 安装失败\n$output" }
+        val (status, installedVersion) = packageCommand(
+            listOf("/usr/bin/dpkg-query", "-W", "-f=\${Version}", "ffmpeg"), system,
+        )
+        check(status == 0 && installedVersion.trim() == version) { "FFmpeg 版本校验失败 $installedVersion" }
+        File(system, ".asl-ffmpeg-version").writeText(version)
+        for (name in ffmpegAssets) File(directory, name).delete()
+    }
+
+    private fun url(address: String) = URL(address).openConnection().apply {
+        connectTimeout = 15_000
+        readTimeout = 45_000
+    }.getInputStream()
+
+    private fun extract(archive: File) {
+        val base = staging.toPath().toAbsolutePath()
+        fun inside(name: String) = base.resolve(name).normalize().also {
+            require(it.startsWith(base)) { "Invalid archive path $name" }
+        }
+        val symbolic = linkedMapOf<java.nio.file.Path, String>()
+        val hard = linkedMapOf<java.nio.file.Path, java.nio.file.Path>()
+        TarArchiveInputStream(ZstdCompressorInputStream(archive.inputStream().buffered())).use { tar ->
+            while (true) {
+                val entry = tar.nextEntry ?: break
+                val path = inside(entry.name)
+                if (entry.isDirectory) {
+                    Files.createDirectories(path)
+                    continue
+                }
+                Files.createDirectories(path.parent)
+                when {
+                    entry.isSymbolicLink -> symbolic[path] = entry.linkName
+                    entry.isLink -> hard[path] = inside(entry.linkName)
+                    entry.isFile -> {
+                        Files.newOutputStream(path).use { tar.copyTo(it) }
+                        if (entry.mode and 73 != 0) Os.chmod(path.toString(), 448)
+                    }
+                }
+            }
+        }
+        for ((path, target) in hard) {
+            try {
+                Files.createLink(path, target)
+            } catch (error: java.nio.file.FileSystemException) {
+                if (!Files.isRegularFile(target)) throw error
+                Files.copy(target, path, java.nio.file.StandardCopyOption.COPY_ATTRIBUTES)
+            }
+        }
+        for ((path, text) in symbolic) {
+            val target = java.nio.file.Path.of(text)
+            val hostPath = listOf("/proc", "/dev", "/sys").any { text == it || text.startsWith("$it/") }
+            val relocated = if (target.isAbsolute && !hostPath) path.parent.relativize(inside(text.removePrefix("/"))) else target
+            Files.createSymbolicLink(path, relocated)
+        }
+    }
+
+    data class Shell(val command: List<String>, val directory: File, val environment: Map<String, String>)
+
+    fun terminalShell(): Shell {
+        runCatching {
+            dev.asl.devices.AndroidDevices.publish(context)
+            val devicesCommand = File(root, "usr/local/bin/asl-devices")
+            installX11Asset("asl-devices", devicesCommand)
+            devicesCommand.setExecutable(true, false)
+        }.onFailure { android.util.Log.w("ASL", "Could not prepare Android device inventory", it) }
+        installX11Asset("camera-stream.py", File(root, "opt/asl-camera/stream.py"))
+        installX11Asset("camera-pipewire", File(root, "opt/asl-camera/pipewire"))
+        val shell = shell(root)
+        return shell.copy(environment = shell.environment + TerminalWelcome.prepare(context, root))
+    }
+
+    internal fun applications(): List<LinuxApplication> {
+        val entry = File(root, "usr/local/share/applications/asl-x11-test.desktop")
+        if (!entry.isFile) {
+            entry.parentFile?.mkdirs()
+            context.assets.open("runtime/asl-x11-test.desktop").use { input ->
+                entry.outputStream().use { input.copyTo(it) }
+            }
+        }
+        return LinuxApplications(root).list()
+    }
+
+    fun x11RuntimeDirectory(display: Int): File = File(root, "run/asl-wayland-$display").apply {
+        mkdirs()
+        Os.chmod(path, 448)
+        val keymap = File(this, "keymap.xkb")
+        if (!keymap.isFile) context.assets.open("runtime/keymap.xkb").use { input ->
+            keymap.outputStream().use { input.copyTo(it) }
+        }
+    }
+
+    internal fun awaitSessionBus() {
+        val (status, output) = packageCommand(listOf(
+            "/usr/bin/bash", "-c", """
+                for ((attempt=0; attempt<30; attempt++)); do
+                    if gdbus call --session --timeout 1 --dest org.freedesktop.DBus \
+                        --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetId \
+                        >/dev/null 2>&1; then
+                        exit 0
+                    fi
+                    sleep .1
+                done
+                echo "D-Bus session socket did not become ready" >&2
+                exit 1
+            """.trimIndent(),
+        ))
+        check(status == 0) { "Linux 会话总线启动失败 ${output.trim()}" }
+    }
+
+    internal fun syncColorScheme(dark: Boolean) {
+        val scheme = if (dark) "prefer-dark" else "prefer-light"
+        val themeDirectory = File(root, "opt/asl-x11/gtk").apply { mkdirs() }
+        val preference = File(themeDirectory, "color-scheme")
+        if (preference.takeIf { it.isFile }?.readText() != scheme) {
+            val pending = File.createTempFile(".color-scheme-", ".tmp", themeDirectory)
+            try {
+                pending.writeText(scheme)
+                Os.rename(pending.path, preference.path)
+            } finally {
+                pending.delete()
+            }
+        }
+        if (!File(root, "usr/bin/gsettings").canExecute()) return
+        val shell = shell(root)
+        val gtkTheme = if (dark) "Adwaita-dark" else "Adwaita"
+        val result = ProcessBuilder(shell.command + listOf(
+            "-c", """
+                set -e
+                schema=org.gnome.desktop.interface
+                timeout 2s gsettings set "${'$'}schema" color-scheme "${'$'}1"
+                theme=${'$'}(timeout 2s gsettings get "${'$'}schema" gtk-theme)
+                case "${'$'}theme" in
+                    "'Adwaita'"|"'Adwaita-dark'")
+                        timeout 2s gsettings set "${'$'}schema" gtk-theme "${'$'}2"
+                        ;;
+                esac
+            """.trimIndent(),
+            "asl-color-scheme", scheme, gtkTheme,
+        )).directory(shell.directory).redirectErrorStream(true).also {
+            it.environment().putAll(shell.environment)
+        }.start()
+        val output = result.inputStream.bufferedReader().use { it.readText() }
+        if (result.waitFor() != 0) {
+            android.util.Log.w("ASL", "Could not sync the Linux color scheme: " + output.trim())
+        }
+    }
+
+    @Synchronized
+    private fun installWindowControlDefaults(system: File) {
+        val schemas = File(system, "usr/share/glib-2.0/schemas")
+        val override = File(schemas, "zz-asl-window-controls.gschema.override")
+        val content = "[org.gnome.desktop.wm.preferences]\nbutton-layout=':minimize,close'\n"
+        if (!File(schemas, "org.gnome.desktop.wm.preferences.gschema.xml").isFile) return
+        val compiled = File(schemas, "gschemas.compiled")
+        if (override.isFile && override.readText() == content &&
+            compiled.isFile && compiled.lastModified() >= override.lastModified()) return
+        override.writeText(content)
+        val shell = shell(system)
+        val process = ProcessBuilder(shell.command + listOf(
+            "-c", "exec glib-compile-schemas /usr/share/glib-2.0/schemas",
+        )).directory(shell.directory).redirectErrorStream(true).also {
+            it.environment().putAll(shell.environment)
+        }.start()
+        val output = process.inputStream.bufferedReader().use { it.readText() }
+        check(process.waitFor() == 0) { "安装 Linux 窗口按钮布局失败 ${output.trim()}" }
+    }
+
+    private fun installWindowStyle(directory: File, captionColor: Int) {
+        val hex = (captionColor and 0xffffff).toString(16).padStart(6, '0')
+        installX11Asset("gtk/window.css", File(directory, "window.css"), "@define-color asl_caption_bg #$hex;\n")
+    }
+
+    private fun installPortalConfiguration(system: File) {
+        installX11Asset("asl-portals.conf", File(system, "etc/xdg/xdg-desktop-portal/asl-portals.conf"))
+        installX11Asset("asl-appearance.portal", File(system, "usr/share/xdg-desktop-portal/portals/asl-appearance.portal"))
+    }
+
+    @Synchronized
+    private fun installWindowComponents(system: File) {
+        if (graphicsReady(system)) return
+        val component = XwaylandInstaller.install(context, system)
+        val gtk = File(component, "gtk")
+        for (name in context.assets.list("runtime/gtk").orEmpty()) {
+            if (name != "window.css") installX11Asset("gtk/$name", File(gtk, name))
+        }
+        val dark = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        installWindowStyle(gtk, linuxWindowChromeColor(dark))
+        for (name in listOf("libasl-gettext.so", "libasl-xcb-shm.so", "libasl-net-if.so", "open-target.py", "gpu-probe.py")) {
+            installX11Asset(name, File(component, name))
+        }
+        installX11Asset("x11-session", File(component, "session"))
+        installPortalConfiguration(system)
+        installX11Asset("libddnatv-graphical.so", File(system, "usr/lib/libddnatv-graphical.so"))
+        installWindowControlDefaults(system)
+        graphicsMarker(system).writeText(graphicsBuild)
+    }
+
+    internal fun openX11(
+        program: List<String>,
+        log: File,
+        dpi: Int,
+        display: Int,
+        ibusSocket: String,
+        openSocket: String,
+        backend: GraphicsBackend,
+        dark: Boolean,
+    ): Process {
+        if (!graphicsReady(root)) installWindowComponents(root)
+        linkChineseLanguagePack()
+        val machineId = File(root, "etc/machine-id")
+        if (!(machineId.takeIf { it.isFile }?.readText()?.trim().orEmpty()).matches(Regex("[0-9a-f]{32}"))) {
+            val pending = File.createTempFile(".machine-id", ".tmp", machineId.parentFile)
+            pending.writeText(java.util.UUID.randomUUID().toString().replace("-", "") + "\n")
+            Os.rename(pending.path, machineId.path)
+        }
+        val gtk = File(root, "opt/asl-x11/gtk")
+        installWindowStyle(gtk, linuxWindowChromeColor(dark))
+        val gettext = File(root, "opt/asl-x11/libasl-gettext.so")
+        val directory = x11RuntimeDirectory(display)
+        installX11Asset("x11-ibus.py", File(directory, "x11-ibus.py"))
+        val shell = shell(root)
+        val graphicalHook = File(root, "usr/lib/libddnatv-graphical.so")
+        prepareGraphicalAccount()
+        val graphics = SessionGraphics(context, directory, backend)
+        val codec = dev.asl.codec.VideoCodecBridge.acquire(context)
+        try {
+            val child = ProcessBuilder(shell.command + listOf("/opt/asl-x11/session") + program)
+                .directory(shell.directory)
+                .redirectErrorStream(true)
+                .redirectOutput(log)
+                .also {
+                    it.environment().putAll(shell.environment)
+                    it.environment().putAll(graphics.environment())
+                    codec?.let { bridge -> it.environment().putAll(bridge.environment()) }
+                    it.environment()["DDNATV_REAL_IDENTITY"] = "1"
+                    it.environment()["LD_PRELOAD"] = graphicalHook.path
+                    it.environment()["LOGNAME"] = "asl"
+                    it.environment()["ASL_GPU_PROBE"] = "/opt/asl-x11/gpu-probe.py"
+                    it.environment()["ASL_OPEN_SOCKET"] = openSocket
+                    it.environment()["ASL_IBUS_SOCKET"] = ibusSocket
+                    it.environment()["ASL_GETTEXT_LIBRARY"] = gettext.path
+                    it.environment()["XDG_RUNTIME_DIR"] = "/run/asl-wayland-$display"
+                    it.environment()["WAYLAND_DISPLAY"] = "wayland-0"
+                    if (dev.asl.camera.LinuxCamera.enabled(context)) it.environment()["ASL_WAIT_CAMERA"] = "1"
+                    it.environment()["ASL_X11_DISPLAY"] = display.toString()
+                    it.environment()["ASL_X11_DPI"] = dpi.toString()
+                    it.environment()["ASL_GTK_PREFER_DARK"] = if (dark) "true" else "false"
+                }
+                .start()
+            Thread {
+                try { child.waitFor() } finally { graphics.close(); codec?.close() }
+            }.start()
+            return child
+        } catch (e: Exception) {
+            graphics.close()
+            codec?.close()
+            throw e
+        }
+    }
+
+    private fun prepareGraphicalAccount() {
+        val uid = android.system.Os.getuid()
+        val gid = android.system.Os.getgid()
+        for ((name, entry) in mapOf(
+            "passwd" to "asl:x:$uid:$gid:ASL:/home/asl:/bin/bash",
+            "group" to "asl:x:$gid:",
+        )) {
+            val accountFile = File(root, "etc/$name")
+            val lines = accountFile.readLines()
+            if (entry in lines) continue
+            val pending = File.createTempFile(".asl-account-", ".tmp", accountFile.parentFile)
+            try {
+                pending.writeText((lines.filterNot { it.startsWith("asl:") } + entry).joinToString("\n", postfix = "\n"))
+                Os.rename(pending.path, accountFile.path)
+            } finally {
+                pending.delete()
+            }
+        }
+    }
+
+    private fun installX11Asset(name: String, destination: File, prefix: String = "") {
+        destination.parentFile?.mkdirs()
+        // Another window can still have the old library mapped.
+        val pending = File.createTempFile(".asl-x11-", ".tmp", destination.parentFile)
+        try {
+            context.assets.open("runtime/$name").use { input ->
+                pending.outputStream().use { output ->
+                    if (prefix.isNotEmpty()) output.write(prefix.encodeToByteArray())
+                    input.copyTo(output)
+                }
+            }
+            Os.rename(pending.path, destination.path)
+        } finally {
+            pending.delete()
+        }
+    }
+
+    private fun linkChineseLanguagePack() {
+        val languagePack = File(root, "usr/share/locale-langpack/zh_CN/LC_MESSAGES")
+        val catalogs = languagePack.listFiles { file -> file.extension == "mo" }.orEmpty()
+        if (catalogs.isEmpty()) return
+        val target = File(root, "usr/share/locale/zh_CN/LC_MESSAGES").apply { mkdirs() }
+        for (catalog in catalogs) {
+            val link = File(target, catalog.name).toPath()
+            try {
+                Files.createSymbolicLink(link, target.toPath().relativize(catalog.toPath()))
+            } catch (_: java.nio.file.FileAlreadyExistsException) {
+                // Keep translations supplied by the application itself.
+            }
+        }
+    }
+
+    private fun installChinese(system: File) {
+        val sources = File(system, "etc/apt/sources.list.d/ubuntu.sources")
+        if (sources.isFile) {
+            val current = sources.readText()
+            val secure = current.replace("http://archive.ubuntu.com/ubuntu/", "https://archive.ubuntu.com/ubuntu/")
+                .replace("http://security.ubuntu.com/ubuntu/", "https://security.ubuntu.com/ubuntu/")
+            if (secure != current) {
+                val pending = File.createTempFile(".ubuntu-sources-", ".tmp", sources.parentFile)
+                pending.writeText(secure)
+                Os.rename(pending.path, sources.path)
+            }
+        }
+        val translations = File(system, "etc/dpkg/dpkg.cfg.d/zz-asl-chinese")
+        translations.delete()
+        val rules = "/usr/share/locale/zh*/LC_MESSAGES/*.mo"
+        val pendingRules = File(system, "etc/dpkg/dpkg.cfg.d/.asl-chinese")
+        pendingRules.writeText("path-include=$rules\n")
+        val commands = listOf(
+            listOf("/usr/bin/apt-get", "-o", "DPkg::Options::=--path-include=$rules", "--no-remove", "--no-install-recommends", "-y", "install",
+                "locales", "fontconfig", "fonts-wqy-microhei", "language-pack-zh-hans", "language-pack-gnome-zh-hans",
+                "ibus", "ibus-gtk3", "gir1.2-ibus-1.0", "at-spi2-core", "gir1.2-atspi-2.0", "python3-gi"),
+            listOf("/usr/bin/sed", "-i", "s/^# *zh_CN.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/", "/etc/locale.gen"),
+            listOf("/usr/sbin/locale-gen", "zh_CN.UTF-8"),
+            // The native runtime sets LOCPATH, so glibc loads locale directories instead of the archive.
+            listOf("/usr/bin/mkdir", "-p", "/opt/asl-locale/zh_CN.utf8"),
+            listOf("/usr/bin/localedef", "--no-archive", "-i", "zh_CN", "-f", "UTF-8",
+                "/opt/asl-locale/zh_CN.utf8"),
+            listOf("/usr/sbin/update-locale", "LANG=zh_CN.UTF-8", "LANGUAGE=zh_CN:zh"),
+            listOf("/usr/bin/fc-cache", "-f"),
+            listOf("/usr/bin/bash", "-c", context.assets.open("runtime/restore-chinese-catalogs")
+                .bufferedReader().use { it.readText() }),
+            listOf("/usr/bin/bash", "-c", "test \"$(LOCPATH=\"\$1\" LC_ALL=zh_CN.UTF-8 locale charmap)\" = UTF-8 && fc-list :lang=zh-cn | grep -q .", "asl-locale", File(system, "opt/asl-locale").path),
+        )
+        for (command in commands) {
+            val (code, output) = packageCommand(command, system)
+            check(code == 0) { "中文支持配置失败（${command.first()}）\n$output" }
+        }
+        File(system, ".asl-zh-cn").createNewFile()
+        Os.rename(pendingRules.path, translations.path)
+    }
+
+    internal fun packageFor(application: LinuxApplication): String? {
+        val (code, output) = packageCommand(listOf("/usr/bin/dpkg-query", "-S", "--", application.desktopFile))
+        if (code != 0) return null
+        return output.lineSequence()
+            .filter { it.substringAfter(": ") == application.desktopFile }
+            .map { it.substringBefore(": ") }
+            .singleOrNull()?.takeIf { it.matches(Regex("[a-z0-9][a-z0-9+.-]+(:[a-z0-9-]+)?")) }
+    }
+
+    internal fun uninstall(packageName: String): Pair<Int, String> =
+        packageCommand(listOf("/usr/bin/dpkg", "--remove", "--", packageName))
+
+    internal fun packageCommand(arguments: List<String>): Pair<Int, String> = packageCommand(arguments, root)
+
+    private fun packageCommand(arguments: List<String>, system: File): Pair<Int, String> {
+        val shell = shell(system)
+        val process = ProcessBuilder(shell.command + listOf("--noprofile", "--norc", "-c", "exec \"$@\"", "asl-package") + arguments)
+            .directory(shell.directory)
+            .redirectErrorStream(true)
+            .also {
+                it.environment().putAll(shell.environment)
+                it.environment()["PATH"] = "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+                it.environment()["DEBIAN_FRONTEND"] = "noninteractive"
+                it.environment()["LC_ALL"] = "C"
+            }.start()
+        process.outputStream.close()
+        val output = process.inputStream.bufferedReader().useLines { lines ->
+            val tail = ArrayDeque<String>()
+            lines.forEach { line ->
+                if (tail.size == 40) tail.removeFirst()
+                tail.addLast(line)
+            }
+            tail.joinToString("\n")
+        }
+        return process.waitFor() to output
+    }
+
+    internal fun startPulseClient(vararg arguments: String): Process {
+        val shell = shell(root)
+        return ProcessBuilder(
+            shell.command + listOf("--noprofile", "--norc", "-c", "exec /usr/bin/pactl \"\$@\"", "asl-audio") + arguments,
+        ).directory(shell.directory)
+            .redirectError(File("/dev/null"))
+            .also {
+                it.environment().putAll(shell.environment)
+                it.environment()["LC_ALL"] = "C"
+            }.start()
+    }
+
+    internal fun startCameraPublisher(): Process {
+        installX11Asset("camera-stream.py", File(root, "opt/asl-camera/stream.py"))
+        installX11Asset("camera-pipewire", File(root, "opt/asl-camera/pipewire"))
+        installX11Asset("camera-session", File(root, "opt/asl-camera/session"))
+        installX11Asset("camera-demand.py", File(root, "opt/asl-camera/demand.py"))
+        val shell = shell(root)
+        return ProcessBuilder(shell.command + listOf("/opt/asl-camera/session"))
+            .directory(shell.directory)
+            .redirectErrorStream(true)
+            .redirectOutput(File(context.filesDir, "camera-pipewire.log"))
+            .also { it.environment().putAll(shell.environment) }
+            .start()
+    }
+
+    internal fun startNotificationBus(log: File): Process {
+        val script = File(root, "opt/asl-x11/linux-notifications.py")
+        script.parentFile.mkdirs()
+        installX11Asset("linux-notifications.py", script)
+        File(root, "opt/asl-x11/gtk").mkdirs()
+        installPortalConfiguration(root)
+        val shell = shell(root)
+        return ProcessBuilder(shell.command + listOf(
+            "-c", """
+                coproc BUS { exec dbus-daemon --session --address="${'$'}DBUS_SESSION_BUS_ADDRESS" --nofork --print-address; }
+                bus_pid=${'$'}BUS_PID
+                read -r address <&"${'$'}{BUS[0]}" || exit 1
+                coproc MEDIA {
+                    if command -v pipewire >/dev/null && command -v wireplumber >/dev/null; then
+                        mkdir -p -m 700 "${'$'}PIPEWIRE_RUNTIME_DIR"
+                        export XDG_RUNTIME_DIR="${'$'}PIPEWIRE_RUNTIME_DIR"
+                        pipewire &
+                        pw_pid=${'$'}!
+                        for ((attempt=0; attempt<50; attempt++)); do
+                            if pw-cli info 0 >/dev/null 2>&1; then break; fi
+                            sleep .1
+                        done
+                        wireplumber &
+                        wp_pid=${'$'}!
+                        trap 'kill "${'$'}pw_pid" "${'$'}wp_pid" 2>/dev/null || true; wait || true' EXIT
+                        trap 'exit 0' TERM INT
+                        wait -n
+                    fi
+                }
+                media_pid=${'$'}{MEDIA_PID:-}
+                trap 'if [ -n "${'$'}media_pid" ]; then kill "${'$'}media_pid" 2>/dev/null || true; fi; kill "${'$'}bus_pid" 2>/dev/null || true' EXIT
+                trap 'exit 0' TERM INT
+                /usr/bin/python3 /opt/asl-x11/linux-notifications.py
+            """.trimIndent().replace("\\$", "$"),
+        )).directory(shell.directory).redirectError(log).also {
+            it.environment().putAll(shell.environment)
+        }.start()
+    }
+
+    private fun shell(system: File): Shell {
+        UbuntuDns.refresh(context, system)
+        // Android restricts its /dev/shm. Share an app-private directory across Linux sessions.
+        val sharedMemory = File(system, "run/asl-shm")
+        check(sharedMemory.mkdirs() || sharedMemory.isDirectory) { "Unable to prepare Linux /dev/shm" }
+        val deviceBinds = "${sharedMemory.path}:/dev/shm|/dev:/dev|/proc:/proc|/sys:/sys"
+        val baseBinds = if (Environment.isExternalStorageManager()) {
+            File(system, "mnt/android").mkdirs()
+            "$deviceBinds|${Environment.getExternalStorageDirectory().path}:/mnt/android"
+        } else {
+            deviceBinds
+        }
+        val pciPath = "/sys/bus/pci/devices"
+        val pciDevices = File(pciPath).listFiles()
+        val pciUnreadable = if (pciDevices == null) {
+            try {
+                Os.stat(pciPath)
+                true
+            } catch (error: android.system.ErrnoException) {
+                error.errno == android.system.OsConstants.EACCES
+            }
+        } else {
+            pciDevices.any { !File(it, "vendor").canRead() }
+        }
+        // As in DroidDeck, unreadable host PCI sysfs must not abort libpci's GPU probe.
+        val binds = if (pciUnreadable) {
+            val empty = File(system, "run/asl-empty-pci").apply { mkdirs() }
+            "$baseBinds|${empty.path}:$pciPath"
+        } else baseBinds
+        val loader = listOf("usr/lib/ld-linux-aarch64.so.1", "lib/ld-linux-aarch64.so.1").map { File(system, it) }.first { it.isFile }
+        val shell = File(system, "usr/bin/bash")
+        val exec = File(context.applicationInfo.nativeLibraryDir, "libddexec.so")
+        val libraryPath = listOf("usr/lib", "usr/lib/aarch64-linux-gnu", "usr/local/lib").joinToString(":") { File(system, it).path }
+        val chinese = File(system, ".asl-zh-cn").isFile
+        return Shell(
+            listOf(exec.path, loader.path, loader.name, "--library-path", libraryPath, "--argv0", "bash", shell.path),
+            File(system, "home/asl"),
+            mapOf(
+                "DDNATV_ROOT" to system.path,
+                "DDNATV_EXEC" to exec.path,
+                "DDNATV_REAL_EXE" to shell.path,
+                "DDNATV_BINDS" to binds,
+                "LD_PRELOAD" to File(system, "usr/lib/libddnatv-hook.so").path,
+                // Dynamically loaded PulseAudio clients need the distro's private companion library.
+                "LD_LIBRARY_PATH" to File(system, "usr/lib/aarch64-linux-gnu/pulseaudio").path,
+                "PATH" to "/usr/local/bin:/usr/bin:/bin",
+                "PIPEWIRE_RUNTIME_DIR" to "/run/asl-camera",
+                "PIPEWIRE_REMOTE" to "/run/asl-camera/pipewire-0",
+                "ASL_CAMERA_SOCKET" to "${context.packageName}-camera",
+                "ASL_SENSOR_SOCKET" to "${context.packageName}-motion-sensors",
+                "PULSE_SERVER" to "unix:" + dev.asl.audio.LinuxAudioOutput.socket(context).path,
+                "DBUS_SESSION_BUS_ADDRESS" to "unix:abstract=${context.packageName}-ubuntu-session",
+                "HOME" to "/home/asl", "XDG_CURRENT_DESKTOP" to "ASL", "USER" to "asl", "TERM" to "xterm-256color",
+                "LANG" to (if (chinese) "zh_CN.UTF-8" else "C.UTF-8"), "TMPDIR" to "/tmp",
+            ) + if (chinese) mapOf("LANGUAGE" to "zh_CN:zh", "LOCPATH" to File(system, "opt/asl-locale").path) else emptyMap(),
+        )
+    }
+}
+

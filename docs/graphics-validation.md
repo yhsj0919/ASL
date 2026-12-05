@@ -1,0 +1,2904 @@
+# ASL 原生运行验证
+
+项目全名为 Android Subsystem for Linux（安卓子系统 for Linux），简称 ASL。
+
+- 上游：DroidDeck 0.7.11，c6169cba808d82f4d247b00bf01827506c1db54d。
+- Android 安装包使用 dev.asl.app。源码命名空间保留上游名称，以便合并后续修复。
+- Linux 用户空间、宿主 Android 内核运行方式和图形桥均以上游为基线。现有 E:/ALR 的 Debian + AVF 项目独立维护。
+- 首轮只验收独立打开：ASL 与原版 DroidDeck、AVF 版 ASL 可并存，使用上游现有入口启动一个 Linux 应用，确认该应用能在独立的 Android 窗口打开并关闭。优先复用上游入口和窗口能力。
+- 首轮仅保留项目名称、安装包名、部署入口和本文档的调整。游戏功能、Linux 用户空间、启动器及图形桥沿用上游。Firefox 视频性能、WPS 文件读写及互通能力迁移留待后续。
+- 许可证和上游版权随代码保留。
+
+## 里程碑 · Venus 原生分辨率接近 120 FPS
+
+2026-11-29，玄戒小米平板上完成原生分辨率的 Venus 立方体真机验收。vkcube 经 Mali 渲染，通过线性 DMA-BUF 直连 ASL Wayland 合成器，省掉 Gamescope 路径中的 CPU 整帧读回和重新上传。
+
+| 3408×2272、120 Hz | Gamescope 缓存读回 | ASL Wayland 直连 |
+| --- | ---: | ---: |
+| 平均实际上屏 FPS | 43.12 | 118.68 |
+| 最低滚动 5 秒 FPS | 39.4 | 118.0 |
+| 帧间隔 P95 | 25.03 ms | 8.37 ms |
+| 稳态相关进程 CPU | 约 1.04 核 | 约 0.82 核 |
+| 每上屏帧 CPU 开销 | 约 24.1 CPU ms | 约 6.9 CPU ms |
+
+直连数据取自关闭详细日志的 69.76 秒真机长跑，以 SurfaceFlinger 的实际呈现时间戳计。另一轮带协议日志的长跑为 118.77 FPS，最低滚动 5 秒同为 118.0 FPS。对照 Android 原生立方体基线为 120.00 FPS。每帧 CPU 开销以稳态进程 CPU 占用除以上屏帧率估算。
+
+验收范围为单个原生 Wayland Vulkan 客户端，ASL 仍在宿主侧做一次 GPU 合成。直连通过临时启动参数启用。Firefox 已完成独立窗口播放复测，结果见下节。正式应用启动入口、X11 应用和端到端 AHardwareBuffer 直显还待验证。复跑参数和原始结果见本文的 [Venus Wayland 直连降低 CPU](#venus-wayland-直连降低-cpu)。
+
+
+## 2026-11-29 平板基线
+
+- 已连接 M367FC，使用平板预装的 DroidDeck 0.7.11（同一上游提交）先做基线对照。Ubuntu runtime 为 ubuntu-r1-rc5。
+- 通过上游 droiddeckctl 的 run 模式单独启动 Konsole。日志确认 native userland、Mali Venus 和 Gamescope，Guest 窗口已获得焦点。解锁后会话进入 READY 并完成首帧。实机截图确认 Konsole 显示在独立 Android 全屏任务（SessionActivity #1278），未启动完整 Linux 桌面。Konsole 提示默认 shell 配置有误，回退到 /bin/bash。输入 exit 后 Guest 退出码 0，会话回到 IDLE，Android 返回系统桌面。本轮覆盖单应用独立打开与关闭，自由缩放及多个 Linux 顶层窗口分别映射仍待验证。
+- dev.asl.app 的本机构建已通过 Gradle 环境配置，完整构建需要先准备上游 runtime assets。
+
+## 2026-11-29 玄戒平板 GPU 与视频编解码
+
+- 原版 DroidDeck 0.7.11，Ubuntu ubuntu-r1-rc5。原生 Linux 会话经 Venus 接入宿主 Mali-G2-Ultra-NX MC16。Vulkan 枚举为 Mesa Venus，OpenGL 枚举为 Zink，报告 OpenGL 4.6 / GLES 3.2。
+- vkcube 在 Gamescope 的 1280×720 会话创建 BGRA8 三缓冲交换链，1200 帧约 11.13 秒，退出码 0。实机截图显示完整立方体。glxgears 5 秒报告 594 帧（118.7 FPS）。两项均为 Linux 应用侧计数，未测 Android 实际上屏率或长跑。
+- 普通单应用会话：FFmpeg libx264 软件编码与软件解码通过。强制走 V4L2 的 H.264 编码和解码均返回 Permission denied，未枚举 Vulkan Video 编解码扩展。
+- Steam 会话：直接通过上游 MediaCodec 桥用 320×240 NV12 测试帧做 H.264 往返。12 个编码输出，共 38,725 字节，收到 11 帧解码输出，亮度采样 75 符合输入范围。Android CCodec 日志确认 c2.xring.avc.encoder 与 c2.xring.avc.decoder 真正实例化并参与本轮。普通单应用会话未启用这条桥。Firefox 硬解、HEVC 和长跑性能未验收。
+
+## Firefox 原生独立窗口基线
+
+### 2026-11-29 · Firefox 1080p60 与回退诊断
+
+使用 `ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60 -t 20 -c:v libx264 -threads 4 -preset ultrafast -crf 23 -pix_fmt yuv420p -movflags +faststart` 生成平板 Download/asl-qa-1080p60.mp4。ffprobe 确认 1920×1080、60 FPS、1200 帧、27.75 Mbit/s。以 3408×2272、120 Hz 的 ASL 原生窗口循环播放。
+
+- 65 秒采样中，Firefox 视频帧回调为 23.2–24.8 FPS，稳态 24.6–24.8 FPS。浏览器报告共 3889 帧、丢 1097 帧（28.2%），无播放器错误。回调频率、解码掉帧统计与 Android 图层呈现是独立指标。本轮片源无音轨。
+- Firefox 主进程 197–214%，ASL 29.6–39%，按一核 100% 计，来自五次 top 样本。
+- Firefox 自身图形决策日志确认，WebRender 被 FEATURE_FAILURE_SOFTWARE_GL 拦截，硬件合成被平台阻止。DMA-BUF 初始化独立失败，错误 FEATURE_FAILURE_NO_DRM_DEVICE。常规硬解同时有解码测试失败和 FEATURE_FAILURE_REQUIRES_DMABUF。通用 EGL 探针已经能在相同 Wayland 路径报告 Mali，因此下一处需对照 Firefox 自身 GL 探测与探针的设备选择。此轮未更改驱动。
+
+
+- 对齐 Firefox GLX_TEST 与 eglinfo 后，两者均报告 Zink/Venus Mali-G2-Ultra-NX。Firefox 的 Wayland EGL 初始化成功，探测输出仍为 MESA_ACCELERATED FALSE。Mozilla 的 EGL 探测根据 EGL 设备公开的软件设备扩展判断加速属性。此处应检查 Mesa 无 DRM 的设备分类和窗口缓冲分配。
+- 临时测试 profile 强制 WebRender 后，Firefox gfxInfo 显示 force_enabled，Wayland 提交进入 Mesa EGL 队列，但 1280×720 窗口缓冲仍由 wl_shm 创建。约 35 秒采到 2093 帧、丢 22 帧，回调 23.6–24.8 FPS。这轮窗口缓冲尺寸与 3408×2272 基线不同，且开了协议跟踪，数据只用于路径诊断。临时配置随测试会话结束清除。
+
+### Mesa 26.0.8 · 无 DRM 的 EGL 与窗口缓冲
+
+在平板的 Venus 会话中，关闭 Gamescope WSI 覆盖和 MESA_VK_WSI_DEBUG=sw，直接查询 EGL_DEVICE_EXT。Wayland、surfaceless 初始化均成功，但两者返回相同的 EGLDevice，扩展包含 EGL_MESA_device_software，DRM render node 查询返回空。与此同时，vulkaninfo 把 Mali 报为集成 GPU，并报告 VK_EXT_external_memory_dma_buf 与 VK_EXT_image_drm_format_modifier。Guest 进程访问 /dev/dri 返回 Permission denied。
+
+Mesa 26.0.8 的 dri2_setup_device 要求硬件分支找到可用 DRM render node，失败后 Wayland 重试路径可继续创建 Zink 上下文，却选择软件 EGLDevice。单独运行 eglgears_wayland 复现同一个 EGLDevice 初始化错误，随后由 Mesa EGL 队列创建 300×300 及 1280×720 的 wl_shm 缓冲，没有创建 DMA-BUF。Firefox 和 eglgears 均在同一层复现。窗口缓冲分配仍需分辨当前打包驱动实际选择的是 EGL swrast 提交还是 Kopper 内部路径，协议队列名称本身不足以证明调用栈。
+
+待验收的通用修改应将实际 Vulkan 物理设备的加速属性与是否存在 DRM 节点分开，并让真正可导出和导入的 DMA-BUF 走窗口提交。保留软件回退，并用 eglgears_wayland 验收后再用默认 Firefox 配置重测原生窗口。当前未部署改版 Mesa，无新的性能结果。
+
+2026-11-30 已准备第一项 Mesa 补丁 `tools/ubuntu/patches/mesa/0006-egl-report-accelerated-zink-without-drm.patch`。没有 DRM render FD 时，只有实际报告硬件加速的 Gallium pipe screen 才关联独立的 EGLDevice，软件光栅器继续关联原软件设备。该 EGLDevice 不声明 DRM 节点能力。补丁已对 Mesa 26.0.8 标签源码通过 Git 和构建脚本所用 GNU patch 的应用检查，已在下述真机测试中编译和验证。窗口 DMA-BUF 的验收另看 Wayland 缓冲创建和合成器导入日志。
+
+在平板 Ubuntu 环境从 Mesa 26.0.8 编译 ARM64 的 libEGL_mesa 和 Gallium，Firefox 通过临时 GLVND manifest 仅在测试会话加载改版库。首次编译的补丁仍触发软件判定，分支日志显示实际重试为 software=1、fd=-1、kopper=0、accelerated=1。去掉对 Kopper 标志的依赖后，使用不含诊断日志的改版复测，Firefox 默认图形配置的实际合成器为 WebRender，renderer 是 Zink/Venus Mali-G2-Ultra-NX，WEBRENDER 和 HW_COMPOSITING 均为 available。Wayland 记录 6 次 wl_shm 缓冲创建，无 DMA-BUF 创建。Firefox 的 DMABUF 仍以 FEATURE_FAILURE_NO_DRM_DEVICE 失败。使用同一段 1080p60 片源确认视频能出帧，短测仅作路径验收。改版库保存在平板的独立构建目录，未替换运行时系统图形库。
+
+### 2026-11-30 · Firefox Wayland DMA-BUF 与 1080p60
+
+Mesa 补丁 0007 允许已确认加速的无 DRM Kopper 屏幕完成 EGL 初始化。先用 eglgears_wayland 真机复现通用路径，再用 Firefox 默认配置确认 WebRender/Mali 和线性 AR24 DMA-BUF。ASL 日志确认在 3408×2272 实际导入并复制到宿主 GPU swapchain。窗口 DMA-BUF 已通过，Firefox 自己的 DMABUF 功能仍报 FEATURE_FAILURE_NO_DRM_DEVICE，VA-API 尚未打通。
+
+- 小米平板、3408×2272、120 Hz，以同一段无音轨 1080p60 视频循环播放约 80 秒。Firefox 报告 4793 帧、丢 27 帧（0.56%）、无播放器错误。视频合成提交约 60 FPS，JS 回调仍约 24–25 FPS。
+- SurfaceFlinger 在 63.14 秒采到 7501 次图层呈现，平均 118.80 次/秒，固定 5 秒最低 117.6，P95 帧间隔 8.38 ms。图层重复呈现仍在此计数内，未独立测量实际显示的不同视频像素帧。
+- 稳态 14 个 CPU 样本，按一核 100% 计，Firefox 主进程平均 45.9%，ASL 23.6%，活跃 Venus 服务 10.7%。旧 1080p60 软件基线主进程 197–214%，ASL 29.6–39%。当前数据使用独立构建的 Mesa，测试窗口关闭后恢复刷新率。
+- Manet 候选分支 manet-v15-magni-g2-ultra-nx 在 c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca。分支文档要求支持的 kbase /dev/mali0 或 Panthor DRM。ASL 实际 Guest 进程成功以 O_RDWR 打开 /dev/mali0，尚未加载 Manet ICD 或提交命令。保留 Venus 基线。
+
+### 2026-11-30 · Firefox 120 Hz 不同画面验收
+
+小米平板固定 120 Hz，ASL 窗口 3408×2272。Firefox 默认配置的 WebRender 使用 Zink/Venus Mali，宿主确认导入窗口线性 AR24 DMA-BUF。测试网页在每次 requestAnimationFrame 时绘制不同的 16 位帧编号，使用 2 个固定校验格。稳态网页生成 116.18–118.40 帧/秒，首个 5 秒为 113.58。SurfaceFlinger 32.60 秒记录图层平均 119.11 次/秒，固定 5 秒最低 118.6，帧间隔 P95 为 8.37 ms。
+
+通过 Android screenrecord 以 960×640 录制约 10 秒，再用 ffprobe 原始 PTS 和 FFmpeg passthrough 逐帧读取校验格与编号。1190 个录制帧均能解码编号，得到 961 个不同画面、229 次重复、215 个未观察到的编号，平均 96.37 次不同画面更新/秒，滚动 5 秒最低 94.4、最高 98.4。录制可能影响表现或漏采，仍需对齐 Wayland 缓冲提交、宿主呈现与采集，才能归因。此轮确认 GPU 路径和高刷新率运行，尚未验收 120 个不同画面/秒。测试会话已关闭并恢复刷新率。
+
+### 2026-11-30 · 其他 Linux 应用的 GPU 路径
+
+同一小米平板、同一套独立 Mesa 0006/0007，使用宿主 Wayland 直连。FFplay 显式选择 SDL Wayland/OpenGL，播放 1080p60 测试片，输出日志确认 OpenGL renderer 初始化，ASL 导入 1920×1080 线性 XR24 DMA-BUF。此轮验证 GPU 绘制和呈现，未启用硬解。eglgears_wayland 也走 Mali 和 DMA-BUF。Konsole 与一个全新 Kate 会话均打开了独立窗口，主窗口均提交 1280×720 wl_shm，未观察到 DMA-BUF。软件绘制应用的 Android 最后合成与 Linux 应用自身 GPU 渲染应分别判断。本轮通过临时会话加载改版库，未验收正式启动入口默认启用。
+
+2026-11-30 真机测试清理。FFplay 的测试计时器返回 124，触发会话失败页。Mesa 构建依赖 libdrm-dev 留下 libdrm_intel.so 指向缺失的 libdrm_intel.so.1，导致页面误提示运行时损坏。已把悬空链接备份移出库目录，真机命令正常执行并自动返回看板。运行时检查现排除同时具有静态归档的未版本化构建链接，版本化运行库链接仍受检查。
+
+### 2026-11-30 · FFplay 软件与 GPU 绘制对照
+
+同一 1920×1080、60 FPS H.264 片源，1920×1080 Wayland 窗口，两轮各 20 秒，均用 FFplay 软件解码。SDL 分别明确报告 software 和 opengl renderer。ASL 两轮都导入线性 XR24 DMA-BUF，因此应用绘制后端与最终窗口缓冲类型需分别验收。取开始后第 5–17 秒的 13 个 top CPU 样本，100% 为单核心。
+
+| 指标 | SDL 软件 | SDL OpenGL |
+| --- | ---: | ---: |
+| FFplay 平均 CPU | 90.0% | 89.5% |
+| ASL 平均 CPU | 13.9% | 16.2% |
+| Venus 服务进程平均 CPU 合计 | 100.9% | 10.5% |
+| Gamescope 平均 CPU | 4.1% | 3.5% |
+| 以上进程平均 CPU 合计 | 208.9% | 119.7% |
+| FFplay 末个稳态样本 RSS | 225 MiB | 199 MiB |
+| 播放器报告掉帧 | 31 | 1 |
+
+软件轮最后一个进度样本为 18.74 秒，OpenGL 为 19.67 秒。掉帧是 FFplay 统计，未测像素级实际帧率或 GPU 忙碌率。测试控制器接受预期的 124 并以状态 0 退出，避免触发会话异常页。
+
+### 2026-11-30 · Google Chrome ARM64 对照
+
+从 Google 官方下载安装 google-chrome-stable 158.0.8127.88-1。小米平板 ASL Ubuntu 中分别用原运行时 Mesa 与包含 0006/0007 的 Mesa 26.0.8 运行 Chrome，Wayland 直连，使用独立的临时配置和本地动画页。未加 GPU 强制开关或 no-sandbox。
+
+两轮 Chrome CDP 均报告 ANGLE/Mesa Zink Vulkan/Venus Mali-G2-Ultra-NX，gpu_compositing=disabled_software、webgl=enabled_readback。Wayland 均仅创建 wl_shm，未创建 DMA-BUF。两轮 Ozone 日志均报告 drmGetDevices2 Permission denied (13)。修复支持原生 EGL/Kopper 窗口，但本测试未改变 Chrome 自己的 Ozone/DRM 窗口路径。未测 Chrome 视频硬解。Google Chrome 保留安装。
+
+2026-11-30 通用 GBM 复查。Chromium Ozone 先枚举实际 DRM render node，再验证设备能否创建 GBM，并用 GBM 分配 native pixmap。平板 Guest 无 renderD128、card0 无访问权限，能打开 /dev/mali0。标准 libgbm 可在 Mali fd 上返回设备对象，但与浏览器无关的 1280×720 GBM 验证中，XR24/AR24/XB24/AB24 的 rendering、linear、rendering+linear 共 12 种分配均在 Zink 的 vkCreateImage 返回 VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT，没有可导出 FD。窗口直连验收仍需标准设备发现与实际 GBM 分配和导出两项都通过。单纯调整 Wayland main device 或改 Chrome 启动参数无法验证通用性。
+
+### 2026-11-30 · GBM 分配回退与 Manet 光追探针
+
+普通 GBM 分配失败，显式 DRM_FORMAT_MOD_LINEAR 的同类分配可成功。改用公共 Mesa DRI 0008 补丁，保留原分配，失败且调用方未指定 modifier 时对共享资源尝试显式 LINEAR。使用同源码配套编译的 Gallium 和 dri_gbm，独立探针由 gbm_bo_create 分配 1280×720 XR24，导出 FD，stride 5120、offset 0、modifier 0。Wayland 提交通过，ASL 确认导入并拷贝到宿主 swapchain。原版和改版 GBM 模块依赖不同版本化 Gallium 私有符号，测试时成套加载。
+
+标准设备发现仍未通过。EGL GBM 探针初始化失败。Chrome 加载改版公共库、保持默认图形设置，仍显示 ANGLE/Mali 和 gpu_compositing=disabled_software，仍只提交 wl_shm。DRM render node 独立于 GBM 分配回退，不能用可打开的 kbase /dev/mali0 直接替代。
+
+用户指定 Manet 分支 c6ffbdc5 的源码对 PAN_ARCH >= 15 声明 ray query，光追管线和张量另受 Kraid 开关约束。实机使用公开发行包 a2a7103fc7f，校验散列后隔离解包。该发行版与指定分支提交不同。vulkaninfo 枚举 Mali-G2-Ultra MC16 Manet，报告 VK_KHR_acceleration_structure、VK_KHR_ray_query、VK_KHR_ray_tracing_pipeline、VK_KHR_cooperative_matrix、VK_ARM_tensors。vkCreateRayTracingPipelinesKHR 与 vkCmdTraceRaysKHR 运行成功，raygen 写回 0x41534c52。vkcube 成功运行 120 帧，ASL 导入其 DMA-BUF。探针未验证场景遍历和张量计算。OpenMark Solar Bay 下载超时，未运行场景。当前 Venus 也报告 Vulkan 光追和 cooperative matrix 扩展。Manet 可以复用同一 ASL Wayland 导入接口，两个 ICD 适合并行选择。测试未调整系统权限。
+
+### 2026-11-30 · Manet 独立 ICD 导入
+
+ASL 现有 Linux ICD 导入器新增识别 libvulkan_manet.so。用官方公开发行版 a2a7103fc7f 的单个驱动库和导入器同结构的 manifest 真机复测，未加载发行包的 EGL/GLX/GBM 库，vkcube 跑完 120 帧，ASL 确认收到线性 XR24 DMA-BUF。平板下载目录已放入 ASL-Manet-a2a7103fc7f-Linux-arm64.zip。应用源码已支持导入，更新 APK 后的正式入口验证见下节。
+
+同一独立 ICD 下，Chrome 的 ANGLE 确认切到 MESA_PANVK，但窗口合成仍为 disabled_software，Wayland 保留 wl_shm。Chrome 继续遵循真实 DRM/GBM 设备发现。Konsole、Kate 等应用的原生软件绘制行为保持。后续图形修复以标准 Linux API 和驱动实际能力为边界。
+
+### 2026-11-30 · 正式 Manet 导入与 ICD 性能对照
+
+assembleDebug 成功，覆盖安装成功。经更多 → 组件 → GPU 驱动 → 自由搭配 → 导入 ZIP，正式安装并选择 Manet_Mali。停用优先级更高的 Venus 和 Mali 桥接后，会话日志确认导入 ICD 被加载，但 Gamescope 报 physical device has no primary node 及 Wayland surface extension 未启用。会话在 vkcube 启动前退出。切回原来的 Venus 自动配置后正常运行。正式入口已验证导入，Manet 整个会话尚未验收。
+
+使用同一 Venus 宿主、3408×2272、120 Hz，仅在诊断进程切换 ICD，保留应用的软件回退。GPU 日志确认两种 ICD 的立方体和 Firefox 都有原生尺寸 DMA-BUF。CPU 按一核 100% 计。
+
+| 指标 | Venus | Manet |
+| --- | ---: | ---: |
+| vkcube 图层呈现次数/秒 | 119.44 | 118.94 |
+| vkcube 5 秒最低图层呈现 | 119.4 | 118.6 |
+| vkcube 进程平均 CPU | 9.9% | 3.2% |
+| vkcube 期间 ASL CPU | 15.3% | 14.7% |
+| Firefox 视频合成提交稳态 | 约 60 FPS | 约 60 FPS |
+| Firefox 图层呈现次数/秒 | 118.86 | 118.25 |
+| Firefox 首个约 20 秒掉帧 | 27 / 1193 | 35 / 1173 |
+| Firefox 主进程平均 CPU | 47.4% | 48.4% |
+| 视频期间 ASL CPU | 25.0% | 27.1% |
+
+立方体各采约 12 秒，P95 帧间隔均 8.36 ms，图层计数不能视为不同画面数。Firefox 图层各采约 18 秒，视频合成提交率取 presentedFrames，播放器使用软件解码。本表是共享宿主的进程对照，CPU 列只代表指定进程。测试会话已关，刷新率及原 Venus 设置已恢复。
+
+设备 sysfs 只有 DPU card0 和显示连接器，无 render 节点。上游 PR #3350 处理 KDE 中把 /dev/mali0 别名当 DRM 节点后 Chromium 不绘制的问题，采用浏览器启动默认参数，通过页面绘制验收。它尚未合并，也没有验证 GPU 合成、DMA-BUF 或 Manet Gamescope 启动。
+
+### 2026-11-29 · Firefox 原生分辨率真机复测
+
+玄戒小米平板，ASL 原生版，3408×2272、120 Hz。通过 `droiddeckctl run` 用临时 Firefox 配置直连宿主 Wayland，循环静音播放 `Download/asl-qa-fixed-video.mp4`。ffprobe 确认源文件是 MP4，视频编码 H.264 Main、853×480、YUV420P、25 FPS（平均 20300/811 FPS）、约 2.28 Mbit/s，共 812 帧。网页报告显示尺寸 854×480。音频为 AAC-LC、48 kHz、6 声道，容器时长约 33 秒。实机截图确认独立窗口显示视频。
+
+- 约 75 秒共 15 个网页 5 秒采样，通常 24.4–24.8 FPS，跨循环点最低 22.2 FPS。浏览器报告 1840 帧、丢 5 帧，播放器未报告错误。
+- 同配置复跑，SurfaceFlinger 的 SessionActivity BLAST 图层在 25.88 秒记录 3021 次呈现，平均 116.75 次/秒。该图层包含合成器重复呈现，不能据此计算独立视频帧率。
+- 补测最后三个 2 秒样本中，Firefox 主进程 166–171%，Android ASL 进程 29.5–32%，Gamescope 约 4%，按一核 100% 计。
+- 宿主日志报告 Firefox 只提交共享内存软件缓冲，未验收到 Mali WebRender。首次播放诊断报告 Firefox 的 H.264 硬解被 gfxVars 禁用。本轮静音，音频未测。
+- 后续平板诊断中，Wayland 与 surfaceless 的 eglinfo 均能创建 Zink/Venus 上下文并报告 Mali renderer。Firefox 的 Wayland 协议跟踪只观察到 wl_shm 缓冲创建，未观察到 DMA-BUF 缓冲创建。合成器发布 main device 0:0。已定位为浏览器提交前的回退，Firefox 具体能力检查仍待确认。
+
+
+- 原版 DroidDeck 的 run 会话以 1280×720 播放同一段 H.264 视频（853×480、25 FPS）。会话日志确认 Firefox 使用 Zink/Venus 的 Mali 路径，解码日志显示 FFmpeg 软件 YUV 帧。
+- SurfaceFlinger 的 droiddeck_wayland_game 图层采到 303 次呈现，约 24.03 次/秒。网页 5 秒回调样本为 24.8 和 22.2 FPS。带解码诊断日志时，后三个 1 秒 CPU 样本分别为 Firefox 主进程 130/178/157%，RDD 4/6/6%，Gamescope 5/4/4%，按一个核心为 100% 计。这是原版短测基线。
+- ASL 源码已让普通 run 会话启动上游 VideoEncodeBridge。上游 Linux 解码入口是面向 streaming_client 的 V4L2 适配，Firefox 尚缺可对接该桥的 Linux 解码适配。此前构建在 verifyRuntimeInputs 被未准备的上游运行时资源拦住，本次已通过资源校验和 assembleDebug。
+
+## 改版运行时准备
+
+- 用已安装的同提交 DroidDeck APK 还原基础运行时资源，APK SHA-256 为 bbcdc476bc51e2e3701b161db4a3eca50aa58a1c57697117d13aa74f73e3573b。DroidDeck-Components 的 11 个附加包按原 APK 内置 SHA-256 逐个验证，再准备本地构建输入。MaliBridge、MediaCodec 原生库和 Android 源码走本次 Gradle 构建。上游商店原生库沿用同提交 APK 中的 ARM64 产物。
+- Firefox 的 VA-API 对接仍需把解码后的 NV12 帧通过可导入的 DMA-BUF 交给浏览器。作为复用参考，DroidSpaces Media Decode 的 4524be7 包含 H.264 码流重组和旧 socket 后端接口，其 DRM dumb buffer 导出依赖不能直接带过来。玄戒原版单应用会话实测两个 Android dma_heap 节点均可分配 DMA-BUF，标准 Linux /dev/dri/renderD128 路径不存在。还需验证浏览器进程能否访问 VA 显示并通过 Zink/Venus 导入该缓冲。
+
+- 改版 Debug APK 构建成功。平板两次拒绝 ADB 安装，返回 INSTALL_FAILED_USER_RESTRICTED。已把 APK 复制到平板 Download/ASL-Native-codec-test.apk，待通过正常安装界面确认。另已下载并核验上游 Ubuntu rc6 根文件系统。Firefox 硬解和新性能数据均未验收。
+
+- 用户确认后重新安装成功。设备登记 dev.asl.app 0.7.11，首次启动进入 Android 的所有文件访问设置，运行时初始化和 Firefox 硬解尚未验收。
+
+## ASL 原生版普通会话真机验证
+
+- dev.asl.app 已授予文件访问，使用校验过的上游 Ubuntu rc6 初始化成功，设置中的 Mali（Venus）已启用。
+- 非 Steam 的 run 会话 2026-11-29-01-sleep 中复用现有 MediaCodec 协议，320×240 NV12 测试得到 12 个 H.264 编码包（38,725 字节）、11 帧解码结果，亮度采样 75。Android CCodec 日志确认 dev.asl.app 进程实际实例化 c2.xring.avc.encoder 和 c2.xring.avc.decoder。
+- 该测试直接调用桥。Firefox 尚需 Linux 端 VA-API 适配。现有 VDEC_RESULT 只有状态和是否出帧，适用于串流探针，浏览器适配还需验证含 B 帧的输出时间戳、拖动进度后的 flush 和 DMA-BUF 导入。
+
+- 上游桌面组件安装完成后，用 dev.asl.app 的普通 run 会话独立打开 Firefox，1280×720 窗口播放原 853×480、25 FPS 测试视频。Firefox 仍通过 FFmpeg 软件解码，渲染日志记录 Zink。后续核对 APK 与会话日志，确认这轮的 Vulkan 后端是 MaliBridge（safe mode），由 Mali 绘制。网页 5 秒采样三次均为 24.8 FPS，SurfaceFlinger 播放稳态短测 232 次呈现、约 24.98 次/秒。带诊断日志的 1 秒采样中，Firefox 主进程 61–157%、RDD 7.6–10%、Gamescope 3–4%。
+- 同会话用同一视频的前 125 个 H.264 包直接调用桥，将结果写到 Android DMA heap 分配的 NV12 缓冲。输入有 60 次 PTS 回退，探针收到 103 次有效出帧应答和 103 个不同亮度哈希，无错误应答。该探针未 drain，现有协议也不返回输出 PTS，103 次应答不能用于推断完整解码帧数或 Firefox 硬解。Android 日志确认探针使用 c2.xring.avc.decoder。
+
+- Firefox 同一视频循环复测（ASL 原生版，1280×720，MaliBridge 渲染、软解）：SurfaceFlinger 连续采样 61.44 秒，记录 1,540 次呈现，平均 25.06 次/秒。12 个固定 5 秒窗口最低 22.4 次/秒，其余 25.0–26.6 次/秒。末次网页计数 9,603 帧、0 dropped、0 error。Firefox 主进程 24–36.5%，RDD 3.8–10%，Gamescope 3.5–4.5%，按单核 100% 计。截图抽查画面正常。解码日志仍显示 FFmpeg 共享内存帧，没有新的玄戒硬解会话。
+
+## Android 原生与 DroidDeck Vulkan 呈现对照
+
+- 玄戒平板，Vulkan cube 场景、1280×720 缓冲、FIFO、120 Hz。Android 端由 Vulkan Tools 1.4.313 的 NativeActivity 构建，Linux 端使用上游 Ubuntu 随附的 vkcube。二者不是同一构建。取 SurfaceFlinger 图层实际呈现时间戳。
+- Android 原生：13.18 秒，1,582 次呈现，120.00 次/秒，5 秒窗口 119.8 / 120.2，P95 8.36 ms，最大 8.48 ms，测试进程 11.1–12.5% CPU。
+- 原版 DroidDeck 0.7.11 Vulkan 渲染使用 Venus / Mali-G2-Ultra-NX MC16，13.15 秒，1,573 次呈现，119.62 次/秒，5 秒窗口 119.8 / 120.0，P95 8.36 ms，最大 16.75 ms。vkcube 23–27%，Gamescope 13.5–19.2%，主要 virgl render server 113–115%。按单核 100% 计。
+- ASL 本地包之前缺少 Venus 的 ICD 与 virgl server，默认使用 MaliBridge，运行 vkcube 时纹理初始化断言失败。旧 Firefox 日志证实使用 Zink → MaliBridge → Mali。已补入同版本原版 APK 的 Venus 组件并覆盖安装。ASL 正在准备另一 Steam 会话，本轮相同呈现对照用原版 DroidDeck 完成。两项测试窗口均已关闭。
+
+## ASL 本地包 Venus 复测
+
+- 同版本原版 APK 复用完整 Venus 组件：Linux ICD、vtest server、render server、virglrenderer 和 libepoxy。后两项服务依赖通过 ELF DT_NEEDED 核对。Gradle Debug 构建、覆盖安装通过。两个分辨率的 vkcube 均报告 Virtio-GPU Venus (Mali-G2-Ultra-NX MC16)。
+- 1280×720 FIFO：SurfaceFlinger 13.07 秒记录 1,512 次呈现，平均 115.71 次/秒。两个完整 5 秒窗为 120.0 / 119.6，P95 8.37 ms，最长 16.75 ms。Android 原生基线 120.00 次/秒、P95 8.36 ms、最长 8.48 ms。ASL 主 virgl render server 多数采样 118–119%，vkcube 25.5–28%，Gamescope 17–19.2%，按单核 100% 计。
+- 3408×2272 FIFO：64.37 秒记录 1,635 次呈现，平均 25.40 次/秒，最低固定 5 秒窗 20.6，P95 50.01 ms，最长 83.32 ms。前段 5 秒窗 31.8–32.8，后段多数为 23–25。ASL 记录刷新周期在 8.33 与 20.00 ms 间变化。主 virgl render server 的前段样本 121–126%，vkcube 42.5–46.1%。
+- 线程观测将高用量定位到主 virgl render server 的 vkr-ring 线程，热点样本约 99–100%；vkcube 对应的另一服务线程显著更低。用户态 simpleperf 采到 Mali 驱动转换、时钟查询、同步和命令环相关样本，样本量较低，尚无法给出各操作的开销比例或确认降帧根因。原生分辨率的系统刷新率变化也未隔离。
+- 测试结束后两个测试窗口均关闭，ASL 会话回到 IDLE，临时分辨率设置已恢复。
+
+- Android 原生 vkcube 补测全尺寸 FIFO：SurfaceFlinger 确认 NativeActivity 实际缓冲 3408×2272，屏幕 120 Hz。64.44 秒呈现 7,733 次，平均 120.00，最低固定 5 秒窗 119.8，P95 8.36 ms，最长 9.53 ms，进程 CPU 11.2–12.4%。与 ASL 同尺寸 25.40 次/秒形成直接对照。结束后关闭测试窗口。
+
+## ASL Venus 固定 120 Hz 全尺寸长跑
+
+3408×2272，FIFO，SurfaceFlinger 去重后的实际呈现时间戳。平板设为最低及最高 120 Hz，关闭智能帧率，采样确认 Android 显示模式为 120 Hz。两次 ASL 运行的 Gamescope 嵌套刷新日志仍曾从 120 切到 50 再回 120 Hz，因此内外层刷新率分别记录。
+
+| 路径 | 秒数 | 平均 FPS | 最低固定 5 秒 FPS | 帧间隔 P95 | 主渲染服务 CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Android 原生 Vulkan cube（此前基线） | 64.44 | 120.00 | 119.8 | 8.36 ms | 原生进程 11.2–12.4% |
+| ASL Venus，XCB | 63.26 | 26.16 | 20.2 | 58.32 ms | 110–111% |
+| ASL Venus，直连 Gamescope Wayland | 64.13 | 26.69 | 20.8 | 59.67 ms | 110–111% |
+
+两轮 Venus 均选中 Mali-G2-Ultra-NX MC16，后半段主要是 23–25 FPS。主 virgl 服务的 vkr-ring-1 约占一个核，宿主采样命中 Mali 驱动、内存初始化及同步相关代码。XCB 路径中，10 秒采样估算 Vulkan WSI 线程约消耗 4.4 CPU 秒、Gamescope XWM 线程约消耗 0.87 CPU 秒在 glibc 的向量复制循环。该数据是 CPU 时间。GPU 栅栏等待和命令环各阶段的逐帧墙钟时间尚无对应真机数据，无法把后段降速归因到单一同步点。
+
+Wayland 对照使用当前会话的 gamescope-0 套接字，仍经过软件 WSI 和 Gamescope。CPU 占用相近，平均帧率差约 0.5 FPS，P95 略高，未合入路径切换。测试窗口已关闭，ASL 会话回到 IDLE，刷新和分辨率设置已恢复。
+
+## Venus 分段计时诊断构建
+
+- `ASL_VENUS_TIMING=1`（或 Build Venus 工作流的 timing 开关）启用诊断补丁。Mesa 输出呈现、栅栏等待、队列锁等待及 Wayland 共享内存复制的单调时钟时间戳。virglrenderer 输出每批命令的读取、分派、空轮询次数和阻塞空闲时间，按进程及 ring 分组。
+- 与 SurfaceFlinger 的实际呈现时间戳按同一设备单调时钟对齐；使用完整的时间戳序列，保留 Gamescope 刷新事件。命令批次和帧可能并行，先对比各阶段的时间窗口和尾延迟，再核查逐帧关联。逐条日志会影响性能，应与同设置的无诊断构建对照。
+- 补丁已按构建顺序应用到 Mesa 26.2.5 和 virglrenderer 1.3.0 源码。当前 Windows 环境运行诊断构建时缺少 Docker，也无可用的 WSL Linux 发行版。该诊断没有生成上机产物，尚未执行新的长跑。
+
+## 3408×2272 Venus 诊断长跑与刷新率隔离
+
+- 无诊断对照 63.82 秒，平均 26.17 FPS，最低固定 5 秒窗 22.6 FPS，末段约 23–24 FPS。ASL 先识别了 25 FPS 内容，随后请求 50 Hz，约 3.1 秒后恢复 120 Hz，末段仍约 24 FPS。
+- 修复 ASL 显示模式选择，遵守 Android 最低刷新率，并将同一范围公布给 Gamescope。系统上下限均为 120 Hz 时，无诊断版 Gamescope 全程只报告 8.33 ms，平均 27.40 FPS，最低固定 5 秒窗 23.4 FPS，后半约 24–25 FPS。
+- 初始诊断构建来自 Actions 46254171432。63.33 秒实际呈现 1,914 帧，平均 30.22 FPS，最低固定 5 秒窗 27.2 FPS，P95 41.68 ms。没有 50 Hz 切换。SurfaceFlinger 单调时钟对齐下，0–10 秒为 41.50 FPS，30–58 秒 28.14 FPS。两段的 Mesa 整帧复制中位数为 10.63 / 18.02 ms，栅栏等待 2.73 / 4.70 ms，Venus 呈现线程 23.60 / 35.63 ms。队列锁等待大部分与复制重叠。慢段抽样中 virgl 命令环读取 P95 约 1 微秒、常驻 Gamescope 环分派 P95 约 2.24 ms。启动阶段另一个环出现 100 ms 级的命令分派，该环在稳态数据中不再出现。
+- 原生 Vulkan cube 同尺寸复核，SurfaceFlinger 呈现 7,645 帧，按时间戳计算为 120.00 FPS（面板设 120 Hz）。
+- 设备 Vulkan 探针确认转移目标缓冲的 memoryTypeBits 为 0x1040（6 和 12）。类型 6 为 coherent，类型 12 为非 coherent、CPU cached。旧 Venus 只尝试全局首个 cached 类型 1。修复将候选与缓冲要求求交，仍使用现有 DMA-BUF 缓存同步和不兼容时的回退路径。
+- 缓存修复诊断构建来自 Actions 46254901623。三个缓冲均记录 cached_readback_type=12。63.37 秒呈现 2,601 帧，平均 41.05 FPS，最低固定 5 秒窗 37.4 FPS，P95 33.34 ms，后段约 38 FPS。以 18–25 秒同区间比较，整帧复制含缓存同步由 18.07 降到 5.58 ms，栅栏等待中位数由 4.68 降到 3.54 ms，Venus 呈现由 35.63 降到 25.76 ms。主 virgl 进程开始几个样本 128–130% CPU，后半约 29–30%，单核为 100%。首段占满核的额外环与旧版诊断的启动期现象一致。早段截图确认立方体完整显示。
+- 无诊断日志的缓存修复包来自 Actions 46255129763，已覆盖安装并保留在平板。63.42 秒呈现 2,493 帧，平均 39.31 FPS，最低固定 5 秒窗 34.8 FPS，P95 33.35 ms，最长 49.98 ms。前两个 5 秒窗为 59.2 / 58.0 FPS，后段约 35–36 FPS。后段主 virgl 服务约 30%、vkcube 约 27%、Gamescope 约 23%，单核为 100%。与同样固定 120 Hz 的未修复无诊断版相比，平均 FPS 提升约 43%。
+- 真机复测后关闭 ASL 和原生测试窗口，ASL 会话处于 IDLE。Android 最低刷新率、智能帧率和 ASL 会话分辨率恢复到测试前。Android Debug 构建通过，PerfMode 的 Robolectric 单元测试因 nativeruntime-dist-compat 依赖下载未完成而未执行。
+
+## Venus 缓存修复后的帧间耗时
+
+- 3408×2272、120 Hz，按单调时间戳把 Venus 呈现线程的一次调用与其中的栅栏及 Wayland 读回配对。18–28 秒共 281 个完整样本，呈现线程中位数 25.76 ms。第一个已记录栅栏 3.57 ms，从该栅栏返回到 Wayland 入口 15.64 ms，整帧复制 5.57 ms，两次呈现调用之间的空闲约 0.20 ms。前 0–8 秒的对应值为 16.88、2.33、10.95、3.18、0.15 ms。
+- 同一无诊断 APK，仅把 XCB 立方体从 FIFO 改成 MAILBOX。两轮相同 20–40 秒上屏窗口为 35.45 / 37.50 FPS，P95 帧间隔约 33.3 ms。FIFO 后段大部分呈现间隔为 3 或 4 个 120 Hz 刷新周期。Android 合成器收到新帧后的等待均值约 0.5 ms，日志未见待画新帧被替换。模式差异幅度较小，单轮对照不用于归因约 2 FPS 的差别。
+- 同一无诊断 APK 的 FIFO 像素量对照。将 Guest 输出和 vkcube 一起设为 1704×1136，维持面板 120 Hz。41.04 秒实际呈现 3,790 帧，平均 92.35 FPS，最低固定 5 秒窗 80.2 FPS，后段约 80–81 FPS，P95 16.70 ms。宽高各减半使源帧像素数变为四分之一，显著提高稳态吞吐。
+- Actions 46258296666 的细分诊断包在 3408×2272、120 Hz 下完成 41.47 秒上屏采样，后段约 38–39 FPS。含细分事件的 Guest 日志覆盖开头 8 秒的 459 帧，重新获取交换链及队列锁的中位数 9.22 ms、P95 10.89 ms，读回栅栏中位数 0.135 ms，图像复用栅栏 0.103 ms。旧诊断包在后段量到栅栏返回至读回入口合计 15.64 ms，后段缺少单锁拆分。代码中 AcquireNextImage2 持交换链获取锁执行 Wayland 图像获取，图像不足时该路径可等待释放事件。细分计时覆盖合计锁等待，尚未确认由哪把锁的持有方拖长。
+- 已关闭窗口，恢复临时显示设置及无诊断日志的 APK。
+
+## 交换链锁长跑分段
+
+- 3408×2272、120 Hz。对照无诊断包长跑 69.44 秒，平均 40.62 FPS，固定 5 秒最低 36.4 FPS。使用专门的 Guest stderr 文件采集分锁日志，69.33 秒诊断跑得到 2,847 次实际呈现，平均 41.06 FPS，完整覆盖 40–65 秒。
+- 40–65 秒共 952 次呈现重新获取锁。交换链锁中位数 15.31 ms、P95 18.33 ms，队列锁 P95 约 1 微秒。同期 AcquireNextImage2 持锁中位数 18.50 ms，Wayland 等待缓冲事件中位数 18.46 ms。锁等待与 Wayland 等待的重叠比例中位数 99.4%。读回栅栏中位数 0.175 ms。
+- 修复让单交换链的软件 WSI 呈现在等待读回栅栏时保留交换链锁，避免下一次取图在这一帧提交前持锁等待旧缓冲释放。单交换链的队列锁仍按原路径释放。
+- 先行提交的持锁方案在无日志真机复测中回退，69.64 秒平均 37.13 FPS，最低滚动 5 秒 31.6 FPS，P95 50.04 ms。对照 40.62 FPS、35.8 FPS、33.34 ms。该候选已从本地默认构建移除，平板已恢复上一版，测试窗口已关闭。
+- 同一分锁诊断 APK 对照，面板保持 120 Hz，取 40–65 秒。三缓冲半分辨率 1704×1136 的 Wayland 等待、交换链锁等待和呈现线程中位数分别为 11.09、8.29、14.32 ms，三缓冲 3408×2272 则为 18.46、15.31、25.87 ms。最低滚动 5 秒实际呈现分别为 67.6 和 36.8 FPS。两组队列锁 P95 均约 1 微秒。
+- 全分辨率用 Gamescope 环境变量确认实际从三个换成四个交换链图像。最低滚动 5 秒实际呈现 34.6 FPS，平均 39.93 FPS。40–65 秒，交换链锁等待中位数降至 12.71 ms、P95 升至 29.35 ms（原 18.33 ms）。新增缓冲减少部分争用，也出现更长的等待。恢复原 APK 和显示设置，窗口关闭。
+
+## Venus 零拷贝宿主探针
+
+- 小米平板 Mali-G2-Ultra-NX MC16，原生 Android Vulkan。RGBA8 AHardwareBuffer 的最优平铺图像支持颜色附件与采样，外部内存能力为 0x7（可导入、可导出、要求专用分配）。同用法的 BGRA8 AHardwareBuffer 和 RGBA8/BGRA8 最优平铺 DMA-BUF 查询返回 VK_ERROR_FORMAT_NOT_SUPPORTED。DMA-BUF 查询未测试 DRM modifier。
+- 真机实际分配了 3408×2272 的 RGBA8 AHardwareBuffer，将其作为专用内存绑定到 Vulkan 图像，提交洋红清屏。vkGetFenceFdKHR 返回有效 sync_file FD，poll 返回 POLLIN。该探针单独运行于 Android shell，未验证像素内容或跨进程导入，未接 Venus 和实际上屏。
+- 3408×2272、120 Hz 真机尝试现有 Venus 构建关闭软件 WSI，直接连接 Gamescope 的 gamescope-0。vkcube 选中 Mali Venus，但在初始化交换链时退出，两次均无首帧。WAYLAND_DEBUG 日志中该连接未公布 zwp_linux_dmabuf_v1。现有构建没有可计量的 Venus 零拷贝实际上屏帧率。测试窗口关闭并恢复临时显示设置。
+- 真机原生独立探针 dev.asl.ahbprobe 将 3408×2272 RGBA8 AHardwareBuffer 绑定给 Mali Vulkan，提交洋红清屏后转交 FOREIGN 队列族，再将同一 AHB 与 Vulkan 导出的 acquire sync_file FD 一起提交给 Android SurfaceControl。无 CPU 像素映射或拷贝。SurfaceFlinger 创建 ASL AHB direct 图层，真机截图 3408×2272，中心和左上皆为洋红色（截图 RGB 234/51/247）。单帧探针暂未接 Venus 或 ASL 会话，无长跑 FPS。已关闭测试窗口。
+- 真机跨进程探针验证同一个 3408×2272 RGBA8 AHB。Android 生产者在 Mali Vulkan 清屏并转交 FOREIGN 队列族，通过同 UID Unix socket 发送 AHB（AHardwareBuffer_sendHandleToUnixSocket）和 GPU acquire sync_file（SCM_RIGHTS）。独立的 NativeActivity 接收并直接提交 SurfaceControl。生产者和合成窗口 PID 不同，SurfaceFlinger 出现 ASL AHB IPC 图层，截图核对洋红像素。单帧传输无 CPU 像素映射或复制，测试窗口已关闭。ASL 现有 droiddeck_ahb_v1 协议的 attach 依赖已有 DMA-BUF wl_buffer，当前 Venus/Gamescope 主路径尚未接入此次经验证的 AHB 传递。
+- 真机跨进程双缓冲验证。生产者用两块 3408×2272 RGBA8 AHB 依次提交洋红和青色，第一帧 OnComplete 后才发送第二块。第二次 SurfaceControl OnComplete 查询到前一块缓冲的 release fence FD 为 -1（按 NDK 定义，前一块已释放），接收进程通过 Unix socket 把此回执发给生产者，生产者收到后才放下第一块 AHB 引用。第二帧截图中心 RGB 117/251/253。验证覆盖释放回执和已释放分支，尚未验证带有效 release FD 的回传或原缓冲重新绘制，未测 FPS。测试窗口已关闭。
+- 宿主直显上限真机测试，3408×2272、120 Hz。跨进程生产者预先用 Mali 绘制两张不同颜色的 RGBA8 AHB，接收端按 Choreographer 轮流提交同两块只读缓冲到 SurfaceControl。60 秒提交 7,200 次，7,200 个呈现回调均获得有效且互异的 present fence 信号时间戳。59.9917 秒平均 120.00 FPS，最低滚动 5 秒 119.8 FPS，帧间隔 P95 8.366 ms，最长 10.617 ms。此测试未逐帧重新渲染，未验证 Venus 吞吐。窗口已关闭，临时设置已恢复。
+- 现有 Venus 缓存读回路径，3408×2272 FIFO、120 Hz。69.57 秒实际呈现 3,000 帧，平均 43.12 FPS，最低滚动 5 秒 39.4 FPS，后半最低 39.8 FPS，P95 帧间隔 25.03 ms。日志确认 Mali Venus，Android 合成统计 zero-copy=0。后八个 CPU 样本均值（单核 100%）为 ASL 15.8%、Gamescope 21.4%、vkcube 26.0%、主 virgl 渲染服务 28.5%、第二渲染服务 4.9%、两个 vtest 子进程共 7.5%，合计约 104%。启动期主 vkr-ring 线程曾占满一核。中后段主应用、Gamescope、vkcube 和两个 virgl 渲染服务 PSS 快照合计约 1.13 GiB。GPU usage sysfs 对 shell 拒绝访问。窗口已关闭并恢复刷新率。
+- 真机 A/B/A 动态复用。两块 3408×2272 AHB 先显示洋红和青色，生产者收到 A 的显示释放回执后，重新导入同一分配，从 FOREIGN 队列族取回并用 Mali 重绘为黄色，再交回 FOREIGN。第三次仅跨进程发送新的 acquire fence，接收端复用首次收到的 AHB。真机截图中心 RGB 255/255/84，确认显示了重绘内容。释放回执仍为已释放分支（FD -1）。此项未接 Venus、未做长跑，窗口已关闭。
+- 真机动态重绘探针使用两个 3408×2272 RGBA8 AHB，Mali 每帧写入不同颜色并导出 acquire fence，生产端收到并等待旧缓冲的 release fence 后再复用。两轮 30.03 秒均提交并实际呈现 1,803 帧，1,802 次获得有效 release FD。先测 present fence 再回传 release 与反向顺序的均值均约 60 FPS，最低滚动 5 秒 59.8 FPS，P95 约 16.70 ms，面板是 120 Hz。接收端约 10–15% CPU，生产端约 2–4%，单核为 100%，短采样且不含系统合成。两进程 PSS 快照合计约 152 MiB。串行双缓冲探针，未接 Venus。测试窗口和临时显示设置已清理。
+
+## Venus Wayland 直连降低 CPU
+
+- Native Mali-G2-Ultra-NX MC16 真机查询确认 RGBA8 和 BGRA8 支持线性 DRM modifier 的 DMA-BUF 颜色附件和采样，两者均是仅导入（0x4）。另实际从 system-uncached DMA heap 分配 30,971,904 字节，导入 3408×2272 BGRA8 图像（可用内存类型 0x1000），提交 Vulkan 清屏并取得正常 signal 的 sync_file。此与先前最优平铺格式查询失败并不矛盾。
+- 临时对普通 run 会话里的原生 Wayland 客户端设置 WAYLAND_DISPLAY=wayland-0、去掉 MESA_VK_WSI_DEBUG=sw 与 ENABLE_GAMESCOPE_WSI，并设置 DISABLE_GAMESCOPE_WSI=1。vkcube --wsi wayland 通过 Venus 渲染，直接提交线性 XR24 DMA-BUF 给 ASL 的 Wayland 合成器。协议跟踪证明四个 3408×2272 的 DMA-BUF wl_buffer 反复提交、释放。ASL 导入并在宿主 GPU 上复制到显示层缓冲（全链路 zero-copy 计数为 0）。正常立方体截图已留存。
+- 首次短等就绪超时。随后两次跑通长跑，带完整 Wayland 跟踪 69.90 秒、8,302 帧、118.77 FPS。关详细日志 69.76 秒、8,279 帧、118.68 FPS。两次最低滚动 5 秒均 118.0 FPS，P95 8.37 ms。无日志版后八个进程 CPU 样本合计 82.4% 单核，主要为 ASL 40.9%、vkcube 12.7%、主 Venus 渲染服务 15.5%、对应 vtest 8.5%、空闲 Gamescope 3.6%。对照现有嵌套路径 43.12 FPS / 104% 单核，按全程平均上屏 FPS 归一化约 24.1 降至 6.9 CPU ms/帧。启动实验已结束，窗口关闭，临时设置已恢复。该直连以本轮临时启动参数启用，应用默认启动未切换。
+
+### 里程碑复测配方与原始数据
+
+使用 dev.asl.app 0.7.11、DroidDeck 基线 c6169cb、Ubuntu ubuntu-r1-rc6、已集成兼容缓存内存类型选择修复的 Mesa Venus 26.2.5 / virglrenderer 1.3.0。平板面板设置 120 Hz，ASL 会话分辨率选「屏幕」，启动后确认 ASL 输出 3408×2272、Mali-G2-Ultra-NX MC16 及 FIFO。两项测试各采约 70 秒，CPU 对照关闭详细协议和逐帧日志。
+
+从项目根目录用 PowerShell 启动。每次只运行一项，采样后停止该会话。
+
+```powershell
+$env:DROIDDECK_PACKAGE = 'dev.asl.app'
+
+# Gamescope 缓存读回基线
+py tools/droiddeckctl run /usr/bin/vkcube --wsi xcb --width 3408 --height 2272 --present_mode 2 --c 15000
+
+# 原生 Wayland 客户端直连 ASL，按单次命令传入环境变量
+py tools/droiddeckctl run /bin/sh -c 'exec env -u MESA_VK_WSI_DEBUG -u ENABLE_GAMESCOPE_WSI DISABLE_GAMESCOPE_WSI=1 WAYLAND_DISPLAY=wayland-0 /usr/bin/vkcube --wsi wayland --width 3408 --height 2272 --present_mode 2 --c 15000'
+```
+
+- 帧率取 SurfaceFlinger 的 droiddeck_wayland_game 图层在 `dumpsys SurfaceFlinger --latency` 中的第二列实际上屏时间戳。间隔约 400 ms 轮询并汇总，过滤 0 和未完成标记，再去重排序。最低滚动 5 秒按完整 5 秒窗口计，P95 按相邻上屏间隔计。原始数据：[Gamescope 呈现时间戳](testing/venus-wayland-2026-11-29/gamescope-present-ns.txt) · [直连呈现时间戳](testing/venus-wayland-2026-11-29/direct-present-ns.txt)。
+- CPU 对 ASL、Gamescope、vkcube 和 virgl/vtest 进程用 Android `top -b -n 15 -d 4` 采样，每个 PID 取后八次平均再求和，单核满载记作 100%。每帧 CPU 开销用该稳态总占用除以全程平均实际上屏帧率估算。原始数据为 PID 和 CPU 百分比逐行对，保留采样顺序：[Gamescope CPU](testing/venus-wayland-2026-11-29/gamescope-cpu.txt) · [直连 CPU](testing/venus-wayland-2026-11-29/direct-cpu.txt)。
+- 直连路径的识别依据是 ASL 日志显示导入 3408×2272、XR24、linear 的 DMA-BUF。最终显示层仍用宿主 GPU 合成一次。按上述条件复跑后，与里程碑表对照，同时检查实际缓冲格式、首帧、画面和应用退出。
+- CPU 进程对应（Gamescope 基线 → 直连）：ASL 主进程 15823 → 15823，Gamescope 16037 → 23349，vkcube 16236 → 23558，Gamescope 的 virgl 渲染服务 16160 → 23475，vkcube 的 virgl 渲染服务 16238 → 23562。两份原始数据记录的其余 PID 是 vtest 和会话管理进程。文档里的总平均 FPS 用首个采样基准时间到最后一帧计算；留档的时间戳从基准后的第一帧开始，直接用首末时间戳重算时按帧间隔数计算。
+
+### 2026-11-30 · Separate the Gamescope and imported Vulkan ICDs
+
+[Rock 5B Manet integration](https://raw.githubusercontent.com/DsoTsin/mesa-manet/manet-v15-magni-g2-ultra-nx/docs/drivers/manet-packaging.md) selects the driver with a standard Vulkan ICD manifest. On the Xiaomi tablet, the imported Manet ICD selected Mali, but nested Gamescope failed to create a Wayland surface because its Vulkan instance lacked VK_KHR_wayland_surface. The tablet exposes Mali kbase and has no usable DRM render node.
+
+When a Linux ICD is selected on this type of host, ASL starts Venus for Gamescope and uses the imported manifest in the application process. Both use the standard Vulkan loader environment. The device permissions were unchanged.
+
+Debug APK device check at 1280×720 used the same direct Wayland vkcube command with the formal session preferences and no command-line ICD override. Sessions 53, 54 and 56 switched Manet → Venus → Manet. Session 53 imported the app's XR24 DMA-BUF and completed 1200 frames. Session 54 selected Virtio-GPU Venus and completed 600 frames. Session 55 also initialized Gamescope after switching back to Manet, but the XCB probe aborted during swapchain creation. Xwayland Vulkan remains a separate compatibility issue.
+
+### 2026-11-30 · Native XCB WSI with an imported ICD
+
+Manet XCB failed at vkCreateSwapchainKHR with the Gamescope WSI layer enabled (session 55). Disabling only that layer made the same probe complete on Manet (session 57). This isolates the failure to the Gamescope WSI path. The exact internal call returning the failure was not captured.
+
+When Gamescope and the imported Vulkan driver use separate ICDs, the session now disables the Gamescope WSI layer for the client after selecting its ICD. The client uses the driver's standard XCB or Wayland WSI. Venus sessions keep the existing WSI behavior.
+
+Xiaomi tablet, 1280×720, rebuilt and installed APK. Manet XCB completed 1200 frames in session 58, and Gamescope presented XR24 DMA-BUFs to ASL. Manet Wayland completed 600 frames in session 59, and ASL imported the app's XR24 DMA-BUFs. Venus XCB completed 600 frames in session 60 with a Gamescope WSI swapchain. XCB validation does not establish direct DMA-BUF presentation from the client to Xwayland.
+
+### 2026-11-30 · Manet 和 Venus 的原生分辨率 X11 / Wayland 对照
+
+平板的嵌套 Xwayland 通过 xdpyinfo 公布 MIT-SHM 和 Present，没有 DRI3。会话 62 的 Xwayland 日志报告 GBM Wayland 接口不可用，glamor 回退到软件呈现。同一配置下的 Manet XCB 因此走复制呈现，应用没有通过 DRI3 传 DMA-BUF 给 Xwayland。临时的 libxcb 调用探针使客户进程退出，未获得逐请求数据，不能进一步区分 MIT-SHM 与普通 PutImage。ASL 收到的 X11 路径 XR24 DMA-BUF 来自 Gamescope 输出。
+
+同一 APK、同一 vkcube、3408×2272、FIFO，每组 2400 帧。会话 65–68 分别为下表四组，均正常退出。XCB 使用会话默认 WSI，Wayland 直连 ASL 的 wayland-0，Venus 直连对照临时去掉软件 WSI 标志。两组 Wayland 均在 ASL 日志确认由 vkcube 直接提交 3408×2272 XR24 DMA-BUF，ASL 再复制到屏幕交换链。
+
+| 路径 | vkcube FPS | SurfaceFlinger 呈现/秒 | 最低 5 秒呈现/秒 | 进程组 CPU | vkcube / Xwayland CPU |
+|---|---:|---:|---:|---:|---:|
+| Manet XCB | 23.53 | 47.12 | 43.2 | 230.0% | 84.5% / 50.8% |
+| Manet Wayland | 119.47 | 119.55 | 118.2 | 72.9% | 3.2% / 2.0% |
+| Venus XCB | 41.34 | 41.46 | 36.4 | 130.8% | 27.1% / 1.5% |
+| Venus Wayland | 119.03 | 119.50 | 118.6 | 117.0% | 9.7% / 1.4% |
+
+应用 FPS 用固定帧数除以应用进程用时。SurfaceFlinger 用第二列呈现时间戳去重，仍可能重复呈现同一应用画面，尤其是 Manet XCB。CPU 为 ASL、vkcube、Gamescope、Xwayland、该会话的 virgl 和 vtest 进程加总，单核满载记作 100%，不包含整个系统。Manet 的 CPU 样本来自同尺寸补测会话 69、70，分别选用 6、13 个窗口，Venus 取各原会话 22、7 个窗口。保留系统自适应刷新，Manet XCB 期间 Gamescope 有 48/120 Hz 切换。测试窗口关闭，ASL 恢复原有自动驱动与显示配置。无应用专用补丁或系统权限改动。
+
+### 2026-11-30 · Tiny Container 和 ASL 的 X11 对照
+
+小米平板安装官方 Tiny Container v4.2.2 XFCE（Debian 13 / PRoot），从默认 AVNC 切到内置 Termux:X11。默认 1704×1136，公布 DRI3、MIT-SHM、Present。原装 Vulkan 在本机无法枚举 GPU，Firefox 的 GL 退到 llvmpipe。旁加载 Debian Lavapipe 可枚举 CPU 设备，FIFO vkcube 240 帧在 30 秒内未完成。
+
+用临时 ICD 清单给 Tiny 加载与 ASL 相同的 Manet a2a7103fc7，1704×1136 FIFO vkcube 两次分别完成 240 帧 / 5.003 秒、720 帧 / 11.755 秒（48.0 / 61.3 应用 FPS）。诊断探针截获 DRI3 PixmapFromBuffers（opcode 7）传递 /dmabuf:，FenceFromFD 传递 xshmfence，同一次探针正常退出。证实应用到 X11 服务器走 DMA-BUF；未验证后续提交是否零拷贝。Tiny 的 SurfaceFlinger 图层没有返回可用时间戳。
+
+ASL Manet XCB 同尺寸两次分别完成 240 帧 / 1.857 秒、1440 帧 / 10.446 秒（129.2 / 137.8 应用 FPS），后一次 SurfaceFlinger 呈现 119.62 次/秒。应用完成速率和显示呈现速率分别统计，不能按两者差值计算掉帧。3408×2272 的 ASL Manet XCB 直接截获普通 PutImage，每帧 3408×1230（16,767,360 字节）加 3408×1042（14,204,544 字节），单帧 30,971,904 字节，按 23.53 应用 FPS 约 0.73 GB/s 像素请求载荷。这是无 DRI3 的本机 Xwayland 路径，直连 Wayland 不需要这次像素传输。
+
+相同 1920×1080、60 FPS 本地视频、各约 30 秒、两边输出缓冲均为 1704×1136。Tiny 原装 Firefox ESR 140 的 WebGL 报 llvmpipe，735 次视频帧回调，浏览器报告 1801 帧和 4 掉帧。ASL 选择 Manet 的 Firefox 161 的 WebGL 报 Mali-G51 or similar，745 次回调，浏览器报告 1800 帧和 0 掉帧。不同浏览器版本、网页 CSS 尺寸不同，约 24.5 / 24.8 回调每秒也不是 Android 实际视频上屏统计。未验证两端的硬解和 WebRender 状态。
+
+Tiny 默认图形栈未体现性能优势，暂不作为运行时替换候选。其 Termux:X11 DRI3 导入路径可作为 ASL X11 改进参考。测试后关闭两边窗口，恢复 ASL 自动配置并撤销 Tiny 临时通知授权。
+
+## 重建前的验证与迁移约定
+
+现有 ASL Native 以 DroidDeck 为基线，用于验证图形栈、独立窗口和与 Android 的集成，为未来很可能重建的 ASL 提供实现依据。重建时先查本页的真机记录及现有代码，移植已经实现、符合新架构的功能和通用修复，保留验收方法与上游来源。仅在底层接口确实不同或原实现未通过验收时重写对应部分。
+
+- DroidDeck 基线与 ASL Native 实现：以本仓库的上游提交和当前代码为入口。Manet ICD 导入见 LinuxVulkanDriverManager，合成器与应用 ICD 分离见 SessionService、VenusComponent，客户端标准 WSI 选择见 droiddeck-session。复用时保留 Wayland 与 X11 的验证矩阵。
+- 既有 Debian + AVF 版：先核对 E:/ALR 的 docs/runtime-api.md、docs/application-windows-validation.md、docs/display-validation.md、docs/device-integration-plan.md 和 docs/device-validation.md，再从对应代码迁移已实现功能。跨底层复用公开 API、UI 和验收用例，分别核对运行时实现的依赖。
+- Tiny Container 作为 X11 前端参考。已验证其 Termux:X11 能收 Manet 的 DRI3 DMA-BUF，可用作功能对照。
+
+### 2026-11-30 · 标准 DRI3 的阻断位置
+
+平板正式会话中，外层 ASL wayland-0 公布 zwp_linux_dmabuf_v1 v4。Gamescope 内层 gamescope-0 公布 wl_shm，没有公布 zwp_linux_dmabuf_v1 或 wl_drm。日志显示 wlroots 拿不到 DRM FD，Xwayland 报 GBM Wayland 接口不可用，X11 公布 MIT-SHM 和 Present，没有 DRI3。当前 ASL 内层 X11 路径无法使用标准 DRI3 导入 Manet 的 DMA-BUF，详情与已验证的 PutImage 路径见上一节。
+
+重建或后续原型的验证条件：Xwayland 实际公布 DRI3，捕获 Manet 的 PixmapFromBuffers 和 DMA-BUF FD，然后确认服务端导入、同步及同尺寸实际上屏帧率。外层 Wayland 已有的 DMA-BUF 能力可以复用。无需为单个应用加规则或放宽设备权限。
+
+### 2026-11-30 · 直接连接外层 ASL Wayland 的 Xwayland 探针
+
+正式 Manet 会话 79 内临时启动独立 Xwayland :93，直接连接 ASL 的 wayland-0，解除进程级 XWAYLAND_NO_GLAMOR（如有）。外层公布 linux-dmabuf v4；Xwayland 在 feedback 的 main_device 和 tranche_target_device 上均无法取得 DRM 设备，随后明确报 No main linux-dmabuf device advertised by compositor 和 EGL setup failed, disabling glamor。:93 的 xdpyinfo 只有 MIT-SHM 和 Present，没有 DRI3。标准路径在服务器公告 DRI3 前失败，未进入 PixmapFromBuffers 或首帧呈现。测试进程已退出，自动模式已恢复，系统权限未改。
+
+Termux:X11 上游 lorie/InitOutput.c 的 loriePixmapFromFds 提供另一种可参考的实现：标准 DRI3 请求接收单 FD 线性缓冲，按宽高、stride 和 offset 封装为服务端 pixmap。这个分支与其 Android 专用 AHardwareBuffer socket modifier 各自独立。现有 Tiny Container 已验证 Manet 通过标准 DRI3 发送 DMA-BUF。迁移原型可复用 ASL 的 Android 端 DMA-BUF 导入能力，验证 pixmap 生命周期、同步和显示；Tiny 的测试未证明服务端到屏幕零拷贝。
+
+### 标准 DRI3 已知图案探针
+
+可复用源码为 [x11_dri3_pattern_probe.c](../tools/tests/x11_dri3_pattern_probe.c)。在 ARM64 Linux 会话用 gcc 编译，链接 -lxcb -lxcb-dri3。探针分配 DMA heap 缓冲，写入 256×128 双色图案，做 DMA_BUF_IOCTL_SYNC，再以标准 PixmapFromBuffers 导入单 FD、线性、1024 字节 stride 的 pixmap。用 XGetImage 对全部 32768 像素验收。
+
+同一平板同一二进制，Tiny Container 内置 Termux:X11 返回 ff0040 和 20e0ff，mismatches=0。ASL 内层 Xwayland（会话 81）返回 DRI3 unavailable，退出码 2。此项验证的是 X 服务器 pixmap 的实际内容。Android 上屏、连续 GPU 呈现与释放时序仍需在迁移原型中独立验收。
+
+### ASL 直连 Wayland 的双色 DMA-BUF 首帧
+
+会话 82 复用 DRI3 探针的 DMA heap 双色图案，向 ASL 外层 Wayland 直接提交单 FD、256×128、线性 XR24 缓冲。收到 Wayland frame callback。ASL 日志确认导入该缓冲并复制到独立 SurfaceControl 显示层。安卓截图左右中心 RGB 为 234/51/71 和 106/221/251，确认图案与左右布局。截图像素与缓冲原值有显示转换差异，未做颜色标定。
+
+[Wayland 探针](../tools/tests/wayland_dmabuf_pattern_probe.c) 使用仓库 app/src/main/cpp/waylandcomp/generated 下的 linux-dmabuf-v1、xdg-shell 客户端头和协议 C 文件。ARM64 Linux 中以 gcc 编译探针和两个协议 C 文件，添加生成目录的 -I 参数并链接 -lwayland-client，在 WAYLAND_DISPLAY=wayland-0 下运行。此结果验收的是 ASL 显示端。ASL 尚缺将 X11 PixmapFromBuffers 的服务端缓冲交给该显示端的桥，连续帧与释放时序尚未验收。
+
+### 2026-11-30 · Xwayland 标准 DRI3 导入原型
+
+基于上游 X.Org Xwayland 24.1.10，在平板单独编译，启用 glamor 和 DRI3 构建选项。补丁目录 tools/xwayland/patches。0001 的 ASL_XWAYLAND_LINEAR_DRI3=1 仅在无 glamor 且父 Wayland 公布 DMA-BUF 时启用，注册单 FD 线性 XR24/AR24 导入。原型复用 Xwayland 的 pixmap 生命周期与 wl_buffer.release，并直连 ASL 外层 wayland-0。系统 Xwayland 二进制未替换。
+
+会话 92 以标准 DRI3 导入 256×128 双色图案，GetImage 读回 32768 像素全部匹配，X11 Present 无错误，Android 截图抓到两个色块。Manet 交换链发来的布局标记为 DRM_FORMAT_MOD_INVALID，严格路径会拒绝。0002 仅供受控对照，通过 ASL_XWAYLAND_TEST_LEGACY_LINEAR 临时按线性导入。通用实现需要客户端明确协商线性布局或提供可验证的布局，不能把未知布局默认为线性。
+
+3408×2272 FIFO。会话 97 的窗口未与根窗口对齐，创建了三个导入的 DMA-BUF wl_buffer，实际提交仍为别的共享内存缓冲。会话 98 通过普通 X11 ConfigureWindow 将等尺寸测试窗口对齐到原点，三个导入的 wl_buffer 各约 198 次提交及释放，ASL 确认直接收到 XR24 DMA-BUF，再以 GPU 复制到 Android 显示交换链。该原型是独立的 rootful Xwayland 测试窗，尚未接入产品的逐应用窗口映射。
+
+会话 99 同一对齐路径无逐帧跟踪，1800 帧用时 30.131 秒，应用 59.7 FPS，ASL 合成器稳态 10 秒记录 60.0 次呈现/秒。SurfaceFlinger 外部时间戳未采到可用序列。21 个 top 样本，相关进程组 CPU 合计 54.0%（单核满载 100%），其中 Xwayland 原型 1.3%、vkcube 2.7%、ASL 9.9%、virgl render server 33.1%。历史 3408×2272 PutImage 会话为 23.5 应用 FPS、SurfaceFlinger 47.1 次/秒（包含重复画面）、约 230% CPU。呈现计数口径与会话结构不同，应用吞吐和 CPU 只作为原型对照。测试窗口已关闭，显示配置已恢复，未改 Android 系统权限。
+
+### 2026-11-30 · DRI3 1.2 线性协商与独立 X11 窗口
+
+迁移以 X.Org Xwayland 24.1.10 为基线，按顺序应用 tools/xwayland/patches 的 0001、0003、0004。0002 只为保留此前隐式线性对照，可跳过。Xwayland 的 DRI3 QueryVersion 要求导入、导出及 modifier 回调均存在才能报告 1.2。0003 保留已导入线性 pixmap 的 FD，导出时复制 FD，最后一个 pixmap 引用释放时关闭。原装 Manet a2a7103fc7 在禁用旧布局假设和私有 raw 模式后协商成功，1280×720 与 3408×2272 的交换链均按 modifier=0 导入。
+
+0004 为隔离 rootless Xwayland 添加 xdg-toplevel 角色，沿用 ASL 现有合成器入口。测试启动方式为 WAYLAND_DISPLAY=wayland-0 ASL_XWAYLAND_LINEAR_DRI3=1 ASL_XWAYLAND_ROOTLESS_XDG=1 Xwayland :93 -rootless -noreset -nolisten tcp，使用测试环境本地 X11 连接。用 tools/xwayland/x11-redirect-probe.c（链接 -lX11 -l:libXcomposite.so.1）在同一 DISPLAY 做 Composite 重定向，然后以 Manet ICD 启动通用 X11 客户端。Xwayland 的初次 configure 走异步回调。正式会话的 Xwayland 未被替换。原型为每个重定向的顶层窗口创建 Wayland surface，当前使用通用 Xwayland 标题。应用元数据、各窗口关闭与调整尺寸、菜单和 Android 独立任务生命周期留待正式接入与真实软件回归。
+
+会话 104，3408×2272 FIFO，无 ConfigureWindow 对齐操作。协议日志确认三张 Manet 线性 XR24 缓冲各约 79–80 次 attach，并收到相应 release。ASL 直接导入这三张缓冲，再用 GPU 复制到 Android 显示交换链。会话 106 真机截图确认立方体正确显示，未观察到之前偏离根窗口原点导致的黑边。
+
+会话 105 关闭逐帧日志，完成 3600 帧 / 60.124 秒，应用 59.88 FPS；ASL 合成器五个完整的 10 秒窗口皆为 600 次呈现。CPU 按单核满载 100%，29 组采样合计 36.87%，其中 vkcube 2.97%、原型 Xwayland 1.45%、ASL 10.00%、Gamescope 3.00%、virgl render server 17.07%、vtest 1.10%、原内层 Xwayland 1.28%。历史 3408×2272 的 PutImage 对照为 23.53 应用 FPS、230% CPU，原型实测 CPU 还有会话结构差异。SurfaceFlinger 的 latency 时间戳在本机保持旧值，补测会话 106 的 TimeStats 记录窗口层 762 帧、0 掉帧，呈现间隔均落在无效的 0 ms 桶。不能用这些数据独立计算面板实际 FPS 或最低 5 秒帧率。
+
+后续用真实应用覆盖 Vulkan X11（如 vkmark）、OpenGL X11（如 glmark2）及 Firefox 1080p60，逐项核对实际后端、呈现方式、窗口关闭及缩放。真实软件的结果不可由 vkcube 推断。
+
+### 独立应用入口与 X11 应用回归（2026-11-30）
+
+正式 `run` 入口由 `droiddeck-session` 调用 `droiddeck-asl-x11-session`。启用条件是当前会话选中了独立的合成器 Vulkan 驱动，并且运行时安装了 `/opt/asl-x11/Xwayland` 与 `/opt/asl-x11/redirect`。脚本由 APK 的 SessionFiles 解包。本轮仍需从前节 Xwayland 24.1.10 补丁 0001、0003、0004 和 redirect probe 构建并暂存两个二进制，尚未接入发行包。脚本使用私有 :93、Xauthority 和 Composite 重定向，等待服务器和重定向就绪才执行原会话入口。原生 Wayland 应用继续使用 ASL 的 Wayland socket。X11 调试客户端现在会在连接时提交对应的 MIT-MAGIC-COOKIE-1。
+
+小米平板输出设为 1704×1136，设备会话显示 120 Hz，应用缓冲尺寸随程序而变。CPU 以单核满载为 100%，合计包括应用全部可识别子进程、Xwayland 和 ASL。浏览器都明确选择 X11 作为对照，使用同一段 1920×1080、60 FPS 视频。合成器计数统计 Android 呈现调用，SurfaceFlinger 在本机返回的时间戳未更新，面板实测 FPS 和最低 5 秒 FPS 未确认。
+
+| 会话 | 客户端与缓冲路径 | ASL 合成器呈现 | 采样 CPU |
+| --- | --- | --- | --- |
+| 112 | vkmark XCB，Manet Mali-G2-Ultra，线性 XR24 DMA-BUF | MAILBOX 段受启动与退出影响，应用分数 7529 是提交速率 | 169.8% |
+| 113 | glmark2 GLX，Zink → Manet Mali，线性 XR24 DMA-BUF | 完整 10 秒 60.0 FPS | 25.5% |
+| 114 | Firefox X11，WebGL 暴露 Mali；浏览器窗口为共享内存，无 GPU 窗口缓冲导入 | 完整 10 秒 59.0 FPS，30 秒内视频帧回调约 24.8 次/秒 | 212.8% |
+| 115 | Chrome X11，ANGLE → Zink → Manet Mali，线性 XR24 DMA-BUF | 完整 10 秒区间 59.5–60.0 FPS，视频帧回调约 59.6 次/秒，浏览器报掉 7 帧 | 140.9% |
+
+浏览器结果没有证明硬件视频解码或 Firefox WebRender 的实际后端。测试环境原有的 Chrome 启动包装器带有 --no-sandbox，本轮没有新增浏览器专用分支。会话 117 中 Chrome 主窗口成功显示，但初始 1050×1116 缓冲未填满 ASL 窗口。交互过程中合成器收到第二张 436×820 顶层窗口缓冲。当前 Xwayland 原型还缺少标准 XWM 的窗口归属和菜单角色，日志不足以判定菜单正确贴合锚点。Android 壳到 X11 客户端的单窗口关闭和缩放也未通过验收。调试客户端仍有 X socket 找不到的日志，需要单独核对 socket 路径。可复用的目前是线性缓冲协商、导入和正式会话分流，窗口生命周期仍待补齐。
+
+会话 118 用 vkmark --winsys xcb --present-mode fifo --size 1704x1136 --benchmark cube:duration=22 复测。应用 60 FPS、16.667 ms，完整 10 秒内 ASL 呈现 599 帧。进入稳态后的短采样中，vkmark 约 2–3%、Xwayland 约 1–2%，已捕获的 ASL 样本约 10.5–12%。测试结束后关闭会话并恢复平板原有 GPU 和分辨率设置。
+
+### X11 顶层事件与帧率复核（2026-11-30）
+
+在 0004 之后应用 `tools/xwayland/patches/0005-rootless-toplevel-events.patch`。Xwayland 将非零的 xdg-toplevel 建议尺寸传给 X11 顶层窗口，并在收到关闭请求时优先发 ICCCM WM_DELETE_WINDOW。无该协议时仅销毁对应窗口。override-redirect 窗口跳过这两项处理。补丁在平板的应用私有 Ubuntu 环境通过 Ninja 重编译，替换 /opt/asl-x11/Xwayland。会话 119 的 Chrome 主缓冲变为 1704×1136，ASL 仍导入线性 XR24 DMA-BUF，确认初始尺寸下发且 DRI3 路径保留。Firefox 在会话 120 复启。动态自由窗口缩放和宿主单窗口关闭仍需正式验收，当前 Android 合成器没有 xdg_toplevel_send_close 调用方。现有 xdg_popup handler 建立资源后立即发 popup_done，原型仍把菜单当顶层；Chrome 菜单测试出现第二个 436×820 surface，原位弹出未通过验收。重建应补齐 XWM 和合成器的 popup 归属、定位和输入，再接 Android 单窗口关闭。
+
+当前源码对输出刷新率的 60 Hz 是初始化值，可由 Android 更新。会话 119 运行时性能日志有 600 ticks / 10 秒，说明当时 ASL 收到的调度节拍约为 60 Hz，即使会话配置显示 120 Hz。尚未把分频定位到 Android 实际回调或应用调度策略，不能判定为面板或系统硬限。1080p60 视频本身也无法证明超过 60 个不同视频帧。要验证 120 FPS，应使用持续动画和 FIFO，分别记录 Android 实际回调、Xwayland Present 与面板呈现。
+
+先前 CPU 数据为采样期间多个进程的合计，100% 是一个核心。Firefox 的 Firefox 进程合计 179.8%、Xwayland 10.2%、ASL 22.8%；Chrome 的浏览器进程合计约 115.2%、Xwayland 6.9%、ASL 18.8%。两者大头在浏览器进程，现有数据无法把视频解码、页面工作与图形线程分开。
+
+### Android 单窗口关闭与 120 Hz 对照（2026-11-30）
+
+Android 的普通应用会话通过 Alt+F4 请求关闭当前获得 Wayland 键盘焦点的顶层窗口。请求经 JNI 和合成器输入队列发送 xdg_toplevel.close，Xwayland 0005 负责转换到 ICCCM WM_DELETE_WINDOW。Android 返回键行为照旧。会话 122 在 Chrome 首帧后通过 Android input keycombination 57 134 发出关闭，立即回到 IDLE、无失败，早于 50 秒测试超时。此例验证单个 Chrome 窗口能关闭，多窗口互不影响仍需验证。
+
+平板 dumpsys display 报告物理与 render 120 Hz，SurfaceFlinger 对 ASL UID 10128 列出 gameDefaultOverride=60。用临时去掉 game 分类和 game_mode_config 的 APK 覆盖安装后，UID 和该记录保持不变。会话 121 的 vkmark FIFO 动画中 ASL 仍统计 600 ticks / 10 秒。本次对照不支持把单改清单当作修复，源码已恢复原声明。未修改任何系统设置。要确定因果，需要继续区分 Choreographer 到达次数、输入管道中合并、系统 UID override 实际生效状态。该轮 vkmark 在拿到完整应用分数之前结束，仅使用中途节拍日志。
+
+X11 菜单归属和锚点未完成，需要同时补上 XWM 的 transient / override-redirect 归属及 Android 合成器的弹出层。动态独立窗口缩放和浏览器内部解码与合成 CPU 归因也仍待测。
+
+会话 123 使用相同 Android 快捷键，Firefox 首帧后也在 35 秒超时前回到 IDLE，无失败。会话 122 的 Chrome 合成器日志确认仍收到 1704×1136 的 XR24 线性 DMA-BUF。会话 121 的完整 10 秒窗口有 600 ticks、600 scenes、600 次合成器呈现。
+
+### Choreographer 与合成器节拍对照
+
+合成器 10 秒统计增加 Choreographer 到 JNI 的调用次数、队列写入失败、读出和实际派发次数。会话 124 在小米平板以 vkmark XCB FIFO 持续动画，输出 1704×1136，应用报告 60 FPS（16.667 ms）。同一会话 dumpsys display 报告 renderFrameRate 120.00001。稳定采样每 10 秒都是回调 600、失败 0、读取 600、派发 600。可排除这次实验中 ASL 输入队列丢失或合并了一半回调。约 60 Hz 在 Android Choreographer 到达 ASL 时已存在，仍需区分 Android 对该 UID 的调度策略及其余可能原因。没有修改系统权限或设备刷新率设置。
+
+会话 125 通过 Android Ctrl+N 和连续两次 Alt+F4 对照 Chrome。第一次关闭后会话 READY，第二次后 IDLE，无错误。合成器收到第二张 1704×1136 线性 XR24 DMA-BUF，Chrome 保持 DRI3。会话 126 的 Firefox 未复现稳定的两窗口关闭序列。动态缩放及 X11 菜单归属和原位定位尚未验收。会话 127、128 尝试对同一 1080p60 文件做线程采样，未获得可核对的解码和合成分项，保留前次进程总量作为基线。
+
+### Independent X11 tasks
+
+The current migration supports two concurrent Android tasks with separate compositor processes and Xwayland displays :93 and :94. Both use the same Ubuntu installation and home directory. Xiaomi tablet validation opened Mousepad and xmessage, then closed xmessage while the Mousepad task remained. Native window caption sizing and popup placement are tracked separately.
+
+- 2026-12-02，ASL 的 VA H.264 输入适配在小米平板 Ubuntu 内通过 ARM64 编译和回归。用非零偏移的 BEGIN/END 分片验证 Annex B 拼接，越界分片被拒绝并保留当前组包状态，未完成的分片不会提交，完整帧按原 PTS 提交后清空组包状态。本轮提交接口使用测试替身，浏览器 VA 驱动和 SPS/PPS 重建仍待接入。
+
+- 2026-12-02，移植 DroidSpaces Media Decode 4524be7 的 Apache-2.0 H.264 SPS/PPS 重建及 RBSP 写入代码。平板 Ubuntu ARM64 严格编译通过，验证 854×480 High Profile 参数集的 Annex B/NAL 标头和容量不足返回。参数集目前使用 PPS ID 0，未重建自定义 scaling list，参考帧默认索引由调用侧提供；尚未接 VA 驱动，也没有用重建后的码流跑 MediaCodec。
+
+- 2026-12-02，VA H.264 组包器可在空访问单元中写入重建的 SPS/PPS，再追加 slice。平板 Ubuntu ARM64 严格编译及组包回归通过，验证 Annex B 顺序、PPS 容量不足时保持空组包状态，以及成功提交后可以复用缓冲。回归使用测试替身，尚未验证重建码流经 MediaCodec 解码。
+
+- 2026-12-02，小米平板用四对独立 MediaCodec 会话对照同一段 854×480 H.264 Main 视频，Android CCodec 确认实例化 c2.xring.avc.decoder。只替换 SPS/PPS 并保留原 slice 与输入 PTS。重建版每轮输出全部 125 帧，PTS 0–4.96 秒，逐个匹配输入；原流每轮输出 124 帧，缺 PTS 3.52 秒。共有 124 帧的可见 NV12 Y/UV 区域 SHA-256 逐帧一致。额外一帧没有原流硬解像素可供对照。复测脚本见 dependencies/runtime/codec/tests。浏览器 VA 驱动验收仍待完成。
+
+- 2026-12-02，MediaCodec 桥新增 VDEC_PEEK。调用方先取得已重排输出的 PTS，再选择对应的 capture DMA-BUF 接收同一帧；flush 与销毁清除暂存输出。小米平板用重建 SPS/PPS 的 854×480 样片测试，按 PTS 选两个 DMA-BUF 槽，125 帧的 PTS 与可见 NV12 SHA-256 全部匹配此前真机结果。已恢复正式 APK。本轮验证桥接协议，尚未通过 libva 驱动导出，也未验收 Firefox 和 Chrome。
+
+- 2026-12-02，新增 ASL H.264 libva 驱动和 DRM PRIME 2 导出。小米平板 Ubuntu ARM64 通过 libva 加载驱动，提交同一段 854×480 Main 样片的前 12 个编码包，经 vaSyncSurface 和 vaExportSurfaceHandle 导出 8 个 NV12 帧。按输入 PTS 对照此前玄戒解码结果，可见 Y/UV SHA-256 全部一致。测试用显式驱动发现夹具，默认 DRM/Wayland VADisplay 未建成，因此 Firefox/Chrome 未验收。当前驱动尚未覆盖 EOS 尾帧、全部 SPS/PPS 变体或完整 VA Image 接口。复测代码见 dependencies/runtime/codec/tests/va_h264_prime2.c。
+
+- 2026-12-02，ASL 正式独立窗口的 Wayland 会话确认原版 libva 2.23 在 DMA-BUF feedback 的 device ID 无法解析为 DRM 节点后，vaGetDisplayWl 返回 NULL，甚至未进入 LIBVA_DRIVER_NAME 的驱动选择。新增 dependencies/patches/libva/0001-wayland-explicit-asl-driver.patch，标准后端均不可用时仅为显式选择的 asl 驱动继续创建 Wayland VA 显示。小米平板用 Meson/Ninja 编译 2.23.0，正式入口日志确认 vaInitialize 成功、加载 __vaDriverInit_1_23 并显示 ASL MediaCodec H.264。测试按会话覆盖库路径，未替换系统库，已移除临时应用入口。浏览器解码与正式服务部署未验收。
+
+- 2026-12-02，正式 APK 集成 ARM64 MediaCodec JNI 服务、ASL VA H.264 驱动和带补丁的 libva-wayland 2.23.0。独立图形会话引用计数启停桥接，库仅在 ASL 会话内加载。小米平板上从正式应用入口调用真实 vaGetDisplayWl、vaInitialize、vaSyncSurface 和 vaExportSurfaceHandle，Android CCodec 创建 c2.xring.avc.decoder；导出的 8 帧可见 NV12 与参考逐帧一致。探针见 dependencies/runtime/codec/tests/va_h264_wayland.c。
+- 同一段本地 1080p60 H.264 MP4 启动 Firefox 和 Google Chrome。Firefox 日志确认播放、输出 765 帧以上，同时 vaapitest 报 failed to open renderDeviceFD，RDD 只广播 H264 SWDEC。Chrome 的 Ozone 与 VA 后端分别报告 drmGetDevices2 无设备和没有合适 render node，未观察到两款浏览器启动新的玄戒 AVC 解码器。Chrome 画面未验收。标准 Wayland VA 驱动可用，浏览器各自的 DRM 设备前置检查仍阻止硬解。临时测试入口已移除。
+
+- 2026-12-02，复查浏览器硬解共同前置条件。Android shell 看到 /dev/dri 下只有属主 system:system 的 DPU card0，sysfs 没有 render 节点。平板 ASL Ubuntu 普通应用身份实测 drmGetDevices2 返回 -EACCES，打开 renderD128 返回 ENOENT，打开 card0 返回 EACCES。/dev/mali0 可打开，但标准 DRM_IOCTL_VERSION 返回 EPERM，因此不能作为当前浏览器要求的 DRM render node 使用。复测源文件为 dependencies/runtime/codec/tests/drm_discovery.c。
+- 标准 Wayland VA-API 和 MediaCodec 桥的先前验收有效。两款原版浏览器仍在调用 ASL VA 驱动前要求可用的 DRM render node。在当前平板和普通应用权限下，未找到可供两款浏览器共同使用的原生节点。本轮未修改 APK 或系统权限，也未实施浏览器专用适配。
+
+### 无 DRM render node 的原版浏览器硬解评估
+
+- DroidDeck 的 Steam Remote Play 自带 V4L2 兼容入口，通过 MediaCodec 或 Steam 的 FFmpeg 解码，再向 Vulkan 导入 dma-heap 缓冲。可复用的是解码桥，Steam 入口无法用于两个浏览器。来源 https://github.com/Droid-Deck/DroidDeck/blob/main/README.md
+- DroidSpaces Media Decode 的当前驱动通过 V4L2 调用 Qualcomm 解码器，浏览器说明仍要求透传真实 DRM render node。来源 https://github.com/Re-s/droidspaces-media-decode/blob/master/README.en.md
+- Tensor G1 方案在 Mesa EGL 设备属性里报告 Kbase /dev/mali0，并把该 FD 当作 VA 显示载体。参考项目记录了 Firefox 路径，未提供 Chrome 通过同一路径的验收。Kbase FD 本身不实现标准 DRM 查询，本平板探针也确认其 DRM_IOCTL_VERSION 返回 EPERM。来源 https://github.com/SaicharanKandukuri/tensor-g1-proot-gpu/blob/tensor-g1/tensor-g1/media-codec/README.md
+- Chromium 上游默认 VA 路径通过 libdrm 枚举 render node，再调用 vaGetDisplayDRM。常规 render-node override 仍检查 drmGetVersion。平板已装 Chrome 二进制包含 hardware-video-device-path 与 render-node-override 字符串，上游前者可强制采用指定 FD，但依然要经过 DRM VA 显示初始化，且属于 Chrome 专用启动配置。Firefox 使用自己的设备探测和 vaapitest。来源 https://raw.githubusercontent.com/chromium/chromium/main/media/gpu/vaapi/vaapi_wrapper.cc 和 https://sources.debian.org/src/firefox-esr/153.7.0esr-1/widget/gtk/vaapitest/vaapitest.cpp
+- 在不改权限、保持两个原版浏览器、遵循标准 Linux 设备行为的条件下，没有找到符合要求的共同接入方案。本轮没有新装包或重复回放已明确卡在设备发现的样片。
+
+- Tensor G1 对照：小米平板临时 libva-drm 接受明确选择 asl 驱动时的真实 /dev/mali0 FD，未注册 DRM 节点。标准 libdrm 节点类型仍为 -1，临时库的 vaGetDisplayDRM 返回有效显示。相同 1080p60 H.264 视频中，Firefox 临时指定 MOZ_DRM_DEVICE 后仍记录 IsHardwareAccelerated=false。Chrome 临时使用原生 hardware-video-device-path 参数后成功加载 ASL VA 驱动，最初拒绝缺少分辨率上限的 H.264 profile。补齐通用 VA 分辨率能力并重编后，该错误消失，但没有新的 c2.xring.avc.decoder 实例，浏览器硬解未通过。临时 DRM 库及浏览器参数没有打进 APK。
+
+- 2026-12-03，Chrome 以临时 Mali FD 载体播放同一 1080p60 H.264 样片，libva trace 确认 H.264 配置创建及 NV12、16–4096 分辨率能力查询成功，随后 vaTerminate；播放期间没有 vaCreateContext 和 vaBeginPicture。媒体能力报告 supported=true、powerEfficient=false，前约 8 秒 481 帧计入统计、225 帧掉帧。临时启用 Linux GL 视频解码特性做对照，GPU 进程仍有 EGL_NOT_INITIALIZED 并退出，VA 调用仍停在能力探测，前约 8 秒 484 帧计入统计、252 帧掉帧。没有观察到新的 c2.xring.avc.decoder 实例。证据定位到 Chrome 播放管线选择前，尚未证明 EGL 失败是唯一原因。没有部署浏览器专用逻辑；临时入口已清理。
+ - 2026-12-03，保留会话 Mesa 路径后，换用 Chrome 临时 ANGLE Vulkan 与 Xwayland 对照使 Chrome 创建 VA 解码上下文并实际启动 c2.xring.avc.decoder。先修复 VA 表面拒绝标准 DECODER usage hint 的问题并复测。Chrome 现在能分配表面，但在任何 vaBeginPicture 之前对空闲表面执行 vaSyncSurface，驱动因表面仅在 BeginPicture 才绑定缓冲而返回 INVALID_SURFACE。尚无硬解画面通过。Wayland Vulkan 对照另有 Skia Vulkan surface 创建失败。
+
+- VA 表面现在在分配时拥有 DMA-BUF，空闲表面能提前同步与导出，提交时同一 DMA-BUF 注册给 MediaCodec。更新 APK 已安装。Chrome 临时 Xwayland/Vulkan 对照成功同步和导出空闲表面，启动玄戒组件，但跟踪没有 vaBeginPicture，播放仍未验证为硬解。该会话仍报告 DRI3 不可用。
+
+- 2026-12-03：VA trace 显示 Chrome GPU 进程在首个 vaRenderPicture 调用前崩溃。补入 VA BufferInfo 后，跟踪经过首帧提交；随后修复仍有待处理帧的表面复用，以及解码捕获槽与 VA 表面池数量不一致。新版 APK 已装机。临时 Tensor G1 FD 载体 + Chrome Xwayland/Vulkan 对照启动 c2.xring.avc.decoder，跟踪记录 975 条 vaEndPicture，页面约 7.92 秒时统计 481 帧、215 掉帧。已确认该对照经过持续 VA 提交，但尚未核验浏览器画面像素或 Firefox 硬解。临时入口已清理。
+
+- Chrome 同一 1080p60 样片做 Xwayland/Vulkan 玄戒与禁用硬解对照。回环 HTTP 页面按 requestVideoFrameCallback 读取 32×18 RGB，硬解会话与软件会话各得到 8 张不同画面，约 8 秒分别呈现 283 与 273 帧，VA trace 对照为 1199 与 0 条 vaEndPicture 记录。采样 PTS 差 0–50 ms，RGB MAE 为 4.14–16.87，恰好同 PTS 的 5 秒样本为 6.47。浏览器有持续变化的非黑画面，但该像素误差和 Android 实际显示输出仍未完全核验，不能据此确认颜色正确。Firefox 本轮未复测。
+
+- 2026-12-03：直接读取 1080p60 MP4 的 avcC，原始 PPS ID/SPS ID 均为 0，L0/L1 默认参考索引减一均为 0。按每帧引用数重发 PPS 的试验能编译并播放，但原始样片没有证据支持此前的默认值错误，因此撤回实验改动。Chrome RGB 差异仍需进一步隔离。
+- 小米平板从当前原版 Firefox 安装执行 gfxtest vaapi -d /dev/mali0，临时库选择 ASL 驱动，返回 VAAPI_SUPPORTED TRUE、VAAPI_HWCODECS 16。此结果证明 Firefox 自带探针接受该 VA 显示载体。完整 Firefox 会话仍需通过 EGL 设备发现把同一个 FD 路径传给探针，再验证实际硬解。正式 APK 和浏览器未改动。
+
+- 2026-12-03：Firefox 161 在小米平板用临时 Mesa EGL variant 报告 /dev/mali0 载体，正式浏览器二进制及沙箱设置未修改。gfxtest 返回路径后 vaapitest 识别 H.264 HWDEC，RDD 记录 IsHardwareAccelerated=true、VAAPI_VLD 和实际 VA-API DMA-BUF，Android CCodec 创建 c2.xring.avc.decoder。回环 HTTP 的同一 1080p60 文件用 requestVideoFrameCallback 记录不同且非黑的 RGB 帧，前三秒分别呈现 62、122、182 帧。临时 Mesa 变体和载体库未进入产品 APK。颜色精确对照与正式零参数入口仍未通过验收。
+
+- 2026-12-03：Firefox 1080p60 同一文件用临时硬解、软件解码配置和相同 32×18 浏览器像素读取路径做逐 PTS 对照。日志分别确认 IsHardwareAccelerated=true/false。1–6 秒采集硬解 18 个样本、软件 124 个样本，其中 9 个 PTS 完全相同。匹配样本 RGB MAE 中位数 3.16/255，范围 0.66–5.54/255。逐帧 Canvas 采集增加额外负载，采样数不可与无采集呈现帧率直接比较。结果支持两条路径呈现同一内容，仍需原始 NV12 或 Android 上屏对照才能归因剩余颜色差异。
+
+- Firefox 同 PTS RGB 差异进一步核查：9 组中 3 组 MAE 约 0.66–0.68/255，且三通道均值差约 0–0.17；其余差异集中在不同的行，峰值行 MAE 约 11.56–18.45/255，没有固定色偏或固定位置横带的证据。与 ±100 ms 内邻帧对照，6 组仍在同 PTS 最接近，另 3 组用约 +33 ms 的软件邻帧只能部分降低差异。MediaCodec 对该片报告 1920×1088、stride 1920、rows 1088、半平面。实际 Firefox VA trace 显示先导出 DMA-BUF、再成功同步，不能仅凭画面采样判定导出顺序导致旧帧。仍需可见区域的原始 Y/UV 对照来区分解码与呈现。
+
+- 2026-12-03：平板用临时解包的 Ubuntu FFmpeg 8.0.1 生成同一 1920×1080、60 FPS、H.264 样片的前 360 帧软件 NV12 SHA-256。经原始 SPS/PPS 及按实际 VA 1088 编码高度重建 SPS/PPS 两种方式送玄戒，分别输出完整 360 帧。按 PTS 对齐并按 1088 行存储布局提取 1080 行 Y 和 540 行 UV，三组可见像素哈希逐帧完全一致。样片 FFprobe 的色彩空间、原色、传递和范围均未声明。该结果排除这段样片直接解码和参数集重建本身造成 RGB 差异，浏览器表面复用与后续采样、合成和 Android 上屏仍需对照。
+
+- 2026-12-03：在小米平板用 Android screencap 对照同一 1080p60 视频的实际窗口输出。Chrome 会话 2201 与 Firefox 会话 2203 均有新的 c2.xring.avc.decoder 实例及持续 VA 提交。两张 Chrome 截图显示彩条、棋盘和斜线位置随播放变化，视频为完整 16:9，无明显裁切。Firefox 截图也显示变化的彩条，但首次启动欢迎层覆盖部分内容，仍需无遮挡复测。诊断依赖临时会话参数与库，未进入正式默认入口。截图在 previous-validation/browser-hardware-decode。
+
+- 2026-12-03：Firefox 隔离测试配置以 Mozilla 的 termsofuse.bypassNotification 测试选项消除首次启动测试遮挡。Android screencap 截到两张无遮挡的同一 1080p60 视频画面，彩条、棋盘和斜线随播放变化，视频区域完整 16:9。同会话 Firefox 日志确认 IsHardwareAccelerated=true 及 VA DMA-BUF，Android 创建 c2.xring.avc.decoder。截图 firefox-clear-1.png、firefox-clear-2.png。临时 EGL 和 libva 载体依旧未进入正式包。
+
+- 2026-12-03：VA 表面释放更新，已同步的表面在上下文仍存活时可销毁，客户端和 Android 服务都解除捕获槽的 FD 引用，下一次绑定可复用槽。仍待输出或正在提交的 surface 保留 busy 语义。更新 APK 上机，真实 Wayland VA 回归校验已同步表面销毁后重新分配与同步，前 8 帧 PRIME2 NV12 保持逐帧一致。
+
+- 2026-12-03：表面回收新版 APK 安装后复测正式 ASL 图形入口，不加载临时 Mali FD 库、不指定硬解设备或图形后端。会话 2212 的 Firefox 仍报 vaapitest failed to open renderDeviceFD，播放 IsHardwareAccelerated=false。会话 2214 的 Chrome 仍报 drmGetDevices2() has not found any devices，播放能力 powerEfficient=false，约 7.95 秒时统计 483 帧、309 掉帧。两条正式会话均未出现新玄戒 AVC 实例。临时测试入口已删除。
+
+- 2026-12-03：复核平板可用于正式设备发现的接口。/dev/dri 与 /sys/class/drm 仍只有显示控制器 card0，ASL UID 访问 /dev/dri、/dev/fuse、/dev/kvm 均 EACCES；/dev/cuse 及 /dev/video* 不存在。/dev/mali0 可访问，但先前探针已证明 libdrm 无法将其识别为 DRM 节点。ASL Venus 的 VTEST_SOCKET_NAME 是用户态 Vulkan 转发入口，不会提供内核 DRM render node。当前没有发现能让两款原版浏览器通过标准设备发现调用既有 MediaCodec 服务的设备接口。
+
+### 可选玄戒 H.264 兼容模式
+
+在 ASL「设置 → 图形渲染」打开「玄戒视频硬解兼容模式」，关闭并重新打开 Linux 应用。默认关闭。自动模式选到 Manet 或显式选 Manet 时，会话从应用资产加载 VA 驱动、兼容 libva 和 EGL。EGL 仅在该模式向用户态报告 Mali VA 载体，系统设备和权限保持原样。Mesa 26.3.1 和 libva 2.23.0 补丁见 0011-egl-opt-in-mali-video-carrier.patch 与 0002-drm-opt-in-mali-video-carrier.patch。
+
+Firefox 161 无需额外硬解启动参数。Chrome 通过已有的应用启动参数配置显式选择设备和 Xwayland/Vulkan 路径。真机验证的硬解与图形参数如下，Chrome 的沙箱兼容按已有配置单独处理。
+
+```
+--hardware-video-device-path=/dev/mali0 --enable-features=AcceleratedVideoDecodeLinuxGL,VaapiIgnoreDriverChecks,Vulkan,DefaultANGLEVulkan,VulkanFromANGLE --ignore-gpu-blocklist --use-gl=angle --use-angle=vulkan --ozone-platform=x11
+```
+
+- 2026-12-03：安装包确认初始状态关闭。开启后用现有启动参数存储、正式图形入口播放同一 1920×1080 60 FPS 样片。Chrome 创建 VaapiVideoDecoder，Firefox 报 IsHardwareAccelerated=true，两次各有一条新的 c2.xring.avc.decoder 实例。两款浏览器各有两张 Android 上屏取样，彩条、棋盘和斜线随时间变化，画面完整。截图见 previous-validation/browser-hardware-decode/compat-*。进一步限定 libva 载体分支后再次装机，两个浏览器重新创建玄戒解码器。测试条目与启动参数已清理，平板开关恢复关闭。
+
+### 2026-12-03 · 玄戒 H.264 长跑与 Xwayland DRI3 修复
+
+小米平板原有刷新率和窗口条件，同一 1920×1080 60 FPS H.264 文件循环播放，分别预热约 7 秒后测约 60 秒。Chrome 走 Xwayland/Vulkan，网页视口 1364×669 CSS px；Firefox 走 Wayland，网页视口 1226×645 CSS px。同一浏览器的硬解与软件对照保持同一视口。Chrome 修复后的 Android 合成器日志确认外层缓冲为 3408×2030。玄戒硬解组各确认 Android 创建 c2.xring.avc.decoder，关闭组没有新增对应实例。
+
+呈现 FPS 取浏览器 requestVideoFrameCallback 的 presentedFrames 差分，最低 5 秒按采样窗口计算。它不是 Android 面板的独立扫描输出计数。掉帧取 getVideoPlaybackQuality。CPU 是每组 14 个 top 稳态样本的平均值，单核满载为 100%。浏览器列含子进程，ASL 列为独立窗口进程，玄戒服务列含该系统服务的后台开销。
+
+| 配置 | 计量秒数 | 呈现 FPS | 最低 5 秒 FPS | 掉帧 / 总帧 | 浏览器 CPU | Xwayland CPU | ASL CPU | 玄戒服务 CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Chrome 硬解，修复前 | 59 | 36.25 | 33.80 | 1689 / 3533 | 111.6% | 44.4% | 44.3% | 22.6% |
+| Chrome 软件，修复前 | 59 | 38.07 | 36.42 | 1679 / 3531 | 133.1% | 44.4% | 25.1% | 11.9% |
+| Chrome 硬解，修复后 | 59 | 59.86 | 59.20 | 0 / 3532 | 46.8% | 1.9% | 71.4% | 24.9% |
+| Chrome 软件，修复后 | 59 | 59.93 | 59.59 | 0 / 3535 | 100.5% | 1.6% | 24.6% | 12.7% |
+| Firefox 硬解 | 58 | 48.50（计数不连续） | 0 | 2981 / 2994 | 48.2% | 0% | 58.9% | 24.7% |
+| Firefox 软件 | 58 | 60.12 | 59.76 | 12 / 3481 | 113.6% | 0% | 29.6% | 17.6% |
+
+- Chrome 共因是 Xwayland 的 -shm 会话跳过了 linux-dmabuf 全局对象注册，已有线性 DRI3 路径因此无法启动。补丁 dependencies/xwayland/patches/0008-bind-dmabuf-for-linear-dri3.patch 让无 Glamor 的线性 DRI3 会话也绑定 linux-dmabuf v3。ARM64 Xwayland 已重编、更新 APK 资产校验和并装机。xdpyinfo 从仅有 Present 变为 DRI3 与 Present 同时可用，合成器确认 XR24 线性 DMA-BUF 进入 GPU swapchain。硬解和软件解码的帧率均恢复，Xwayland CPU 从 44.4% 降至约 2%。硬解进一步降低浏览器进程 CPU，但部分开销移到 ASL 和玄戒服务，几项合计未比修复后的软件解码更低。
+- Firefox 硬解会出现数秒没有新呈现回调，随后 presentedFrames 计数跳增，且掉帧计数很高，48.50 不能作为流畅度通过的依据。Firefox 软件解码更稳定。Xwayland 修复适用于 Chrome 测试路径，Firefox 原生 Wayland 硬解长播仍待处理。
+- 已清理临时测试入口，平板兼容模式恢复关闭。系统权限以及浏览器产品规则未修改。
+
+### 2026-12-03 · Firefox Wayland 硬解停顿定位与 Chrome 复测
+
+同一台小米平板、同一 1920×1080 60 FPS H.264 样片循环播放。Firefox 使用原生 Wayland，Chrome 使用已修复的 Xwayland DRI3。系统日志确认两组均创建了玄戒 `c2.xring.avc.decoder`。预热后统计如下，CPU 按进程树或对应服务取样，100% 为单核满载。
+
+| 配置 | 计量秒数 | 网页呈现 FPS | 最低 5 秒 | 网页掉帧 / 总帧 | 浏览器 CPU | Xwayland CPU | ASL 窗口 CPU | 玄戒服务 CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Firefox 硬解 | 58 | 42.90（计数不连续） | 0（回调停报） | 2886 / 2896 | 22.6% | 0% | 65.8% | 23.7% |
+| Chrome 硬解 | 59 | 59.86 | 59.40 | 0 / 3533 | 42.1% | 1.7% | 75.9% | 23.9% |
+
+- Firefox 38 秒诊断中记录 1899 个 VA-API 出帧 PTS，出帧日志间隔 P95 23.93 ms，最大 70.53 ms。libva 跟踪记录 1897 次成功同步，未见同步失败。主 Wayland Surface 有 2390 次提交，提交间隔 P95 32.02 ms，最大 79.82 ms。合成器确认 AR24 线性 DMA-BUF 导入并拷入 swapchain，未见导入错误。Wayland 提交属于客户端侧事件，不能替代呈现反馈。
+- 独立长跑中，Firefox 的网页回调连续约四秒维持同一个计数，随后 presentedFrames 跳增。Android 截取的六张画面中，独立视频区域的像素均不同，并可见测试图案变化。采样间隔约五秒，仍无法判定两次取样之间是否存在重复帧或短时冻结。42.90 FPS、最低 5 秒及网页掉帧数据保留供诊断，不能当成 Android 实际上屏指标。
+- 目前定位到网页统计停报期间解码和 Wayland 提交仍在推进。真实视频帧与 Android 呈现之间尚缺逐帧关联，无法据此将剩余性能问题归因于 VA 同步或 swapchain，未修改生产代码。Chrome 本轮继续维持约 60 FPS，ASL 窗口进程仍有明显 CPU 开销。
+- 两轮使用独立测试入口，结束后已关闭硬解兼容模式。
+
+
+### 2026-12-03 · Firefox 真机画面冻结与 Wayland 缓冲对齐
+
+使用同一段自带时间码的 1080p60 H.264 样片。玄戒兼容模式开启，Firefox 走原生 Wayland，Android 日志确认创建 `c2.xring.avc.decoder`，ASL 导入 3065×1825 AR24 线性 DMA-BUF。录屏设置为 720×480，仅用于识别是否重复显示同一源帧。录屏开始时的欢迎浮层遮挡区间已排除。
+
+- 58 秒 Android 录像中，无遮挡的运动图案与源视频匹配，最长一段连续 499 个录制样本指向同一源帧，从 40.593 秒持续到 50.453 秒，共 9.860 秒。对应 Firefox 主 Surface 两次 `wl_surface.attach` 相隔 9860.53 ms，同期持续有 `commit`，整段记录中的 commit 最大间隔 78.48 ms。只有 attach 和 damage 记录对应新内容提交，单独统计 commit 会高估画面更新。
+- 停止录屏后，16 次独立 Android 截图里前 14 次的视频区域像素校验完全一致，首尾相隔 11.96 秒。其后两张更新为另一组像素。无录屏的 Wayland 日志也出现最长约 18.53 秒的 attach 间隔。冻结可以在无录屏条件下复现。
+- 画面冻结已定位到 Firefox 侧缺少新的 Wayland 缓冲提交。上一轮单独诊断显示 VA-API 出帧和同步可持续推进。尚需同一轮追踪解码表面、WebRender 接帧和 EGL 缓冲交接，确定新缓冲停止提交的根因。本轮未修改生产代码，录制采样率也不用于报告面板 FPS。Chrome 保留前一轮回归记录，硬解兼容开关已恢复关闭。
+
+
+### 2026-12-03 · 同一次 Firefox 冻结的解码、纹理与缓冲跟踪
+
+同一 1080p60 样片，在平板 Firefox 原生 Wayland 会话同时记录 libva、Firefox DMA-BUF 和 Wayland 协议。主窗口两次新缓冲提交相隔 9186.14 ms。该区间内有 433 条 VA-API 出帧记录、433 次视频表面序列化和 433 次 Firefox Compositor 导入记录，以及 466 次主 Surface commit。采样最完整的 VA 线程文件记录 462 次成功同步和 463 次成功导出。
+
+Firefox 的 Renderer 在停顿起点释放上一次的纹理，约 9.18 秒后才为下一次绘制创建 NV12 的两个 EGL 纹理，两平面均导入成功，并随即 attach 新窗口缓冲。同期 Android 合成器日志显示，主 Surface 的旧缓冲在被替换后约 0–1 ms 即由服务端发出 release。客户端调试日志中的 release 成批出现，不能用客户端打印时刻反推服务端延迟。
+
+排查范围已缩到 Firefox Compositor 收到解码表面之后、Renderer 开始绑定纹理之前的调度与队列。现有日志无法判定是渲染任务未及时入队、Renderer 等待任务或同步，还是 Mesa/EGL 调用长时间阻塞。没有据此更改缓冲释放策略或生产代码。测试窗口已关闭，玄戒兼容模式已恢复关闭。
+
+
+### 2026-12-03 · Firefox 呈现对照与外部 Mesa 参考
+
+小米平板在两个临时入口分别运行同一 1080p60 样片。Firefox 固定 60 Hz 帧时钟组录得 3138 次 VA-API 出帧，主 Surface 最长 attach 间隔 11.82 秒。Mesa `ZINK_DEBUG=flushsync` 组录得 2762 次 VA-API 出帧，最长 attach 间隔 10.04 秒。两项对照均未消除停顿，未进入生产配置。测试后移除了临时设置并关闭玄戒兼容开关。
+
+[mesa-for-android-container 讨论 #132](https://github.com/lfdevs/mesa-for-android-container/discussions/132) 提供基于 zenithblue-oss 的实验性 PanVK/kbase 和 Zink 构建，可作为与 ASL 当前 Mali 图形栈的独立对照。讨论未提供 Firefox Wayland 硬解停顿的修复。关联的 [Termux:VA](https://github.com/lfdevs/termux-va) 提供标准 VA 驱动 ABI 和 MediaCodec 桥，可用于隔离对比解码端，尚未在该平板验证。
+
+
+### Android 宿主编解码器探测
+
+设置和会话启动现在使用 MediaCodecList 查询常规硬件视频组件，按 MIME 与编解码方向区分，并过滤别名。Manet 兼容模式要求宿主报告 AVC 硬件解码能力。当前 VA 前端仍只发布 H.264 解码；编码及其他格式尚待接入。Debug APK 构建通过并覆盖安装到小米平板。本次未复测 Firefox 冻结。
+
+### 玄戒 AVC 编码宿主回环
+
+平板 Ubuntu 安装 FFmpeg 8.0.1。正式 ASL 图形会话内，FFmpeg 生成 320×240、30 fps 的 testsrc2 NV12 图案，通过 VENC_CONFIG 和 VENC_FRAME 提交 30 帧。Android 日志确认创建 c2.xring.avc.encoder。FFmpeg 解码生成的 H.264 码流，得到完整 30 帧，原始和解码 NV12 全字节平均绝对误差为 0.140/255。本项覆盖宿主编码协议，尚未覆盖 FFmpeg h264_vaapi 编码入口、玄戒硬解或 Firefox 冻结。测试后关闭兼容模式。
+
+### FFmpeg 通用 VA-API 解码性能
+
+小米平板，Ubuntu FFmpeg 8.0.1，显式 VA 载体 /dev/mali0，同一 1080p60 H.264 文件 1200 帧，null 输出。玄戒硬解日志确认创建 c2.xring.avc.decoder，FFmpeg 用时 2.074 秒，579 帧/秒，进程 CPU 0.474 核秒，峰值 RSS 101444 KiB。软件解码 0.459 秒，约 2614 帧/秒，CPU 3.232 核秒，峰值 RSS 147260 KiB。吞吐仅覆盖 FFmpeg 交付帧到 null，不含逐帧像素同步、显示及 Android 服务资源。独立 hwdownload 到 NV12 测试输出 0 帧，错误 -22，未通过像素验收。Chrome 客户端对照 46 秒，59.85 FPS，最低 5 秒 59.20 FPS，0/2754 掉帧，浏览器、Xwayland、ASL 窗口、玄戒服务 CPU 分别为 43.2%、1.9%、73.2%、25.1%。第二个桌面测试入口复用了 Chrome，已剔除该组数据。
+
+### VA-API NV12 读回与 VLC 对照
+
+ARM64 驱动新增 NV12 图像格式枚举、创建、同步读取和销毁，按两个平面的真实偏移和步长复制。驱动实例同步保护并发提交与读回。新版 APK 在平板完成安装。FFmpeg 8.0.1 对同一 1080p60 样片执行 hwdownload,format=nv12，1200 帧的 framemd5 与软件解码转 NV12 全部一致。独立吞吐测试：硬解加读回耗时 11.161 秒，107.5 FPS，客户端 CPU 20.4%，峰值 RSS 111.9 MiB；软解转 NV12 耗时 0.517 秒，2321 FPS，客户端 CPU 675.6%，峰值 RSS 174.4 MiB。CPU 以单核为 100%，不含 Android 服务，未计入显示和哈希计算。VLC 3.0.23 实际进入 glconv_vaapi_x11，在 vaDeriveImage 返回未实现后退出硬解路径。VLC 硬解显示尚未通过。
+
+### VLC 派生图像与 PRIME 句柄验证
+
+新版 ARM64 驱动实现 NV12 派生图像、PRIME 句柄获取与释放，并统一 AVC 捕获缓冲的存储高度对齐，兼容 1080 行可见表面和 1088 行编码上下文。小米平板上 VLC 3.0.23 实际选择 ASL VA-API，Android 确认启动玄戒 AVC 解码器，VA trace 确认 vaDeriveImage 和 vaAcquireBufferHandle 成功。约 17 秒时 VLC 自报 515 帧显示、488 帧丢失。Android 录像视频区域保持黑色，VLC 自报计数无法用于认定实际上屏。录屏期间示例进程样本为 VLC CPU 9–18.5%、RSS 163 MiB，ASL 窗口 CPU 63–92.5%、RSS 340 MiB，玄戒服务 CPU 22–44.4%、RSS 16 MiB。FFmpeg 的 1200 帧 NV12 硬解读回与同一软解参考的 framemd5 完全一致。已退出测试入口并关闭兼容模式。
+
+### VLC 黑屏与 mpv Wayland 真机对照
+
+VLC 3.0.23 的 Wayland 插件使用旧版 xdg_shell，ASL 发布稳定版 xdg_wm_base。VLC 的 X11 软件解码加 xcb_x11 与 VA-API 硬解加 EGL 均打开输出模块，但 Android 录像中心视频区域保持黑色。mpv 使用稳定 Wayland、同一 VA 驱动及 Mali 设备，日志确认 VA-API NV12，8 秒 Android 录像捕获 357 个样本，视频区域持续有图像。录像采样不作为精确面板帧率。VLC X11 窗口到 Android 呈现仍待修复。
+
+### XCB MIT-SHM 探测兼容
+
+独立 XCB 探针向 Xwayland 子窗口发送小帧和 1920×1090 PutImage，请求均成功，GetImage 读回洋红。VLC 软件输出的 XCB 连接错误为 2（扩展缺失），其 MIT-SHM 版本查询使缺少该扩展的连接失效。通用 X11 运行时兼容层先查询扩展是否存在，让客户端回落至普通 PutImage。新版已构建安装。VLC 1080p60 软解通过 Android 录屏确认画面持续更新，录屏约 6.97 秒捕获 439 个合成样本。玄戒硬解路径仍需独立验证视频合成。录屏样本不等同于源视频帧数或掉帧统计。
+
+### VLC 硬解迟帧与黑屏对照
+
+玄戒硬解基线的 libva 日志记录 1200 次成功 vaEndPicture、2 次成功 vaDeriveImage 和 1 次成功 vaAcquireBufferHandle。vaEndPicture 表示提交，无法当作完成出帧。VLC 同时选用 glconv_vaapi_x11，Mesa 报取不到 DRI3 设备，录屏仍黑。仅为对照关闭 VLC 迟帧丢弃，迟帧警告从 350 次变为零，录像视频区仍黑。该实验未直接捕获每个 EGLImage 导入及 X11 Present 完成事件，尚无证据支持更改通用同步或呈现策略。测试后恢复关闭硬解兼容模式。
+
+### VLC EGL 与 Present 进程探针
+
+原有 DRI3 设备警告仍出现。同一 VLC 玄戒会话中，libva 记录 1200 次 EndPicture 提交，未捕获应用侧 SyncSurface。EGL 探针捕获启动时两个 DMA-BUF 平面导入成功，此后记录 417 次交换调用及成功返回。通过 xcb_poll_for_special_event 未捕获 Present 完成，当前探针未覆盖其他事件读取路径，也未证明交换内容包含视频。没有据此修改通用呈现策略。临时入口已清理，兼容模式恢复关闭。
+
+### VLC 硬解交换前像素探针
+
+同一 1080p60 样片，硬解下在 eglSwapBuffers 前同步读取 EGL surface 中央 3×3 采样点。307 次交换前样本的 RGB 最大值均为 77，未在这些采样点观测到片源亮色图案。两次初始 DMA-BUF 图像导入成功，307 次交换均返回成功。XCB 特殊事件轮询和等待均未捕获 Present Complete。采样仅保存最大值，不能证明完整帧一致，glReadPixels 也会改变 GPU 时序。测试完成后关闭硬解兼容模式。
+
+### PRIME2 默认分层与 VLC 首帧
+
+VLC 的 flags=0 导出原先返回一层两平面的 NV12，VLC 的逐帧 EGL 转换器会在导入前拒绝多平面层。通用 VA 驱动现默认导出分别可导入的 R8 与 GR88 层，显式 COMPOSED_LAYERS 仍返回 NV12。单独修改分层后的首批 VLC 实际视频导入与 mpv 一致，线性 Y/UV 尺寸为 1920×1080、960×540，字节步长均为 1920，偏移为 0、2088960。VLC 探针捕获纹理绑定，交换前视频采样出现亮色。未插桩 Android 录像中，VLC 硬解视频区域仍为黑色，mpv 同片源可见。VLC 软解可见结论沿用此前记录。本轮未得到可靠的 VLC 硬解实际帧率或掉帧率，兼容模式已关闭。
+
+### VLC X11 硬解实际呈现恢复
+
+动态探针截获 EGL 平台视频窗口。交换前可读到亮色，交换后从该 X11 drawable 读取的 160 个样本为黑，Android 同轮录像也黑。未捕获匹配的 PutImage 或 Present 完成。Mesa Zink 在无 DRM render node 的 Xwayland 下启用 LIBGL_KOPPER_DRI2 后恢复实际呈现。通用设置随 Manet 硬解兼容会话启用。新版编译安装后用同一 1080p60 视频复测，软解 Android 录像 7.966 秒记录 479 次明显视频区像素变化，约 60.1 次/秒，VLC 日志零迟帧警告。玄戒硬解 Android 录像 8.112 秒记录 273 次明显变化，约 33.7 次/秒，VLC 日志记录 362 次迟帧警告。像素变化为录屏估计，迟帧警告为播放日志计数，未换算成精确掉帧率。硬解上屏通过，60 FPS 目标仍未通过。
+
+### VLC 硬解呈现吞吐与 CPU 对照
+
+同一 1080p60 样片的 Android 录像像素变化估计：软解 60.16 次/秒，默认硬解 32.43，关闭 VLC 迟帧丢弃 36.59，Mesa vblank_mode=0 诊断 31.44。默认组 VA trace 1190 次 EndPicture、602 次 ExportSurfaceHandle，未捕获应用显式 SyncSurface，不能将提交计作玄戒输出或 GPU 完成。默认硬解 VLC 迟帧警告 365 条，关闭迟帧警告为零但视频更新仍不达标，无交换节拍组 370 条。CPU 单核 100%：软解 VLC 97.5%、Xwayland 53.5%、ASL 窗口 31.0%；默认硬解 17.5%、12.2%、65.3%；玄戒系统服务默认硬解 32.8%，软解采样仍有后台服务占用，不能直接归于 VLC。未改生产配置。测试后关闭兼容模式。
+
+### VLC 表面 token 对齐和同步导出对照
+
+临时驱动按 token 关联同一 1080p60 视频中 VA 提交、收到解码结果和表面导出。原路径提交 1200、收到结果 1188、导出 629，其中 585 次导出时尚未收到对应结果。577 个可关联的待完成表面从导出请求到收到结果中位数 34.56 ms，P95 71.78 ms。同步导出组提交与收到结果均为 1200，仅导出 619，575 个待完成表面在导出处等待中位数 1.93 ms，P95 11.84 ms。两组提交到 VA 收到结果的中位数分别约 331、333 ms，包含调用方收取和排队，不能视为 MediaCodec 本身延迟。Android 录像像素更新分别 31.84、29.67 次/秒，VLC 迟帧警告分别 567、581。平均 CPU 原路径 VLC 17.2%、Xwayland 12.8%、ASL 67.8%、玄戒服务 34.7%；同步组分别 17.0%、11.2%、68.0%、28.7%。未取得同一 token 的 Zink 与 Android 呈现事件，未合入同步导出，测试后关闭兼容模式。
+
+### VLC 解码桥输入队列优化
+
+诊断 APK 在 MediaCodec 同步 API 返回输出缓冲时记录 token 与单调时钟。1181 帧配对，VA 提交到成功取出 MediaCodec 输出中位数 306.98 ms、P95 461.12 ms，取出后到 VA 收帧中位数 2.21 ms、P95 9.34 ms。有 596 个已取出输出的 token 没有 VLC 导出记录。时间戳测的是同步取出时刻，包含应用轮询等待。EGL 交换和 Android 合成统计仅同会话对照，未携带同一个 token。
+
+正常 VDEC_SUBMIT 输入槽轮询从最长等待 20 ms 改成即时返回。槽满时复用现有重试协议，让 VA 客户端先收输出再重试。排空和旧协议保留原行为。无额外诊断日志的正式 APK 真机播放同一 1080p60 文件，Android 录像 8.943 秒中视频区 529 次明显变化（59.15 次/秒），合成器先后两个 10 秒窗口为 59.9、60.8 FPS。VLC 迟帧警告 32 条，未换算为精确掉帧。单核满载 100%，VLC 24.8%、Xwayland 22.1%、ASL 窗口 68.6%、玄戒服务 33.1%。测试后关闭兼容模式。
+
+### VLC 长跑、画面断层与解码回归
+
+小米平板新版，VLC 循环播放同一 1080p60 H.264 样片。64.98 秒 Android 录像有 3755 次明显视频区变化，平均 57.79 次/秒，滚动最低 5 秒 55.6 次/秒。宿主 10 秒窗口为 58.4–61.0 FPS。14 个稳态 CPU 样本平均为 VLC 24.7%、Xwayland 18.2%、ASL 窗口 69.3%、玄戒系统服务 32.5%，单核满载为 100%。录像轮 VLC 记录 145 条迟帧警告。独立 65 秒 VLC RC 采样中显示/丢帧快照先后为 836/28、297/12、870/41、275/8、857/41、287/10。片源循环时计数回落，快照不能相加作为全程精确掉帧。
+
+用户截图时间码约 18.63 秒。与源片第 1118 帧对照，源片斜线连续，截图的右侧斜线出现错位。录像分区域运动匹配存在多解，未据此统计出现率。截图异常已确认，生成环节和面板扫描行为尚未确定。
+
+FFmpeg 硬解读回 NV12 的 1200 帧 framemd5 与软件参考文件完全一致。Firefox 原生 Wayland 仍复现旧冻结，最长主 Surface 新缓冲间隔约 5.42 秒，Android 录像有连续约 4.42 秒视频区域像素完全一致。此次未修改生产代码，测试窗和兼容模式已关闭。
+
+### Firefox 视频冻结与窗口动画对照
+
+同一 1080p60 片源及玄戒硬解，在原生 Wayland 页面右上角加入独立 requestAnimationFrame 动画。Android 录像中，最长一段视频区域哈希不变约 2.35 秒，同期动画区域出现 185 个不同哈希。该组录得 1735 条 VA 解码帧日志，Firefox 持续提交窗口缓冲。窗口仍可重绘时视频可单独冻结。随后用同一版本 Firefox 切到 Xwayland，确认 VA 硬解（1372 条解码帧日志），仍观察到约 3.95 秒的视频区域像素停顿，并截图捕获视频内容异常。两组窗口视口不同，未用于性能排名。冻结在两条窗口路径均复现，目前集中排查 Firefox 的硬解视频帧交付、复用与合成，尚未定位可验证的通用修复。本轮暂停 scrcpy 对照，退出临时窗口并关闭兼容模式。
+
+### Firefox VideoSink 迟帧定位
+
+按解码线程 PTS、VA 表面 ID、DMA-BUF UID 和 Renderer 纹理绑定记录关联。同一次 4.318 秒 Renderer 视频纹理更新间隔，214 个解码表面进入 Compositor，期间只有 3 个 DMA-BUF UID 轮转，VideoSink 记录 213 次主动丢弃。区间起点帧 PTS 15.816666 秒，媒体时钟 18.645549 秒，相差约 2.83 秒。诊断组 VA 输出约 51.69 FPS，连续输出中位间隔 19.61 ms，VideoSink 丢弃 1283 帧。播放速率设为 0.75 的同片源对照，网页呈现计数持续推进且显著减少掉帧。减速仅作为诊断，未进入生产。当前定位至 VideoSink 按时钟丢弃迟到解码帧，仍需拆分单帧解码、VA 包处理与同步中的耗时，未确定通用吞吐修复。
+
+### Firefox 硬解分段计时
+
+同一 1080p60 片源、平板 Firefox 原速播放。诊断中位数/P95（毫秒）：MediaCodec dequeue 15.234/19.252，输出到 NV12 DMA-BUF 捕获槽复制 0.645/1.413，VA BeginPicture 0.037/0.074，RenderPicture 单次 0.078/0.163，EndPicture 0.895/1.561，SyncSurface 0.071/0.168，ExportSurfaceHandle 0.020/0.024。阶段统计来自各自调用样本，不应直接相加。dequeue 包含等待就绪和线程调度，不能等同于 GPU/VPU 硬件执行时长。移除低延迟配置组的隔离对照仍冻结，Android 23.93 秒录屏中视频区仅有 9 次明显变化，最低 5 秒为零。对照未合入，正式 APK 和关闭兼容开关已恢复。
+
+### Firefox 与 VLC 的 Codec2 同帧队列对照
+
+小米平板同一 1080p60 片源，按播放器 PID 与 MediaCodec presentationTimeUs token 关联 Android video trace 的 CCodecBufferChannel::queue、onWorkDone 和 native dequeue。Firefox 入队到 Codec2 完成中位数/P95 为 12.122/13.494 ms，完成到取帧为 3.327/7.927 ms。740/740 对连续帧在上一帧取出后才入队下一帧，间隔中位数 4.122 ms。VLC 入队到完成为 21.913/38.964 ms，完成到取帧为 268.523/338.939 ms。968 对连续帧均在上一帧取出前已入队下一帧，显示两款客户端采用不同的在途帧深度。Codec2 完成是框架事件而非硬件内部执行时间。Firefox 当前路径无法让尚未提交的码流提前入队。原始 Firefox 冻结录像与无录屏对照在此文档的 VLC 输入队列优化之前已记录。诊断 APK 已恢复，未合入新的队列或浏览器专用配置。
+
+### Firefox 与 VLC 单线程解码管线对照
+
+Mozilla FFmpeg 硬解初始化将 thread_count 设置为 1。其每帧 VA-API 图像交付在导出 PRIME2 后调用 vaSyncSurface，再构造视频图像。VLC 同片源强制 avcodec-threads=1 仍可重叠提交，Codec2 trace 732 对连续帧全部在上一帧取出前已入队。单线程、六线程 Android 录像明确视频更新率分别 57.73、58.69 次/秒，迟帧警告 30、22 条。线程数本身不能解释 Firefox 的串行，差异在各客户端是否在交付当前帧前同步等待。VA-API 允许多个表面在途，但无法代替客户端提交下一包。FFmpeg 1200 帧 NV12 硬解读回校验与软件参考完全一致。未合入兼容补丁，Firefox 原速长跑修复尚未验收。测试后关闭兼容模式。
+
+### VA 取帧桥接合并与回归
+
+VA 驱动将当前上下文的待完成 token 与捕获槽对应表放入一次 RECEIVE_PENDING 请求。宿主按输出 token 选择槽并复制后回包，合并旧 PEEK 和 RECEIVE 的两次往返，保留旧接口。新版构建安装到小米平板。FFmpeg 1200 帧硬解 NV12 framemd5 与软件参考完全一致。VLC 硬解录像 8.98 秒记录 525 次明显像素变化，58.47 次/秒，有 24 条迟帧警告。Firefox 使用干净配置原速回归，Android 录像 35.97 秒视频区统计 22 次明显变化，最低 5 秒为零，主 Surface 新缓冲间隔最长 6.873 秒。进程树 CPU 平均 Firefox 49.1%、ASL 窗口 56.4%、玄戒服务 32.0%，单核为 100%。网页计数仍停报跳增，不能用于确认真实掉帧。该优化减少单次取帧往返，未证明剩余 3.3 ms 和 4.1 ms 各自的完整线程分项，Firefox 冻结未解决。测试后关闭兼容模式。
+
+### 2026-12-03 · 自动后端回归与性能优化计划
+
+普通图形会话的自动模式优先探测 Venus，硬解兼容桥接可用时优先探测 Manet。两种硬件后端都不可用时回退到 Mesa 软件渲染。手动后端仍按原方式选择。平板覆盖安装后，Chrome 和 Firefox 正式入口都记录了 AUTO 选择 Venus。Chrome 新标签页截图未见黑块。Firefox 用同一段 1080p60 样片复测 Venus 软件解码，在约 50 秒的页面计数中掉 2 / 3007 帧，各次采样计数持续增长。页面数据未验证 Android 实际上屏，也未覆盖 Manet 玄戒硬解时的冻结。
+
+性能验收排在 Chrome 黑屏和 Firefox 卡屏稳定之后。
+
+- 原生对照使用同一台平板、固定 120 Hz、相同输出像素尺寸和相同负载。先用同一个 Three.js 场景或等价 Vulkan 负载对照 Android 原生，再用同一段 1080p60 视频对照原生播放。记录平均和最低 5 秒实际呈现帧率、帧间隔、掉帧、CPU、内存及温度，报告 ASL 相对原生的绝对差和比例。分别记录应用渲染、ASL 提交和 Android 实际呈现，只有测试条件匹配的数字用于性能比较。
+- ASL Android 窗口壳的 CPU 占用单独排查。分别录制空闲、静态页面、持续动画、视频、窗口缩放和切后台的线程 CPU。把窗口壳、Linux 应用、Xwayland、Venus/virglrenderer、MediaCodec 和 SurfaceFlinger 拆开统计，用 Perfetto 对齐 Choreographer 回调、缓冲提交、像素复制和栅栏等待。先检查无变化时是否仍重复合成或唤醒，然后按热点优化。
+- 每次优化用同一构建条件和同一负载做前后复测，保留最低 5 秒帧率、CPU 和资源释放数据。窗口缩放、输入和前后台切换一并回归。Manet 黑屏与 Firefox 硬解冻结分别跟踪。
+
+### 2026-12-03 · Manet Xwayland 黑块的像素读回
+
+同一台平板手动选 Manet。Chrome 在 Xwayland 下的新标签页出现黑块。对 3408×2030 的 Chrome 顶层 X11 窗口直接执行 xwd，Linux 侧读回同样有明显黑块，因此这次异常在 Android 窗口壳的最终呈现之前已经存在。随后取得的 Android 截图已经恢复，二者未逐帧同步，不能用来判断黑块持续时间或首次出现的位置。单独使用 ZINK_DEBUG=flushsync 或 LIBGL_KOPPER_DRI2=1 后仍可见黑块，未纳入生产设置。
+
+同一 Manet 驱动下临时通过 Chrome 原生 Wayland 启动，Three.js 在 3408×1887 视口报告 ANGLE／Zink／PanVK Mali。首个约 15 秒观测到 23–24 次网页回调每秒，截图图形完整。原生 Wayland 使用 GLES 3.2，Xwayland 对照使用 OpenGL，因此此结果不能单独归因于 Xwayland Present。后续用相同 API 和尺寸逐帧对齐交换前像素与 X11 Present 完成后的读回，优先区分 Zink/PanVK 绘制与 Xwayland 提交。自动模式保持原设置，本轮无浏览器专用规则进入 ASL。
+
+### 2026-12-03 · Manet 黑块与图形内存时间序列
+
+在显式 Manet 会话内，以带时间戳的 X11 窗口读回、Android 截图和 dumpsys meminfo 对照 Chrome。浏览器主进程图形内存计数为零，PSS 约 87–94 MiB。进程树中的绘图子进程 PID 768 持有约 3.76 GiB 图形内存时，两张 X11 新标签页抽样均正常。随后页面导航中，同一子进程图形内存从 3,680,368 KiB 上升到 7,213,236 KiB，系统 MemAvailable 最低为 1,105,796 KiB。内存升至 6,556,176 KiB 时抽取的画面仍正常，后续大面积黑块截图对应约 6,519,232 KiB。会话日志记录 kbase 提交队列超时和 Zink DEVICE LOST，未见明确 OOM 报错。此次导航地址由触屏注入时发生错误并进入搜索结果，所以这组数据不属于 Three.js 负载，也不能用来断言内存压力就是黑块的根因。
+
+临时 GLX/EGL 交换拦截在此 Chrome 路径未采到有效交换前像素，X11 读回有效。现阶段确认故障伴随明显的图形内存膨胀与提交超时，尚未分清实际显存分配、驱动内存记账与资源延迟释放各自所占比例。下一轮用固定本地页面、相同窗口尺寸对照 Manet 与 Venus，给 Vulkan 图像创建和 VkDeviceMemory 分配、绑定、释放记资源 ID，与首张坏帧对齐。不开启任何浏览器专用生产配置。
+
+### 2026-12-03 · 修复 X11 混用 Mesa 造成的 Manet 图像过量分配
+
+Vulkan 跟踪确认旧 X11 路径将 MSRTSS 标记 0x40000 传入 Manet。一张 1364×669 的单采样 RGBA8 图像报告 115,355,648 字节，旧会话中的最大单次图像需求为 1,067,962,368 字节。Android 的图形内存读数和 Vulkan 分配跟踪均出现大幅膨胀。问题与此前记录的 PanVK 为单采样图像预留多重采样影子缓冲一致。
+
+GLVND 的 GLX 供应库独立于 EGL 选择。ASL 之前只随会话部署配套的 EGL 和 Gallium，X11 仍可加载 Ubuntu 自带 GLX 路径。现随所有硬件会话部署原 Mesa 26.3.1 ARM64 构建的 libGLX_mesa.so.0，继续使用同一套 EGL/Gallium。GLX 文件 SHA-256 为 5a06922bdb2806e5571ef9a3f8d863e689dc7151aeac60a325f790d6986b7c30。没有修改浏览器参数或软件会话的选库行为。
+
+Debug APK 构建通过并覆盖安装。小米平板用相同本地 Three.js 页面、显式 Manet 复测，Vulkan 跟踪中大于 100 MiB 的图像需求从 38 次降至 0，最大图像需求降到约 27.8 MiB，峰值在途已记录 VkDeviceMemory 由约 4.17 GiB 降到约 394 MiB。采样数和覆盖时长不同，这些属于已观测分配量，不能替代全量驱动内存。先前配套 GLX 临时对照仍有 DEVICE LOST，正式复测页面出现长时间低回调，Manet 呈现稳定性尚未通过。自动后端恢复 AUTO。
+
+### 2026-12-03 · GLX 修复后 Manet 黑屏的 Vulkan 分段计时
+
+小米平板上通过同一临时 Vulkan 层记录 acquire、submit、timeline semaphore wait 和 present 的 CPU 调用跨度、返回值及完成时间。每轮同时记录 Vulkan 在途分配、跟踪进程的 PSS／图形内存／CPU、系统 MemAvailable，前后抽取 Android 截图。探针只传递原命令和同步参数，没有插入 GPU 指令。截图与计时按轮关联，未获得交换链图像的逐帧像素。
+
+两次 Manet 均先在 vkWaitSemaphores 观测到 VK_ERROR_DEVICE_LOST，随后 vkQueuePresentKHR 报同样错误。第二轮丢失前 91 ms 有一次 17.019 ms 的成功信号量等待，丢失前 2 ms 仍有成功的 submit 和 present。出错的 semaphore 调用只花 32 µs，代表在调用时发现设备已丢失，不能计为 GPU 卡住的持续时间。截屏复现大面积黑屏和零散旧画面。
+
+第二轮 Manet 成功调用 P95 为 acquire 0.023 ms、submit 0.034 ms、semaphore wait 0.007 ms、present 0.267 ms。在途 Vulkan 峰值 193.2 MiB，首轮 221.9 MiB。第二轮故障后 Android 进程图形内存约 380 MiB，PSS 约 452 MiB、CPU 采样接近零，系统 MemAvailable 约 8.2 GiB。旧的数 GiB 过量分配未复现，因此内存枯竭并非此次设备丢失的必要条件。
+
+Venus 对照约 22 秒，网页回调平均 103.9 fps，截图正常，未出现设备丢失。在途 Vulkan 峰值 224.9 MiB。成功调用 P95 为 acquire 0.034 ms、submit 0.085 ms、semaphore wait 3.558 ms、present 0.880 ms。Chrome 客户端 PSS 约 57–75 MiB，抽样 CPU 约 44–54%，该进程的 Android 图形内存为零，Venus 宿主进程承担实际 GPU 分配，不与 Manet 客户端记账直接比较。Manet 早期失败且窗口视口与 Venus 不完全一致，耗时仅用于定位。下一轮把最后一次成功提交的 VkSubmitInfo 信号值、等待信号值及 Manet kbase 队列 slot/seqno 对齐，区分未完成的 GPU 提交和错误的同步状态。每轮继续保留阶段耗时及资源序列。
+
+### 2026-12-03 · Manet DEVICE_LOST 的原始子队列错误
+
+三轮 Manet 复现均在 Zink DEVICE LOST 之前记录 kbase: CS error 0x1 on subqueue 0。Manet 源码在等待目标 seqno 时读回完成单元的 error 字段，非零时调用 vk_queue_set_lost。0x1 是此完成单元的错误值，当前日志不带原始 GPU 异常类型或地址。平板上的无权限 dmesg 返回 Permission denied，Android 可读日志没有匹配的 Mali fault 记录。
+
+第三轮加入 Vulkan timeline semaphore 值。对同一信号量，目标 14、15 的零命令缓冲提交成功，目标 16 的下一次提交在 13 µs 内返回 VK_ERROR_DEVICE_LOST，前一行就是 CS error 0x1。目标 16 的提交也无命令缓冲，它首次观察到已发生的子队列错误，不能据此归因于该提交本身。之前两轮由 vkWaitSemaphores 首次观察到同一错误。开机阶段 CS_QUEUE_GROUP_CREATE 的 ENOTTY 在顺利提交前已出现，驱动随后回退到 early vertex shading，因此该告警不是本轮立即触发设备丢失的位置。
+
+同时跟踪 VkDeviceMemory 峰值 205.4 MiB，故障后图形 memtrack 约 315 MiB，PSS 约 390 MiB。成功调用的 CPU 时间 P95 为 acquire 0.017 ms、submit 0.034 ms、semaphore wait 0.006 ms、present 0.027 ms，样本量分别为 6、15、4、3。后续需从 Manet 子队列错误分支额外记录已完成序号、目标序号、最后命令流地址和通知 payload。本轮仅用了临时探针，自动后端保持 AUTO。
+
+### 2026-12-03 · Mali 文件描述符与 CSF 错误现场
+
+用仅限诊断会话的 read／ioctl 探针跟踪正式 Manet ICD 的 /dev/mali0。再次复现 subqueue 0 的 CS error 0x1。timeline 值 7 的空提交成功，约 3 ms 后，值 8 的空提交在 9 µs 内返回 DEVICE_LOST。未捕获到故障通知载荷。可见的 ENOTTY 出现在设备初始化和能力探测，故障点没有新的失败 ioctl。
+
+该轮 Vulkan 在途分配峰值 173.4 MiB，故障后图形 memtrack 约 281 MiB，PSS 约 355 MiB，CPU 抽样为 0–7.6%。新增 manet-kbase-csf-error-snapshot.patch，完成单元报错时记录队列目标与 ring 读写位置，并复用已有命令流快照。补丁在本地 Manet 源码快照 c6ffbdc5 上通过 git apply --check。平板实际 ICD 来自 a2a7103fc7f 构件，本轮未替换 ICD，未取得加补丁后的队列快照。
+
+### 2026-12-03 · 与平板现用 Manet 同提交的队列快照
+
+上游 manet-v15-magni-g2-ultra-nx 分支当前为 c6ffbdc5，平板的发布 ICD 来自 a2a7103fc7f。两个版本在 CSF 队列实现上有多处差异。诊断构建使用后者的源码归档，使用板端 ARM64 工具链独立完成 Vulkan ICD 构建。正式 APK 及其中的 ICD 未替换。补丁已通过两份源码的应用检查。诊断会话内覆盖 VK_DRIVER_FILES，Vulkan 和 WebGL 均确认使用 PanVK Mali。
+
+同一 Three.js 页面复现后，kbase 子队列 0 报 0x1。等待目标序号 101，已完成 99，ring insert 19392、extract 19008，active=1，命令流进度 0。最后记录的第 101 项位于 ring offset 19200，命令流 GPU 地址 0x5ffb180000、长度 7600 字节；该项与 extract 对应的未完成项不一定相同。最后一次成功 submit 到首次 semaphore DEVICE_LOST 相隔约 1 ms。故障前 88 ms 有一次 acquire 耗时 21.51 ms，成功调用 P95 为 acquire 0.059 ms、submit 0.055 ms、semaphore 0.011 ms、present 0.061 ms。在途 Vulkan 峰值约 226 MiB，故障后图形 memtrack 约 329–333 MiB、PSS 约 406–410 MiB，CPU 抽样接近零。
+
+这次取得了硬件队列尚未完成的现场，仍未取得具体硬件异常类型。继续定位时应抓 extract 所在的第 100 项和其子命令流，同时拿 c6ffbdc5 跑相同负载，对照队列实现变化能否消除故障。
+
+### 2026-12-03 · Manet 上游 c6ffbdc5 隔离对照
+
+通过 git ls-remote 核对 manet-v15-magni-g2-ultra-nx 指向 c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca。在小米平板独立编译同提交 Manet ICD，应用与 a2a7103fc7f 对照相同用途的 CSF 错误快照补丁，保留同一 Mesa 26.3.1 GLX/EGL/Gallium。启动脚本只为该诊断窗口指定新 VK_DRIVER_FILES；主 APK 的 ICD 仍为 a2a7103fc7f。
+
+同一 Chrome Three.js 场景以 1050×705 视口跑约 78.4 秒，WebGL 确认 ANGLE／Zink／PanVK Mali。网页回调平均 110.0 fps、最低 5 秒均值 105.9 fps，抽样截图图形完整，整段日志未捕获 DEVICE_LOST 或 CS error。旧同提交诊断构建仍能在相同场景复现。最新版 Vulkan 在途峰值 235.8 MiB，Android 采样的进程 PSS 约 378–407 MiB、Graphics 约 301–330 MiB。P95 CPU 调用耗时为 acquire 0.034 ms、submit 0.101 ms、semaphore wait 1.048 ms、present 0.147 ms。该轮未测物理上屏率，也未覆盖 Firefox 硬解、动态缩放及多窗口。临时窗口已关，AUTO 设置保持原样。
+
+### 2026-12-03 · Manet c6ffbdc5 合入 APK 后的回归
+
+从 c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca 构建不含 CSF 快照探针的 ARM64 ICD。APK 和平板首次图形会话部署出的 ICD SHA-256 均为 80b345cf6f43fa8de5f6c5167cd574107981ae1b280e5eed86dec6c6c05e56bf。新构件增加的 libzstd.so.1、libxcb-keysyms.so.1、libudev.so.1 已在本轮 Ubuntu 镜像中存在。安装包构建与平板覆盖安装通过，未清除已有 Ubuntu。新建 Linux 应用测试入口沿用相同的硬件会话，验证加载 Manet 并跑通 Three.js。APK 随附构件和会话部署路径已核对，未清空设备做全新初始化测试。
+
+显式选择 Manet 时，Chrome 正式图标新标签页未见黑块。新建入口的同一 Three.js 场景运行至少 26 秒，WebGL 报告 ANGLE／Zink／PanVK Mali，未见 DEVICE_LOST。Chrome、Firefox、Mousepad 正式窗口同时存在并可切换，关闭 Mousepad 后 Chrome 和 Firefox 的任务仍在。当前窗口保持全屏，动态自由窗口缩放尚未验收。
+
+Firefox 临时干净配置用同一 1080p60 样片，VA-API 出帧和 Android c2.xring.avc.decoder 均有日志，确认实际硬解。首次运行对话框遮住了第一次取样区域，重采对话框下方的视频区域，仍有连续两张相隔约 1.3 秒的像素校验相同，随后再变化。配合网页计数停报和掉帧，玄戒硬解卡屏仍待处理。测试后关闭临时窗口、恢复 AUTO，视频硬解兼容模式恢复关闭。
+
+### 2026-12-03 · Mesa Venus 26.3.1 浏览器回归
+
+Guest 从 Mesa 26.2.5 升到 26.3.1。移植补丁为 [26.3.1 vtest](../dependencies/patches/native/tools/venus/mesa-26.3.1-venus-vtest.patch)，其后应用 [缓存内存类型](../dependencies/patches/native/tools/venus/mesa-wsi-cached-types.patch)。26.3.1 已有时间线同步对象的完整释放，保留上游实现，并把 WSI 的 pNext 遍历改用新版宏。Mesa wrap 固定 venus-protocol v1.1.3。宿主保留 virglrenderer 1.3.0（ca50e008），APK 的 renderer、render server、vtest 三件套与既有 CI 构件哈希一致，构建配方含 Android 适配及 pipeline、mutex 销毁修复。
+
+小米平板，用正式 ASL 独立窗口和同一个 Three.js 场景。各浏览器的新旧组使用各自相同视口，Chrome 1050×705，Firefox 1226×645。CPU 为进程抽样均值，100% 约一核，内存是单次 PSS，无长期内存趋势结论。时延是 Vulkan 调用成功样本 P95，单位 ms。图层数据取 SurfaceFlinger 的帧记录，包含窗口自身重绘，不能等同于唯一 Three.js 画面数。该设备未提供可信的逐帧物理呈现时间戳。
+
+| 浏览器 / Guest ICD | Three.js FPS（首轮） | Acquire / Submit / Present / Semaphore P95 | 浏览器 / 宿主 CPU | 浏览器 / 宿主 PSS |
+| --- | ---: | --- | --- | --- |
+| Chrome 26.2.5 | 96.7 | 0.034 / 0.100 / 0.812 / 3.187 | 65.2% / 67.6% | 395.1 / 520.1 MiB |
+| Chrome 26.3.1 | 102.0 | 0.036 / 0.109 / 0.937 / 3.616 | 72.9% / 64.0% | 395.4 / 576.9 MiB |
+| Firefox 26.2.5 | 93.0 | 0.062 / 0.175 / 0.441 / 9.522 | 130.9% / 31.9% | 464.4 / 467.0 MiB |
+| Firefox 26.3.1 | 92.3 | 0.068 / 0.180 / 0.556 / 9.808 | 112.4% / 31.1% | 458.2 / 435.3 MiB |
+
+候选截图显示两款浏览器都有场景画面，Chrome 前后姿态不同。首轮截图操作造成采样间隔扩大，不用于判定停帧。无截图连续复测约 25 秒，Chrome 图层更新 76.6 次/秒，最长间隔 50.0 ms，Firefox 119.8 次/秒，最长间隔 16.8 ms。Firefox 旧版首轮有欢迎弹窗，CPU 与内存差异只能作为观察值。未测宿主命令环内部分段，以上 Vulkan 耗时只覆盖 Guest 接口边界。候选 SHA-256 为 a7ac78187ac1a085572cf13786aac96b645aadf7bc9a74fad451266309427bec，已打入 assembleDebug 正式入口 APK。
+
+### 2026-12-03 · 正式 APK 覆盖安装与 Three.js 长跑
+
+小米平板通过 adb 覆盖安装 assembleDebug 产物，由 Chrome 和 Firefox 的正式图标打开独立窗口，显式选 Venus，使用同一 Three.js 场景。两款浏览器进程的映射均指向正式部署的 /opt/asl-gpu/libvulkan_virtio.so，板端文件 SHA-256 为 a7ac78187ac1a085572cf13786aac96b645aadf7bc9a74fad451266309427bec，与 26.3.1 APK 构件相同。截图核实两款应用均有场景画面，连续采样未发现停帧。窗口关闭后正式测试的 render server 进程均已退出。
+
+| 应用 | Three.js 视口 | 连续场景上报 | Three.js 平均 / 最低约 5 秒 FPS | ASL 图层更新 / 最大间隔 |
+| --- | --- | ---: | ---: | --- |
+| Chrome | 1364×669 | 154.0 秒 | 100.5 / 95.3 | 99.9 次/秒 / 41.9 ms |
+| Firefox | 1363×727 | 97.7 秒 | 77.2 / 68.8 | 118.9 次/秒 / 41.8 ms |
+
+图层更新包含窗口重绘，不能当作实际生成的 Three.js 帧数。Chrome 连续长跑时，宿主 PSS 在 512.9–732.6 MiB 波动，最后一个样本为 670.0 MiB。Graphics 为 298.0–518.0 MiB，主要是 EGL memtrack。Native Heap PSS 为 88.1–254.2 MiB，最后为 231.2 MiB。预热后总 PSS 多次回落，没有在这轮持续单调上涨。Firefox 宿主 PSS 约 432–470 MiB。
+
+为追查上轮单点 PSS 多出的约 57 MiB，另用同一宿主、同参数和相同 1050×705 视口做 Chrome 旧、新 ICD 对照。第 15 秒新版多 91.4 MiB，其中 Graphics 多 158.3 MiB、Native Heap 少 66.3 MiB。第 30 秒新版反而少 216.0 MiB，第 60 秒新版多 199.9 MiB，其中 Graphics 多 203.1 MiB、Native Heap 少 3.2 MiB。较高的新版快照主要跟随 EGL memtrack 图形内存波动，未复现固定的 57 MiB 差值。缺少逐资源分配追踪，无法把峰值归到某个纹理或交换链缓冲。测试结束恢复自动图形后端，清理临时应用入口。
+
+### 2026-12-03 · Chrome 同视口 Venus 帧率交叉对照
+
+同一台小米平板、同一 Three.js 场景、Chrome 启动参数及 virglrenderer 1.3.0 宿主，比较隔离旧 ICD 26.2.5 和正式 ICD 26.3.1。先按旧、新、新、旧运行，首轮旧版的 Android 窗口视口为 1364×669，单独记为 102.2 FPS，补跑旧版后下表四轮均为 1050×705。每轮有效场景约 38 秒，SurfaceFlinger 图层以 120 Hz 显示周期采样。表中时延为成功调用 P95，分配峰值为探针跟踪的 Vulkan 存活分配，图层统计代表缓冲更新。
+
+| Guest ICD / 轮次 | Three.js FPS / 最低约 5 秒 FPS | 图层更新/秒 | Acquire / Submit / Present / Semaphore P95 (ms) | Vulkan 存活分配峰值 |
+| --- | ---: | ---: | --- | ---: |
+| 26.2.5 / 同视口首轮 | 102.0 / 100.3 | 102.3 | 0.034 / 0.095 / 0.905 / 3.565 | 223.2 MiB |
+| 26.2.5 / 补跑 | 83.6 / 81.1 | 82.9 | 0.034 / 0.102 / 0.771 / 2.742 | 221.1 MiB |
+| 26.3.1 / 第一轮 | 102.0 / 101.1 | 102.4 | 0.035 / 0.092 / 0.966 / 3.559 | 232.4 MiB |
+| 26.3.1 / 第二轮 | 101.3 / 96.3 | 101.0 | 0.035 / 0.094 / 0.946 / 3.552 | 219.8 MiB |
+
+低帧在 26.2.5 也出现。页面帧率和图层更新一起下降，Acquire 时延几乎相同，Semaphore 和 Present 调用反而更短。低帧轮的 EGL 图形 PSS 约 285–460 MiB，采样附近的 4 秒图层更新持续约 81–84。高帧旧版样本图形 PSS 达 467 MiB 时仍约 103 次/秒。这轮没有证据表明内存峰值触发下降，也无法将先前一次 84.2 FPS 归因到 Venus 26.3.1。内存采样是 EGL memtrack 分类和 Vulkan 分配事件，未跟踪逐次 eglCreateImage 或浏览器任务调度，尚无更具体的慢帧归因。没有改动正式渲染代码，已清理测试入口并恢复自动后端。
+
+### 2026-12-03 · Chrome 84 FPS 的 rAF、Viz 和设备调度对齐
+
+通过同一 Three.js 场景和 Chrome CDP 固定 1050×705，读取 canvas.width 和 height 核实实际渲染尺寸。Chrome trace 和 SurfaceFlinger 图层记录用 MONOTONIC 对齐，Perfetto CPU/GPU 计数通过 clock_snapshot 换算到同一窗口。下表统计约 11 秒重叠区间，Mali 频率为 devfreq 核心时间加权，swap 为 SkiaOutputSurfaceImplOnGpu::SwapBuffers。
+
+| Venus | rAF / Chrome swap / ASL 图层更新（次/秒） | swap P95 | 慢 swap 墙钟 / GPU 线程实际运行中位数 | Mali 核心 |
+| --- | --- | --- | --- | --- |
+| 26.2.5 | 82.3 / 82.2 / 82.2 | 25.55 ms | 23.36 / 2.29 ms | 510.0 MHz |
+| 26.3.1 | 85.1 / 84.9 / 84.9 | 23.79 ms | 21.55 / 2.32 ms | 511.1 MHz |
+
+慢 swap（大于 15 ms）内 Chrome GPU 主线程约 89%–90% 处于睡眠，可运行等待 CPU 的比例约 0%–0.1%。两轮主要承载线程的 CPU 4–7 频率范围均约 1.14–3.43 GHz。补充 CDP 轨迹中，Chromium BeginFrame 的名义节拍约 8.335 ms，Viz 反复记录 Swap throttled，pending_swaps=1、max_pending_swaps=1，未提交轮次也记录 is_waiting_on_main=false。rAF、swap 和 ASL 缓冲更新数近乎一一对应，低帧率已在 Chromium 合成提交节拍出现。观察到 swap 内等待和 Viz 回压，尚未分解到具体 WSI 等待点或栅栏对象。设备 FrameTimeline 将这一轮标为 Display not ON，图层更新不能视为物理扫描输出。保留 26.3.1 和现有实现，测试后恢复自动后端。
+
+### 2026-12-03 · Chrome EGL、Xwayland 缓冲归还与亮屏呈现
+
+同一 Three.js 场景固定并核验 1050×705 WebGL 画布，使用正式 Venus 26.3.1。Chrome 走 EGL/X11，Xwayland 通过 Wayland 交付 DMA-BUF，ASL 走合成拷贝。Chromium GPU trace 显示慢区间进入 NativeViewGLSurfaceEGL:RealSwapBuffers。亮屏通过 SurfaceFlinger 内置屏幕 powerMode=On 核实，实际呈现使用 SurfaceFlinger --latency 第二列的不同时间戳。
+
+| 轮次 | rAF FPS | EGL swap P50 / P95 | 实际呈现 | 最大呈现间隔 |
+| --- | ---: | --- | --- | --- |
+| 正式 APK，屏幕关闭 | 83.5 | 2.41 / 23.27 ms | 无物理呈现样本 | — |
+| 同一 Chrome 进程，亮屏 | 87.9 | 2.30 / 21.04 ms | 87.7 FPS | 33.36 ms |
+| 亮屏协议诊断 APK | 102.6 | 2.92 / 13.61 ms | 102.4 FPS | 25.03 ms |
+
+诊断 APK 只对测试入口开启 Xwayland 的 Wayland 日志。用 201 个连续匹配的缓冲 ID 把 Xwayland 客户端与 ASL 主机日志对齐；亮屏高帧区间配对了 1127 个 attach/release，缓冲持有时间 P50/P95/最大为 11.06/17.12/32.12 ms。正式低帧轮约 85.6 FPS 的 ASL 汇总中，合成栅栏等待均值/最大 3.45/21.42 ms，释放调度均值/最大 1.49/14.72 ms，两个统计不能按同一帧相加。平板 Perfetto 未开放请求的三个 DMA fence 内核事件，SurfaceFlinger 的显示端栅栏未提供可关联到客户端 wl_buffer ID 的标识。详细协议采样没有复现超过 20 ms 的 EGL 慢帧，尚不能把慢 swap 归到特定栅栏或缓冲归还。诊断后覆盖恢复正式 APK，SHA-256 与诊断前一致，清理入口并恢复自动后端，物理屏幕保持亮屏。
+
+### 2026-12-03 · 亮屏轻量探针捕获 20 ms 以上 EGL swap
+
+隔离诊断 Xwayland 只记录 Present enqueue、attach、commit、等待分支和 release，用服务端唯一事件 ID 匹配可循环使用的客户端 serial。Chrome trace 缩到 GPU 和 DevTools timeline，CDP 验证同一场景的 WebGL 画布为 1050×705。约 35 秒的亮屏样本中，EGL swap P95 13.88 ms，最长 20.81 ms，SurfaceFlinger 实际呈现 101.7 FPS，最大间隔 33.35 ms。
+
+以最长 EGL swap 开始为 0，调用在 20.81 ms 返回。下一笔 Present 是事件 4999、pixmap 14694709、Wayland buffer 21，Xwayland 在 21.21 ms 收到，在 21.26 ms 提交，在 29.76 ms 收到归还。buffer 21 上次使用的事件 4981 在慢 swap 开始前 78.28 ms 已归还。前一笔事件 4997 在开始前 3.15 ms 提交，21.86 ms 收到归还。事件 4999 的 enqueue 到提交约 0.06 ms，归还发生在 EGL 调用返回之后。这个慢帧的主要时段在 Xwayland 收到对应请求前。ASL 同期可取得合成栅栏等待汇总，仍没有可按此 buffer ID 关联的完成时间戳，因此没有把 EGL 内部等待归因到具体 Vulkan 调用或栅栏，也没有修改释放路径。
+
+早期的隔离探针曾在初始化 vblank 前读取字段引起崩溃，后移探针并重新编译后完成了上述验收。诊断结束覆盖恢复正式 APK，清除了临时入口和 ADB 端口，后端恢复自动，屏幕保持亮屏。
+
+### 2026-12-03 · EGL 内部 Vulkan 与 X11 分段探针
+
+亮屏同场景，CDP 三轮均核验 1050×705 画布，使用正式 26.3.1 Venus 及隔离诊断 Xwayland。探针以同一 MONOTONIC 记录 Vulkan queue submit、present、acquire、fence 和 semaphore，以及 XCB Present 事件、X11 reply、xshmfence 和 Gallium/Venus 条件等待。常规 Vulkan 与 X11 调用只留 0.3 ms 以上，条件等待只留 1.8 ms 以上，日志包含线程 ID。没有改变所测调用的同步语义。
+
+| 轮次 | EGL swap 样本 | 最长 swap | 实际呈现 | 可用的物理呈现采样 |
+| --- | ---: | ---: | ---: | ---: |
+| Vulkan 与 X11 | 3566 | 18.17 ms | 102.2 FPS | 18.0 秒 |
+| 加 Gallium/Venus 条件等待 | 3556 | 15.10 ms | 101.5 FPS | 32.8 秒 |
+| 加 X11 同步 reply 和 poll | 5063 | 16.90 ms | 100.8 FPS | 29.4 秒 |
+
+第一轮最长帧相邻 Xwayland Present 4437 在 EGL 开始后 5.21 ms 入队，5.26 ms 提交，约 6.93 ms 时前一帧归还。该 EGL 区间重叠的两个 X11 事件等待分别持续约 6.02、6.18 ms，均在另外的线程，不能相加成主线程的墙钟等待。第三轮最长帧的 X11 Present 等待和 Gallium/Venus 条件等待也发生在不同线程。三轮合计没有复现超过 20 ms 的 EGL 调用，不能把前一轮捕获的 20.81 ms 归到 Zink、Venus 或 X11 的某个同步点。保留现有渲染实现，平板恢复正式 APK、自动后端，物理屏幕亮屏。
+
+### 暂停点 · Chrome EGL 偶发慢 swap
+
+本项暂停，Firefox 硬解冻结验收完成后恢复。正式 APK 保留 Venus 26.3.1。亮屏 1050×705 的同一场景已确认一帧 EGL swap 用时 20.81 ms，Xwayland 在 21.21 ms 收到 Present 4999，随后约 0.06 ms 提交 Wayland buffer 21；该缓冲上次使用在本次 swap 开始前 78.28 ms 已归还。该次延迟位于 X11 Present 请求到达前。后续 Vulkan/Zink、Venus 与 X11 分段探针覆盖 12,185 次 swap，最长 18.17 ms，未能把以上 20.81 ms 与同一次等待调用对应。
+
+恢复时先复用本轮的单调时钟、线程 ID 和唯一 Present ID 方案。针对 EGL 主线程及 Zink 提交线程保留短滚动记录，只在 swap 超过 20 ms 时保存前后窗口。记录进入和离开 Zink flush、Venus 队列提交/栅栏等待、X11 取缓冲或同步 reply 的时间，并记录唤醒关系；按同一帧关联 Present 事件、Wayland buffer ID 和物理呈现。并行线程的等待不能直接相加或据此认定主线程阻塞。确认具体同步点后再改通用实现，构建隔离候选并对照 1050×705 亮屏实际帧率与缓冲完整性，通过后才进入正式 APK。
+
+### 2026-12-03 · Firefox 硬解冻结重新建立基线
+
+从 Chrome 慢 swap 排查切到 Firefox。小米平板正式 APK，自动图形后端，同一段本地 1080p60 视频原速循环，硬解和软解网页视口均为 1226×645。排除 Firefox 欢迎页后，硬解路径日志确认 VA-API 交付，宿主确认 c2.xring.avc.decoder。约 25 秒硬解录屏中，同一视频区最长约 4.08 秒没有明显像素变化，网页统计一次采样为 2591 帧中丢弃 2450 帧，网页仍持续上报。软解对照约 111 秒网页回调中位 60.5 FPS，6626 帧报告丢弃 28 帧。软解录屏起段包含欢迎页，不用其整段估算真实像素帧率。问题按硬解视频停更继续跟踪。
+
+沿用既有同帧 token、PTS 和 VideoSink 日志，先对当前正式版拆分 MediaCodec 完成到取帧、取帧到下一包提交两段。重点核对同步 dequeue 的唤醒和 VA 同步/导出的串行间隔；如果提出通用候选，隔离对照 Firefox 原速、VLC 和 FFmpeg 1200 帧 NV12 校验后再合入。此次没有改解码器，已关闭临时播放窗口及硬解兼容开关。
+
+### 2026-12-03 · Firefox VA 回包到下一包入队的同帧分段
+
+正式 APK 在小米平板以同一 1080p60 片源原速复现，当前 Codec2 实例有 901/901 对连续帧在上一帧取出后才提交下一包。取帧间隔中位/P95 为 20.151/24.026 ms，超过 60 FPS 每帧 16.67 ms，解码 PTS 逐步落后；此前已按 PTS 对齐到 VideoSink 主动丢弃迟帧。当前正式轮排队到 Codec2 完成中位 12.462 ms，完成到 native take 2.714 ms，take 到下一次入队 4.333 ms。
+
+隔离 VA 驱动仅记录 token 与 CLOCK_BOOTTIME，未改变路径。主采样实例中，native take 到 VA 接到回包 1.218/2.727 ms（中位/P95，757 帧），VA 回包到下一次 VA submit 开始 2.528/5.169 ms（756 帧），提交开始到 Codec2 入队 0.383/1.108 ms（756 帧）。分项中位数来自独立分布，不直接相加。VA 桥往返只覆盖部分串行开销，驱动无法提前提交 Firefox 尚未交付的下一包。当前未证实通用修改能把串行路径压进 16.67 ms。
+
+诊断轮约 26 秒 Android 录屏的视频区最长约 5.07 秒未检测到明显像素变化，最低约 5 秒接近零；也仍有网页掉帧，69.2 秒累计自报 3413/3521。录像 ROI 差分是画面变化指标，不能当成逐帧真实上屏 FPS。同步抽样 Firefox 主进程约 7.6–33.3%，ASL 图形进程约 37.0–65.3%，以单核为 100%，不代表全链路 CPU。VLC 在同一正式环境确认加载 vaapi 与 glconv_vaapi_x11，12 秒录屏有画面持续变化，也有迟帧警告，本轮未作逐帧呈现验收。FFmpeg 1200 帧硬解 hwdownload NV12 逐帧 MD5 与软解完全相同。未合入生产修改，已关闭兼容开关。
+
+### 2026-12-03 · MediaCodec 异步出帧实验
+
+[隔离实验补丁](../dependencies/runtime/codec/mediacodec-async-experiment.patch) 使用 NDK 回调接收输入槽和已完成的输出槽，由原有桥接线程执行读取、复制及回包。同步路径作为注册回调失败的兜底。产物只用于本轮真机，未合入正式构建。宿主日志确认 Firefox、FFmpeg 和 VLC 均使用 c2.xring.avc.decoder 且为 async delivery。
+
+同一 1080p60 片源，同 token 比较同步基线与异步候选的中位数：Codec2 完成到 VA 得到帧由 3.993 ms 变为 4.020 ms（P95 7.527 → 7.646 ms），相邻输入包入队间隔由 20.260 ms 变为 20.411 ms（P95 24.039 → 23.658 ms）。异步 737 帧对齐到 VA 回复，未达到 16.67 ms；独立应用 ATrace 未产出 native take 标记，所以本轮以可验证的 VA 收帧时间作为端点。
+
+Firefox 原速录制 47.97 秒，视频区域最低 5 秒没有明显像素变化，连续约 6.23 秒近似静止。网页 55.16 秒样本自报 2783/2935 帧丢弃。抽样 Firefox 主进程平均 21.0%、ASL 图形进程平均 54.7%，以单核 100% 计，不含全部 Firefox 子进程。录像变化率是上屏的像素观察，不能读作真实帧回调率。VLC 12 秒录像有连续画面，60 Hz 采样中 ROI 持续变化，未作逐帧物理呈现或掉帧验收。FFmpeg 1200 帧 NV12 的硬解读回和软解逐帧 MD5 完全一致。Firefox 冻结仍复现，恢复原正式 APK、关闭兼容开关。
+
+### 2026-12-03 · Firefox 硬解低吞吐的上游交叉核对
+
+[Mozilla #1750388](https://bugzilla.mozilla.org/show_bug.cgi?id=1750388#c22) 记录 NVDEC VA-API 约 20 ms 串行解码造成 60 FPS 卡顿，而 mpv 能保持多帧在途。Mozilla [合入的修复](https://bugzilla.mozilla.org/show_bug.cgi?id=1750388#c39) 是持续慢解时切换软件解码。[Firefox 当前源码](https://searchfox.org/firefox-main/source/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp#4193) 在创建视频图像前更新慢解统计，其 VA-API 图像构造仍先导出 PRIME2 再调用 vaSyncSurface。与 ASL 的实测相符之处是串行帧预算；需要核实的推断是当前慢解统计是否覆盖了 ASL 的同步取帧耗时。
+
+[Rockchip VA-API](https://github.com/woodyst/rockchip-vaapi/blob/main/debian/changelog) 有独立的 Firefox 卡顿修复，把等待从 EndPicture 移到同步和导出路径；ASL 已把提交和收帧分开，不能用该改动推定 ASL 能提高吞吐。[Termux:VA 兼容表](https://github.com/lfdevs/termux-va/blob/main/doc/compatibility.md#firefox) 目前将 Firefox 的非 Snapdragon 平台列为不支持，未见可直接移植的玄戒方案。暂停继续盲调桥接，优先对照 Mozilla 慢解统计的实际边界与已有 ASL 日志，再区分软件回退修复和硬解吞吐优化。
+
+### 2026-12-03 · Firefox 161.0 慢解回退计时与真机恢复验证
+
+平板 Firefox 161.0 的 application.ini 标记 BuildID 20261118180411，Mozilla release SourceStamp b00bde68873aedb80bea5c3ff8eba8344b50d3b4。对应 FFmpegVideoDecoder.cpp 在每次 DoDecodeFrame 开始调用 DecodeStart；GTK 硬解在 CreateImageVAAPI 前调用 UpdateDecodeTimes 和 IsDecodingSlow，随后 CreateImageVAAPI 才调用 GetVAAPISurfaceDescriptor 内的 vaSyncSurface。当前等待发生在统计终点之后，下一次 DecodeStart 又重置起点。正式版 RDD 日志中 1623 条统计中位 1.11 ms、P95 2.52 ms，仅 2 条超过帧预算，迟帧计数最高 1，达不到超过 15 帧的回退条件。该统计日志使用 FFVPX 前缀，实际 VA-API 交付日志使用 FFMPEG 前缀。
+
+[Firefox 161.0 Gecko 源码补丁](../dependencies/patches/firefox/0001-include-va-surface-sync-in-slow-decode.patch) 让 VA-API 的慢解统计在构造图像并完成 Surface 同步之后执行，沿用 Mozilla 已有解码错误及软解重建路径。已针对精确源码通过 git apply --check；尚未构建并部署带补丁的 ARM64 Firefox。此处没有改变 ASL 的正式 VA 驱动或其他播放器路径。
+
+独立真机验证使用原版 Firefox 加隔离 VA 测试驱动，在观测到 16 个超过 16.666 ms 的表面后注入一次导出错误，以验证既有回退机制。日志依次确认硬解初始化、MediaFormatReader 禁用硬解、软件解码器初始化。回退后的 33.97 秒录像未见连续冻结，视频区域每秒约有 51.5 次明显像素变化，最长不变约 0.03 秒；网页视频回调中位约 60 FPS。该结果验证回退后的恢复，未验证 Gecko 补丁自动触发的时点。清理了测试窗口和兼容开关，Chrome 未纳入本轮。
+
+### 2026-12-03 · Firefox 161.0 的 Manet 与 Venus 玄戒硬解对照
+
+小米平板使用同一 Firefox 161.0 BuildID 20261118180411、同一 1080p60 H.264 片源原速循环，网页视口均为 1226×645。两组使用独立临时浏览器配置。隔离 VA 驱动记录公开 vaSyncSurface 入口到返回的耗时，未注入解码错误。
+
+- Manet 在正式硬解兼容设置下确认 c2.xring.avc.decoder。计时轮有 6237 次成功同步与 6237 条 VA-API 视频帧记录，同步中位 15.614 ms、P95 19.131 ms、最大 26.267 ms。网页约 123 秒，连续多次报告视频帧回调为零，脚本仍在上报。累计报告丢弃 5832/7340 帧。日志未出现禁用硬解或重建软解码器。
+- 正式 Venus 会话选中 Mali Venus，但会话脚本仅为 Manet 启用 VA 显示载体。Firefox 报 vaapitest 无法打开 renderDeviceFD，随后使用软解。
+- 隔离 Venus 会话保持 Venus Vulkan ICD，仅给测试进程接上同一 VA 载体，并使用临时 Firefox 配置强制尝试硬解。宿主确认 c2.xring.avc.decoder 取出首帧。公开 vaSyncSurface 返回成功，用时 20.181 ms，随后 RDD 退出，Firefox 报 NS_ERROR_DOM_MEDIA_REMOTE_CRASHED_RDD_OR_GPU_ERR，禁用硬解并重建 H.264 软件解码器。回退后网页约 86 秒样本没有整次采样为零的视频帧回调，回调速率中位约 60.5 FPS。此速率来自网页回调，未作为物理上屏帧率。
+
+目前无法比较两条路径持续硬解的冻结率。Venus 的失败点缩小到首次 VA 同步成功与 Firefox 交付首张 VA 视频图像之间。后续若继续，先对照该首帧的 PRIME 描述符和 Firefox 的 DMA-BUF 图像构造、导入及 RDD 崩溃栈。两组使用的是隔离计时驱动和原版 Firefox，未合入产品修复。测试后关闭临时窗口，恢复自动图形后端并关闭硬解兼容开关。
+
+### 2026-12-03 · Venus 首帧 RDD 崩溃栈
+
+读取平板 Firefox 161.0 RDD minidump 并与平板安装的同一份 Mesa 26.3.1 Venus 二进制反汇编对照。SIGSEGV 地址为 0，栈由 Firefox、Mesa EGL、Gallium/Zink 进入 libvulkan_virtio.so。链接寄存器落在 vn_device_memory_import_dma_buf+0x60，紧随间接调用。对应 vtest 后端声明 has_dma_buf_import=false，且 create_from_dma_buf 回调为空。崩溃发生在玄戒首帧出队和 VA 同步成功之后的 Vulkan 外部内存导入，Manet 不走这条 vtest 导入路径。
+
+26.3.1 vtest 补丁增加能力检查，对不支持导入的渲染器返回 VK_ERROR_INVALID_EXTERNAL_HANDLE，保留支持导入的后端和既有导出路径。补丁已针对本地 Mesa 26.3.1 源码通过 git apply --check。尚未编译上机，未验证该错误返回后的浏览器行为。要持续走玄戒硬解，仍需让 vtest 实现外部 DMA-BUF 导入，或提供已验证的替代帧交接机制。此次未采集两组逐项 PRIME 描述符，也未验证 8K 吞吐。
+
+### 2026-12-03 · Venus 导入保护上机与 Mesa 26.2.5 对照
+
+在平板 Guest 用已有 Mesa 源码和 Ninja 增量编译 26.3.1 Venus ICD。隔离会话加载新 ICD，未替换正式 APK。Firefox 161.0 使用同一段 1080p60 H.264、1226×645 网页视口和临时 VA 配置。VA-API 初始化成功，Firefox 读取 NV12 PRIME 描述符并尝试导入第 0 平面。新建 EGLImage 返回 EGL_BAD_ALLOC，Firefox 记录普通视频解码错误并切换软解，未出现该轮 RDD 崩溃。复测样本约 53 秒，浏览器累计报告 24/3169 帧丢弃，后段视频帧回调约 60 FPS。
+
+单独装载已留存的 Venus 26.2.5 ICD，复用相同 26.3.1 Zink/EGL、Firefox、片源和 VA 配置。旧版同样在第一次导入时使 RDD 退出。旧版 minidump 的 PC 为零，空回调上游栈同样经过 Gallium 与 EGL。此前 26.2.5 的 Three.js 验证没有覆盖导入 VA 解码器分配的外部 DMA-BUF。此对照针对 Venus ICD 版本，不代表把整个 Mesa 组件集合回滚。
+
+当前发布的 vtest 协议只有创建与导出缓冲的相关命令。virglrenderer 有 virgl_renderer_resource_import_blob，render server 已有 IMPORT_RESOURCE，Guest vtest 仍没有外部导入请求、返回资源 ID 和能力协商。后续导入应复用现有宿主 API，在独立候选中验证发送单个 DMA-BUF FD、资源归属和失败清理，并确认宿主 Mali 能导入解码器的实际缓冲。未实现或验证持续硬解，所以本轮没有 Venus 硬解冻结、同步耗时和自动慢解回退的长跑数据。测试后关闭隔离窗口、恢复自动图形后端并关闭硬解兼容开关。
+
+### 2026-12-03 · vtest 外部 DMA-BUF 导入与 Firefox 硬解长跑
+
+Mesa 26.3.1 Guest 和 virglrenderer 1.3.0 Android vtest 使用版本 5 协商外部 DMA-BUF 导入。Guest 在同一个 UNIX socket 发送一份 FD，宿主调用 virgl_renderer_resource_import_blob，按会话关联资源并返回 ID。Guest 的 BO 销毁走既有 unref。宿主继续使用正式 libvirglrenderer 和 render server。两端 ARM64 已编译，使用隔离 APK 和临时 Firefox 配置验收。
+
+小米平板 Firefox 161.0、同一段 1080p60 H.264 原速循环，网页视口 1226×645。宿主日志确认 c2.xring.avc.decoder 持续出帧，Firefox 记录 6186 次成功 vaSyncSurface 及 6186 帧 VA-API 交付。Venus 同步中位 16.201 ms、P95 19.291 ms，Manet 既有同探针结果为 15.614/19.131 ms。约 125 秒 Venus 样本，网页累计丢弃 6342/6441 帧，最长约 21 秒连续无新视频帧回调，期间页面仍上报。无 RDD 崩溃或软解回退。Manet 同样持续硬解且会停更，既有约 123 秒样本报告丢弃 5832/7340 帧。网页回调不是物理上屏帧率。
+
+长跑中三次抽样，主要 vtest 子进程与 render server 的打开 FD 数量在 35–37 和 92–94，末次为 35/92。关闭测试窗口后确认该会话的 vtest 与 render server 进程退出。接收端随后加固为拒绝多 FD / 截断消息并关闭收到的多余 FD；重新编译上机短测至少 1546 帧 VA-API，未见导入失败或 RDD 崩溃。FD 数量是抽样，未覆盖逐个资源 ID 的配对或人为故障注入。
+
+外部导入通过，Firefox 1080p60 播放流畅性未通过。恢复原 APK、自动后端并关闭兼容开关，保留源码补丁与隔离候选。Chrome 未纳入测试。
+
+### 2026-12-03 · Firefox ESR 与 mpv 硬解对照
+
+用 Mozilla 官方 Linux ARM64 Firefox ESR 153.8.0（BuildID 20261117185949），在小米平板的 Manet 会话用独立配置播放同一 1080p60 H.264。玄戒 c2.xring.avc.decoder 持续出帧，Firefox 交付 5225 帧 VA-API。同步耗时中位 17.725 ms、P95 19.441 ms。约 108 秒内网页报告 5125/5221 帧丢弃，最长约 23.2 秒没有新视频帧回调，未自动转入软解。ESR 测试视口 1226×646，先前 Firefox 161.0 为 1226×645。
+
+mpv 在 Manet 原生 Wayland 用同一片源本地文件原速循环、关闭音频，确认 VA-API 和玄戒，不使用软解。74.76 秒收到 4457 个 VA 回包，约 59.62 帧/秒，完整 5 秒区间最低约 58 个回包/秒。3938 次公开 VA 同步中位 1.4045 ms、P95 3.527 ms。mpv 渲染掉帧计数按三次循环重置累计增加 521，解码器掉帧计数为零。回包速率与片源标称帧率均不用于推断物理上屏帧率。这轮没有验证 mpv 实际稳到 60 帧。
+
+相同 token 的提交和取帧对齐后，ESR 5226 次提交没有一次与上一帧同时在途。mpv 4463 次提交中 4455 次与已有帧重叠，在途数中位 6、最高 7。两组共用 VA 驱动、玄戒解码器和 Manet。该结果解释了 mpv 为什么能维持接近 60 个解码回包每秒，也保留了播放端仍会丢帧的事实。
+
+Firefox 161.0 完整官方源码已核对 SHA-512，并在平板隔离目录应用慢解计时补丁。首次 configure 的 Python 原生加速依赖存在版本冲突，使用 Mozilla 的 vendored 模式恢复。第二次 configure 已通过 C/C++ 编译器及链接器探测，定位到 Ubuntu 缺少 ALSA 开发包；已启动补装构建依赖后自动重试 configure 和 build。当前没有带补丁的 Firefox ARM64 可执行文件或 Manet/Venus 回退长跑结果。
+
+2026-12-03 构建续查：Ubuntu 构建依赖已安装，configure 通过 ALSA 和 PulseAudio 探测，随后确认 Gecko 161.0 要求 Rust 1.95.0，Ubuntu 自带 1.93.1。Rust 1.95.0 已独立安装。用平板原生 glibc loader 直接运行 rustc 和 cargo，均能打印 1.95.0；在 ASL 会话的 Linux 路径映射加载环境中，同一 rustc 单线程停在 futex，无法完成 --version。缩小预加载库集合和开启即时符号绑定后仍未得到可用工具链。保留已应用补丁的源码及真机播放脚本，尚无可部署的 patched Firefox。自动后端与兼容模式关闭状态已复原。
+
+### 2026-12-03 · 原版 Firefox 串行硬解的驱动侧优化范围
+
+现有 VA 路径已经用 VDEC_RECEIVE_PENDING 在一次 socket 往返里按 token 匹配输出 surface。宿主内部先 peek 再消费已缓存的 MediaCodec 输出索引，不会为同一帧再调用 dequeueOutputBuffer。MediaCodec 已尝试标准 low-latency、实时优先级和 120 operating-rate，配置成功不证明玄戒接受这些提示。此前异步回调候选未改善实际回包延迟。
+
+仍处在逐帧关键路径上的是 getOutputBuffer、DMA-BUF 写同步开始、NV12 拷贝、写同步结束、releaseOutputBuffer 和 socket 回包。现有真机数据只把 native take 到 VA 回包合计量到中位 1.218 ms、P95 2.727 ms，无法归因到其中某个调用。下一轮可在原版 Firefox 上把这些点按 token 分开计时；如果 releaseOutputBuffer 占比足够，可以在 DMA-BUF 写同步完成后先回包，再归还 MediaCodec 缓冲，使 Firefox 准备下一包与缓冲归还重叠。仍需验证失败处理、解码器生命周期和 NV12 逐帧校验。驱动无法替 Firefox 提前提交尚未送来的下一帧，本次只核对现有数据和源码，未部署新驱动。
+
+### 2026-12-03 · 硬解提前回包与 1080p30 稳定性
+
+隔离候选在 NV12 拷贝及 DMA-BUF 写同步成功后先回包，再归还 MediaCodec 输出缓冲。socket 处理线程仍在接收下一请求前完成归还。DMA-BUF 同步失败不交付帧，EINTR/EAGAIN 重试。仅 VDEC_RECEIVE_PENDING 成功交付采用提前回包。ARM64 编译、APK 安装、真机 FFmpeg 1200 帧 NV12 硬解/软解逐帧 MD5 对照通过。
+
+原版 Firefox 161.0、Manet、玄戒硬解。原 1080p60 片源原速约 78 秒，报告丢弃 3877/4002 帧，最长约 11 秒无新视频帧回调。ATrace 约 2500 帧中，输出读取和拷贝中位/P95 0.629/1.301 ms，回包 0.034/0.131 ms，归还 0.439/1.072 ms。归还已放到回包之后，当前量级不足以消除 60 帧冻结。
+
+同一内容转成 1080p30 H.264 原速循环，无音频。候选约 73 秒报告丢弃 3/2194 帧，旧包对照约 45 秒报告丢弃 1/1349 帧。两组均确认连续 VA-API 帧、无自动回退、无整秒视频帧回调停更。当前稳定结果适用于该 30 帧片源，不能归因于提前回包。保留源码及隔离构件，正式 APK 及自动后端已恢复，兼容模式关闭。Chrome 未测试。
+
+### 2026-12-03 · 含 B 帧的 1080p24/30 稳定性
+
+正式 APK、原版 Firefox 161.0、Manet，使用相同测试内容重新编码为 1920×1080 H.264，24 和 30 FPS 两组均有 B 帧，ffprobe 均报告 has_b_frames=2。两组均初始化 VA-API，随后逐帧同步约 2 秒连续超时，Firefox 转入软解。30 FPS 组第一次超时之前可见三个输入 token 且无 VA 回包。该故障与无 B 帧 1080p30 已通过的稳定性结果应分别记录。
+
+同一 B 帧 1080p30 的 FFmpeg 硬解读回也在 Surface 0x3 同步超时，未完成逐帧校验。mpv 选择 VA-API，仍记录六次 hardware accelerator failed to decode picture。本问题涉及通用驱动路径。源片 SPS 声明 max_num_ref_frames=4、max_num_reorder_frames=2、max_dec_frame_buffering=4。当前 VA 重建以参考帧数作为重排深度。隔离诊断将该片源重建的重排深度单独设为原值 2 并重新编译，FFmpeg 仍超时，Firefox 仍回退，故该字段差异不足以解释失败。未提交硬编码修改。平板恢复自动后端并关闭兼容模式。
+
+### 2026-12-03 · Codec2 完成到同步取帧的唤醒分段
+
+原版 Firefox、Manet、玄戒、原速 1080p60。隔离 APK 加 ATrace，按 MediaCodec 输出 token 匹配 1200 帧，并用同线程调度事件切分。1196 帧在 Codec2 onWorkDone 标记出现前已进入 dequeueOutputBuffer。中位/P95 为：入队到 onWorkDone 标记 12.593/14.611 ms，标记到取帧线程最后一次唤醒 2.618/5.825 ms，唤醒到首次上 CPU 0.014/0.221 ms，上 CPU 到 API 返回 0.034/0.074 ms。最后一次唤醒是调度代理指标，尚未把具体 MediaCodec Handler、回调派发或 BufferChannel 的工作分开。主要可见等待发生在线程被唤醒前，提高 ASL 接收线程优先级只能影响唤醒后的少量时间。
+
+本轮仅增加诊断探针。Firefox 仍在持续交付 VA-API 帧，但网页约 42 秒报告丢弃 2037/2157 帧。已关闭测试窗口、恢复原 APK 和自动后端，兼容模式关闭。
+
+### 2026-12-03 · MediaCodec 输出前的框架拷贝
+
+复用同一次 Firefox 1080p60 Perfetto 数据，在同一 token 的 CodecLooper 调用栈上匹配 1875 帧。中位/P95（ms）：onWorkDone 到取帧 2.716/5.657，sendOutputBuffers 2.423/5.256，其中框架 ImageCopy NV12→NV12 为 2.037/4.783，GraphicBlock map 为 0.220/0.310。sendOutputBuffers 返回到取帧只剩 0.182/0.684。该拷贝位于 MediaCodec 字节缓冲输出路径，早于 ASL 自己将输出拷入 VA DMA-BUF 的环节。
+
+用同一 MP4 在平板运行独立 NDK Surface 探针，先后配置 AImageReader PRIVATE GPU 采样和 YUV_420_888 CPU 读取，两组均成功创建玄戒解码器和输出块池，均提交六个输入后停在无输出。尚无 AHardwareBuffer 或 Surface 延迟样本。探针使用容器的原始码流，未附加 ASL 重建参数，当前结果也不能确定是否为 Surface 配置本身限制。先对照相同探针的字节缓冲输出和多帧输入，确认首帧并取得可用 AHardwareBuffer，再评估 VA 导出，未改正式 APK。
+
+### 2026-12-03 · Surface 探针的字节缓冲基线对照
+
+同一独立 NDK 探针允许多输入包在途，对照 byte buffer、PRIVATE GPU Surface 和 CPU 可读 YUV Surface。原 MP4 和此前能在 ASL 中稳定播放的 1080p30 控制均在独立探针中入队六包后无输出，ASL 应用 UID 下的 byte buffer 和 PRIVATE 对照同样未出帧。用现有 ASL VA 路径硬解该 1080p30 控制的 120 帧成功，并抓取重建后的 H.264。将其重新封装进 MP4，或按 ffprobe 解析的 Annex B access unit 回放给独立探针，仍未复现可用的 byte buffer 基线。此处原始包的边界经过重解析，且探针调用路径和正式桥不同。
+
+独立探针的失败不能用来判断 Surface 本身是否支持。下一次隔离对照应放到已验证出帧的 ASL MediaCodec 会话内部，保留原有提交、取帧和时序，用配置开关只替换输出目标。正式 APK、自动后端和兼容模式关闭状态已恢复。
+
+### 2026-12-03 · 正式解码桥的 Surface 首帧
+
+隔离诊断 APK 在已验证的 ASL VA 解码桥里只替换 MediaCodec 输出目标，保留配置、输入和 VA 取帧入口。用此前可稳定硬解的 1080p30 片源，玄戒 c2.xring.avc.decoder 在小米平板连续交付前四个输出 token。每个输出 releaseOutputBuffer(render=true) 后，PRIVATE GPU AImageReader 成功取到 AHardwareBuffer，时间戳按 token 对应，缓冲报告 1920×1088 与格式 0x23。诊断分支取得缓冲后主动返回错误，尚未向 VA 导出，FFmpeg 因此无法输出画面。独立探针之前的停顿在 MediaCodec 出队前，正式桥换 Surface 能出帧，不能据此解释独立探针具体哪项输入或调用差异导致停顿。
+
+此前记录的 2.037/4.783 ms 框架 NV12 拷贝在 ASL 图形进程的 CodecLooper 内执行。Surface 避开应用端字节缓冲读取路径，是否确实少拷贝、是否能保留 DMA-BUF 同步和正确布局、以及 CPU 能降多少，仍需在连续交付后同片源 A/B 计时。该收益仅针对视频解码输出相关 CPU。原 APK、自动后端及关闭兼容开关已恢复。
+
+### 2026-12-03 · Surface 连续交付与 CPU 可读路径的成本
+
+隔离候选使用 CPU 可读 YUV_420_888 AImageReader，在正式桥中按 token 验证时间戳，读取 crop、行跨度和像素跨度，拷入原有 VA NV12 DMA-BUF。小米平板玄戒缓冲报告 1920×1088、行跨度 1920/1920/1920、像素跨度 1/2/2。FFmpeg 读回 120 帧与软解 NV12 逐帧 MD5 一致。原版 Firefox 161.0 在 Manet 以 1080p30 原速循环约 48 秒，1457 帧 VA-API，网页掉帧 4/1438，无整秒停更或软解回退。
+
+同一原始 1080p60，约 48 秒中仍有 29 秒无新视频帧回调，网页掉帧 1752/1820。vaSyncSurface 中位/P95 26.918/50.756 ms。1590 帧 ATrace 中，renderOutputBufferAndRelease 为 0.383/1.080 ms，返回到 VA 回包为 14.348/37.940 ms。后者包含等待 AImage、读取平面以及 NV12 拷贝，目前没有把三项独立计时。候选图形进程未出现此前 Codec2 的 ImageCopy NV12 和 copyToMediaImage 标记，CPU 可读 Surface 路径把主要成本转移到后续交付，未证明 CPU 有净收益。直接导入 GPU 缓冲仍未验证。已恢复正式 APK、自动后端并关闭兼容模式。
+
+### 2026-12-03 · Mali 直接采样玄戒解码 AHardwareBuffer
+
+隔离 APK 延续正式 VA 解码桥的输入链路，PRIVATE GPU AImageReader 取得 1920×1088 的解码 AHardwareBuffer。宿主 Android EGL 用 EGL_NATIVE_BUFFER_ANDROID 导入，绑定 GL_TEXTURE_EXTERNAL_OES，Mali-G2-Ultra-NX MC16 通过外部纹理着色器采样。前三个 token 导入与绘制均返回无错误，16×16 诊断渲染目标均有 256 个非黑像素，哈希依次 c51c1f90、b21d94a1、7b89f3ea。探针只读回 GPU 绘制后的诊断小图，从未 CPU 映射解码缓冲。哈希证明实际采样内容变化，未做颜色精度或全帧校验。
+
+缓冲仍由当前 AImage 持有，GPU 采样及诊断读回完成后才销毁并归还。诊断结束主动终止 VA 交付，所以没有导出给 Linux 应用、长跑延迟或 CPU 数据。待建立标准 VA PRIME 或 GPU 消费路径，验证格式、同步与跨帧寿命；Android EGL 能采样不代表 Linux VA 能直接导入。恢复原 APK、自动后端和关闭兼容模式。
+
+### 2026-12-03 · 解码 AHardwareBuffer 的 EGL 与 Vulkan PRIME 能力
+
+小米平板隔离 APK 对已成功导入并由 Mali 采样的玄戒解码 EGLImage 查询 Android EGL 扩展。EGL_MESA_image_dma_buf_export、EGL_EXT_image_dma_buf_import 和 modifiers 均未公布，EGL_ANDROID_native_fence_sync 已公布。因此未能从 EGL 获得可供标准 VA PRIME 使用的 FD、FourCC、跨度、偏移或 modifier。
+
+Android Mali Vulkan 公布 AHB、external_memory_fd、external_memory_dma_buf 和 DRM modifier 扩展。对 NV12 与 RGBA8 的采样用途查询 DRM modifier，线性布局及可用 modifier 返回 externalMemoryFeatures=IMPORTABLE、exportFromImportedHandleTypes=0，只声明 DMA-BUF 导入，未声明将 AHB 转为可导出 DMA-BUF。查询是格式能力，不等于执行了 Vulkan AHB 导入或重导出。正式 APK 已恢复。保留原分配器生成 VA DMA-BUF 的方案仍可试用，即宿主 GPU 采样解码 AHB，再写入预先分配且已验证可导入的 VA 缓冲。该 GPU 转拷路径还未上机，也没有 CPU 或耗时收益数据。
+
+### 2026-12-03 · Mali 写入 VA 同类线性 DMA-BUF
+
+使用 Android NDK 独立 Vulkan 探针在小米平板运行。通过 ASL 解码缓冲使用的 /dev/dma_heap/system 分配 1920×1088 NV12 大小（3,133,440 字节），让 Mali-G2-Ultra-NX MC16 以外部 DMA-BUF 导入，缓冲用途为 TRANSFER_DST 与 STORAGE_BUFFER。用 vkCmdFillBuffer 交替写入 120 种已知模式，逐次等待 Vulkan fence，再按 DMA_BUF_IOCTL_SYNC READ START/END 读回校验全部 783,360 个 32 位字。首轮全部一致，提交到 fence 中位/P95 1.257/1.346 ms。该时间仅代表已知模式写入与同步，不包含采样、视频转拷、VA 回包或 CPU 校验。
+
+这个探针验证 GPU 可以写入 ASL 同类分配并按线性字节布局交付数据。还需要把真实解码 AHardwareBuffer 的 Y/UV 连接到 GPU 源路径，向标准 VA 导出并用视频逐帧校验。未改正式 APK 和默认图形后端。
+
+### 2026-12-03 · Mali 将玄戒解码 AHB 转写到 VA 线性 NV12
+
+小米平板隔离 APK 用 PRIVATE AImageReader 接收 c2.xring.avc.decoder 的 1920×1088 AHardwareBuffer。Mali Vulkan 用外部格式 0x107 和 identity 采样读取 Y、Cb、Cr，由 compute shader 打包写入已有 VA 线性 DMA-BUF。等队列完成才归还 AImage 和回复 VA。解码源未走 CPU 平面读取。FFmpeg 使用同一段 1080p30 H.264 做软解和 VA-API 硬解读回，120 帧可见 NV12 数据的逐帧 MD5 全部一致。
+
+原版 Firefox 161.0、Manet、同一视频原速循环、1226×645 CSS 视口。常规轮采样 58.25 秒，视频帧回调速率中位 29.91，预热后最低单秒 28.80，浏览器统计掉帧 2/1741，未观察到整秒停更。计时轮采样 63.34 秒，同为 29.91 帧/秒中位，最低单秒 24.98，掉帧 154/1895，未观察到整秒停更。两轮均通过 Firefox VA-API 日志或宿主解码回包确认硬解。视频帧回调为浏览器侧观测，未独立统计 SurfaceFlinger 实际呈现。
+
+计时轮原生转写 1919 次，中位 16.286 ms，P95 21.577 ms，最大 30.973 ms。耗时包含 AHB 和 DMA-BUF 导入、逐帧 Vulkan 对象创建、提交及队列等待，不是纯 GPU 时间。Android 图形壳进程 dev.asl:x11 以 2 秒间隔采样 22 次，CPU 中位 78.75%，P95 84.5%，峰值 85.5%，100% 表示一个逻辑核。该进程同时包含图形和编解码桥。计时轮掉帧高于常规轮，目前不能归因于日志或 GPU。未验证 1080p60 稳定性。
+
+可复现代码位于 dependencies/runtime/codec/experiments/mali-ahb-nv12。下一轮优先复用转换、管线、命令池和按生命周期管理的导入缓冲，分别量化 CPU 建对象开销和 GPU 栅栏等待，再做同条件无日志 CPU 对照。已恢复正式 APK、自动图形后端和关闭编解码兼容模式。
+
+### 2026-12-03 · Mali AHB 至线性 NV12 资源复用
+
+在隔离 APK 上按解码实例复用转写管线、描述符、命令池、命令缓冲和栅栏，源 AHB 和目标 DMA-BUF 分别缓存，等 GPU 完成后才归还源图像并回 VA。两边均命中的 5786 次转写中，CPU 查找与准备中位/P95 0.011/0.022 ms，命令录制与提交 0.104/0.233 ms，提交返回后等待栅栏 1.867/7.349 ms。统计来自平板 FFmpeg 与 Firefox 测试期间的原生日志。上一版整体转写中位 16.286 ms，采样范围有差异。
+
+同一 1080p30 H.264 素材的 FFmpeg 前 120 帧 NV12 与软解逐帧匹配。将素材循环并按 passthrough 时间戳比较 1200 个帧哈希，1192 帧一致，首个循环尾部零基索引 592–599 不一致。上一版逐帧建对象的 APK 用同一命令出现完全相同的八个索引，未发现缓存引入新的不一致。尾帧原因尚未定位。
+
+原版 Firefox 161.0、Manet、1226×645 CSS 视口，原速循环采样 152.78 秒。浏览器视频帧回调中位 29.93 帧/秒，最低单秒 28.77，掉帧 1/4577，无整秒停更。ASL 图形壳进程 58 次 2 秒 CPU 采样的中位/P95/峰值为 49.5%/52.0%/53.5%，100% 为一个逻辑核。上一轮诊断 APK 的中位为 78.75%，两轮采样时长不同。
+
+Android 亮屏时录制近 18 秒合成输出，对避开 Firefox 欢迎浮层和网页统计文字的视频区域去重，观测到约 30.10 次画面更新/秒，最长间隔 50.94 ms。SurfaceFlinger latency 的第二列为固定旧值，Perfetto 没有收到 FrameTimeline 样本，因此录屏只验证 Android 可见输出，物理面板呈现帧率未独立测得。正式 APK、自动后端与关闭编解码兼容模式已恢复。
+
+### 2026-12-03 · VA 解码上下文结束时排空待交付帧
+
+小米平板使用同一段 600 帧、1080p30、无 B 帧的 H.264 素材。单轮 FFmpeg 的 600 帧软硬解校验完全一致。FFmpeg 同次运行循环两轮时，旧驱动的第一轮 PTS 592–599（以 1/30 秒为单位）失败，第二轮完全一致。软解第一轮和第二轮一致。绕过 Mali、使用正式版 MediaCodec 字节缓冲的结果在同一组 PTS 失败。
+
+在 VA 上下文销毁时记录了仍待交付的 8 个表面，桥接 token 为 593–600。Token 是 VA 自己的提交编号，与本次输入的 FFmpeg PTS 相差 1。原实现把这些表面直接置为空闲，随后 hwdownload 对这些表面同步时得到成功，却读出旧内容。现实现仅在仍有待交付帧时排空旧 MediaCodec，在按 token 写入对应 VA 表面后保留 READY 状态。排空未能完成的表面返回解码错误。Mali 路径仍校验 AImage 时间戳、等待写入栅栏，再回复对应 token。
+
+正式 VA 驱动源码和 APK 内 ARM64 驱动产物已更新。在复用版 Mali 候选上，FFmpeg 循环 1200 帧的 framemd5 整文件与软解完全相同，含每帧 PTS。复现参数为 `-stream_loop 1 -an -fps_mode passthrough`，软解用 `-vf format=nv12`，硬解用 `-hwaccel vaapi -hwaccel_device /dev/mali0 -hwaccel_output_format vaapi -vf hwdownload,format=nv12`。
+
+同一素材、同一 1226×645 CSS 视口，原版 Firefox 161.0 使用 Manet 与 Mali 转写候选，原速循环 152.69 秒。VA-API 持续出帧，视频回调中位 29.94 帧/秒，最低单秒 28.83，掉帧 6/4575，未观察到整秒停更。ASL 图形壳进程 48 次 CPU 采样的中位/P95/峰值为 50.5%/52.0%/54.0%，按单核 100%。前一轮为 49.5%/52.0%/53.5%，中位增加 1 个百分点，P95 持平。
+
+正式 APK 通过默认 VA 驱动安装路径加载新驱动，使用正式字节缓冲后端重新通过 1200 帧与 PTS 全量校验。测试窗口已关闭，保留含修复的正式 APK，恢复自动图形后端与关闭编解码兼容模式。
+
+### 2026-12-03 · 正式 APK 启用 Mali 转写与缓冲复用
+
+正式 APK 同时更新 Android 解码桥和 Ubuntu VA 驱动。现代 VA 会话按
+Mali Vulkan、DMA-BUF 导入能力、NV12 布局和 Surface 启动结果选择
+转写路径，复用管线及导入缓冲。旧协议和启动探测不通过时使用
+MediaCodec 字节缓冲。活动会话转写失败会报解码错误，后续会话
+在同一桥服务里使用字节缓冲。两条路径均依赖现有编解码兼容开关。
+
+小米平板上用正式 APK 测试自动图形后端，实际选择 Manet。FFmpeg
+使用正式 VA 驱动走 Mali 验证 1200 帧 PTS 与 NV12 哈希完全匹配。
+同一个宿主 APK 通过旧协议显式选择字节缓冲，也通过同一校验。
+
+从正式 Firefox 图标入口启动 /usr/bin/firefox，原有配置直接打开
+同一 1080p30 测试页。Android 日志在每轮回绕后均确认
+c2.xring.avc.decoder 和 Mali NV12 首帧交付。163 秒视频帧回调
+中位 29.94、最低单秒 28.83 帧/秒，掉帧 2/4878，未观察到整秒停更。
+图形壳 CPU 65 次采样的中位/P95/峰值为 50.5%/52.5%/53.5%，按单核
+计。前次隔离构建为 50.5%/52.0%/54.0%，本次 CSS 视口为
+1363×695，前次为 1226×645。测试页和窗口已关闭，保留正式 APK、
+自动图形后端，恢复原来关闭的编解码兼容开关。
+
+### 2026-12-03 · 正式 Mali 转写回归 VLC、mpv 和 Chrome
+
+小米平板使用正式 APK、自动图形后端（选中 Manet）和同一段 1080p30 H.264 素材。静音原速循环，三款分别约 125 秒。VLC 选择 VA-API，mpv 使用 Wayland/OpenGL 与 VA-API，Chrome 使用已验证的启动参数指定 /dev/mali0 和 X11，并用隔离配置。宿主日志确认三款均创建 c2.xring.avc.decoder，并交付 Mali NV12 首帧。Chrome 日志另有 VaapiVideoDecoder 创建记录。
+
+| 应用 | Mali 路径录像像素更新/秒 | 最长像素更新间隔 | 播放端掉帧 | ASL 壳 CPU 中位 Mali / 字节 | 播放器 CPU 中位 Mali / 字节 |
+| --- | ---: | ---: | --- | ---: | ---: |
+| VLC | 29.89 | 125 ms | 36 秒对照中两边播放器均报 0 | 40.0% / 49.0% | 13.0% / 13.0% |
+| mpv | 29.81 | 151 ms | Mali 长跑和字节对照均为 0 渲染、0 解码掉帧 | 30.5% / 43.5% | 19.0% / 22.0% |
+| Chrome | 29.97 | 91 ms | Mali 1/3715，字节 0/1172 | 30.5% / 44.5% | 27.5% / 29.0% |
+
+每款 Mali 录像约 46 秒，字节缓冲控制录像约 26 秒，裁掉 UI 后按视频像素变化去重。两条路径均未检出黑屏或整秒停更。字节缓冲控制由旧版 VA 客户端显式选择，仍走玄戒硬解。三款的字节缓冲视频区更新分别为 29.90、30.01、30.07 次/秒。VLC 另用 oldrc 统计进行等参数的短轮 CPU 对照，长轮的 Lua CLI 空输入诊断干扰播放器 CPU，表中的 VLC CPU 来自短轮。CPU 以单核 100% 计。Chrome CPU 为采样中可见浏览器进程合计，ASL 列为图形壳，不含 Android 编解码服务。录屏表明 Android 合成画面变化，数据不等同物理面板扫描或逐帧呈现。未改代码、系统权限或正式 APK，测试窗口已关闭，恢复原来关闭的编解码兼容开关。
+
+### 2026-12-04 · 正式 APK 的 1080p30 B 帧入口回归
+
+同一小米平板的正式 APK、自动选择 Manet。素材 asl-stability-bframes30.mp4 为 H.264 High、1920×1080、30 fps、600 帧，ffprobe 确认 has_b_frames=2。FFmpeg 正式 VA-API 路径使用玄戒和 Mali 转写并交付首帧，但 hwdownload 在同步表面时仍报 VA_STATUS_ERROR_TIMEDOUT（38），只完成前 2 帧。旧 VA 客户端选择字节缓冲后同样超时。试了 1、4、8 解码线程均可复现。
+
+独立探针通过同一正式宿主桥，按原始 Annex B AU 喂入，使用解码输入编号映射 FFprobe 的源 PTS，收到 600 帧，按 PTS 排序后的可见 NV12 与软解逐帧一致。直接送入时，前几个返回 token 为 1、2、4、5、3，分别在提交第 3、4、5、6、7 个 AU 后出现。导出 VA 重建候选的 600 个 VCL NAL 与原始切片逐字节一致，该候选码流软件解码的 600 个可见 NV12 哈希也一致。Android 公开的玄戒厂商参数没有发现等价于 Qualcomm picture order 的公开开关。
+
+隔离试验分别检查了 VA 等待期间让出驱动锁、PPS 默认参考列表、传入原始 SPS/PPS 和 POC 时间戳。个别运行正确交付 596 或 598 帧，所有已交付帧都匹配，但启动或尾部同步仍可能超时。同时把 1200 帧输出上限置于第三轮输入之前做循环验证，仍未通过。当前证据范围落在标准 VA 路径的提交、重排与排空交界，还未定位唯一根因。所有试验性源码变更已撤回，正式 APK 未替换。未启动四款播放器长跑，测试结束后恢复兼容开关关闭。
+
+### 2026-12-04 · B 帧同 PTS 的 VA、玄戒与 Mali 分段证据
+
+解码编号以原始 FFprobe 包 PTS（时间基 1/15360）映射。正式链路的诊断构建在 VA 表面 3 等待 token 4 超时，源 PTS 1024（66.667 ms）。包 5 已成功进入 MediaCodec，超时前已提交到 16。token 1 和 2 均有玄戒输出、Mali 时间戳校验与完成标记、宿主回包和 VA READY。token 4 没有任何玄戒输出，也没有进入 Mali；X_VPU 同期报 RefPicListReordering 的 Too many reordering commands、DEC_NALU_HEADER_ERROR 和 DEC_SLICE_DATA_ERROR。该轮后续 EOS 只收到空 EOS，没有追回 token 4。原始 Annex B 直送对照在提交第 5 包后成功输出 token 4，整段 600 帧校验通过。
+
+原始 PPS 的 L0 默认参考索引为 1，旧 VA 重建从 IDR 取到 0。只在隔离 Guest 驱动中按当前画面有效参考数重建 PPS 后，相同 PTS 的 token 4 在玄戒出帧、Mali 转写和 VA 回包均通过。单轮 596/600、两轮 1196/1200，所有已交付帧的 NV12 哈希按 PTS 对齐均一致。第一轮回绕前的 600 帧在两轮测试中全部通过。
+
+候选剩余失败集中于最终 EOF。单轮与循环最终段都在已提交 600 包时等待 token 596（本轮 PTS 305152，19.867 秒）。FFmpeg 的 hwdownload 已经等待超时，VA context 销毁才触发 MediaCodec EOS，随后看到 token 596、598、600、599 的真实输出，Mali 转写完成且同 token 回包。VA 现有交互没有在这次同步之前把解码 EOF 传到宿主。启动 PPS 修正与最终排空是本轮分别观察到的两个问题。逐画面 PPS 候选还需覆盖多切片和参数集变化，未合入正式驱动。两种 FFmpeg 校验仍差最终四帧，按门槛未启动四款播放器长跑。平板恢复正式 APK、AUTO 后端和关闭兼容模式。
+
+### 2026-12-04 · 通用 PPS 重建和 FFmpeg 排空边界
+
+Ubuntu VA 驱动现在读取切片头的 PPS ID 和参考数覆盖标志。每张图先汇集各切片，只从未覆写的切片推导默认参考列表。在访问单元提交前生成对应 ID 的 PPS。IDR 同时重新生成 SPS。有效默认值冲突会报 VA 参数错误。正式 APK 的 ARM64 VA 驱动已同步更新。
+
+小米平板经玄戒和 Mali NV12 路径，用两段各 75 帧 H.264 拼接校验。两段均带 B 帧且每帧四切片，PPS ID 为 2 和 3，参考帧配置分别为 2 和 4。trace_headers 验证了切片起点 0、2040、4080、6120 和两个非零 PPS ID。拼接后附第三段用于保持连续输入，校验前两段，共 150 帧，NV12 和 PTS 与软解完全一致，跨参数集切换成功。正式 APK 默认装载路径复测 150/150 通过，安装驱动 SHA-256 与 APK 内资产一致。无 B 帧旧素材两轮循环 1200/1200 也通过。
+
+原有 B 帧素材的原版 FFmpeg 单轮和两轮循环分别完成 596/600、1196/1200，已交付部分 NV12 和 PTS 全部相同。最终 EOF 均仍缺四帧。FFmpeg 通用解码入口在 avcodec_send_packet 空包时进入 drain，H.264 的 h264_decode_frame 空包分支直接调用 send_next_delayed_frame，释放 H.264 自己的延迟队列。VAAPI 的 vaDestroyContext 在 uninit，hwdownload 在帧映射前调用 vaSyncSurface，现有 VA 解码接口没有对应解码 EOF 通知。可行改动点是 FFmpeg 真正知道最后一个 AU 已提交的后端 drain 回调，先向 ASL 桥传显式结束信号，然后返还延迟帧。也可以在隔离验证中从这个生命周期点提前结束 VA context 并保留已分配的输出表面，验证现有 teardown 排空契约。未加入推测 EOF 的超时逻辑。两种 B 帧完整校验未通过，未开始播放器验收。平板保留 PPS 修复 APK，恢复关闭编解码兼容模式。
+
+### 2026-12-04 · 隔离 FFmpeg 显式 EOF 真机通过
+
+使用独立编译的 FFmpeg 8.0.1。H.264 解码端收到空包后，在返回延迟 AVFrame 之前结束当前 ASL VA 上下文。正式 ASL APK 使用此前的 PPS 修复和现有 teardown 排空链路。FFmpeg 只在匹配 H.264 VA-API 和 ASL VA 驱动的会话调用该实验路径。
+
+同一段含 B 帧的 1080p30 H.264，单轮 600 帧和循环 1200 帧的软硬解 framemd5 文件逐字节相同，包含 PTS。libva trace 在三个段分别记录 600 次成功 vaEndPicture，最后一次提交到 vaDestroyContext 成功返回分别为 38.888、38.741、36.976 ms。与宿主对时后，三个段的玄戒输入 EOS 分别比此前超时位置的 vaSyncSurface 早约 116、122、115 ms。玄戒日志也记录了每段的输出 EOS。首帧日志确认使用 Mali NV12 转写。三次均由 FFmpeg 明确收到 EOF 触发，未等待 VA 同步超时。
+
+隔离补丁和复测命令保存在 dependencies/runtime/codec/experiments/ffmpeg-asl-eof。正式通用方案需将客户端 EOF 信号与 VA 上下文销毁拆开。FFmpeg 可以在硬件解码后端统一传递，驱动把显式排空映射到已有 VDEC_DRAIN，seek 或重启另走重置。四款播放器和正式 APK 未做修改，恢复关闭编解码兼容开关。
+
+### 2026-12-04 · ASL VA 显式排空、seek 重置与正式 APK 回归
+
+ASL VA 驱动提供通过 vaGetLibFunc 查询的 vaASLDrainDecodeV1 和 vaASLResetDecodeV1，分别调用 VDEC_DRAIN 和 VDEC_FLUSH。显式排空从 FFmpeg H.264 最后一个 AU 处理完后的空包分支进入，VA 上下文和已填充表面保持有效。排空失败返回解码状态，未交付表面失效。重复 EOF 进入同一已完成操作，宿主只收到一次 EOS。seek 独立重置，旧客户端的销毁时排空兼容路径仍保留。已显式排空的上下文在销毁时不重复排空。
+
+隔离版 FFmpeg 8.0.1 通过可选函数查询调用两个接口。为帧线程保存的硬件后端状态加上暂停工作线程后的 flush 回调，实际进入了 VA 重置。通用驱动产物打包安装后，从正式路径装载，SHA-256 与 APK 资产相同。四款播放器的构建及启动配置未改动。
+
+小米平板以同一带 B 帧的 1080p30 片源复测。单轮 600/600 帧与循环 1200/1200 帧的软硬解 framemd5 整文件一致。最后 AU 提交完成后，单轮、首次循环及最终尾部均有 C2X 输入 EOS 记录。单轮玄戒收到 EOS 在本地时间 14:08:32.911，此前超时帧 PTS 305152 于 14:08:33.025 进入 vaSyncSurface，间隔 114 ms。循环首轮同项 14:08:37.335 至 14:08:37.458，间隔 123 ms。
+
+seek 探针用同一个 FFmpeg AVCodecContext，先取 80 帧，再回到 0 取完整 600 帧，EOF 后再 seek 到 10 秒取 300 帧。两次均记录显式 ASL reset 及玄戒 flush，随后 FFmpeg 可以重建原生解码上下文。三个阶段共 980 帧，软件与玄戒/Mali 的 NV12、PTS 逐条一致。正式 APK 保留，兼容开关恢复关闭。
+
+### 2026-12-04 · 玄戒解码顺序探针与免改应用的约束
+
+小米平板以 MediaExtractor 读入 600 帧带 B 帧的 1080p30 H.264，给 c2.xring.avc.decoder 直接提交原始访问单元。把输出时间戳映射回输入访问单元编号。默认 PRIVATE ImageReader Surface 的返回顺序开头为 1、2、4、5、3。喂完整段并等待输出稳定，只收到 598 帧。提交真实 EOS 后，最后才收到编号 600、599。探针未调用 VA-API，可区分 MediaCodec 输出与 ASL 表面匹配。
+
+Surface 对照覆盖 Android low-latency、玄戒厂商参数 idr-output-immediately=1、num-out-dir=0 和 1。另以输出重排参数和字节缓冲加 num-out-dir=1 测试。所有对照仍按显示顺序交付，EOS 前 598 帧、之后补齐 600 帧。设备 CCodecConfig 日志识别两种玄戒厂商参数；尝试的 output-reorder-depth 与 output.reorder.depth 字符串没有 C2 映射。结论限于当前固件和已测介面，没有发现可用的逐图片提前交付开关。
+
+设备有 /dev/xring_vdec，属 system:camera，ASL 同 UID 的 run-as 检查未获读写访问。当前配置没有标准 /dev/video* 或 /dev/media* 节点。未改设备权限、系统组件、APK 或应用。由于没有通过解码顺序的前置验证，没有引入 VA 写回改动，也没有把隔离 FFmpeg 的既有结果记作原版 FFmpeg 600/1200 或 seek 通过。用户要求正式解法限定在 ASL 自己维护的驱动和运行时，不维护通用应用补丁。
+
+### 2026-12-04 · DroidSpaces 直通对照及 FFmpeg 临时兼容入口
+
+DroidSpaces 通过 /dev/video32 直接使用高通 msm_vidc 的 V4L2 解码接口，设备权限由其平台提供。小米平板从实际 ASL 图形会话（untrusted_app_34，UID 10290）以 O_RDWR|O_NONBLOCK 打开相应设备。/dev/video0、/dev/video32、/dev/media0 均返回 ENOENT；玄戒私有节点 /dev/xring_vdec 返回 EACCES。当前 Manet 的 Mali-G2-Ultra MC16 枚举未见 Vulkan Video H.264 解码扩展。这些结果限制于当前固件和普通应用权限。没有修改节点权限、系统组件和播放器。
+
+在平板 Ubuntu 把已有的显式排空 FFmpeg 8.0.1 最小构建安装到 /home/asl/.local/bin/ffmpeg-asl-eof。系统命令仍解析至 /usr/bin/ffmpeg，版本 8.0.1-3ubuntu2。没有改变默认 FFmpeg 或播放器配置。独立入口在小米平板复测同一段 1080p30 B 帧素材，单轮 600/600，循环 1200/1200，帧哈希和 PTS 与软解完全一致。相同补丁版 libavcodec 的 seek 探针 80 + 600 + 300 帧通过。日志明确显示 EOF 调用 ASL drain 和 seek reset，未依据超时触发排空。上述通过结果属于显式排空补丁版，原版 FFmpeg 的驱动免改路径尚未通过。
+
+该入口是临时、显式选择的 H.264 验证构建。待 ASL 在普通应用权限下获得逐图片解码结果，并让原版 FFmpeg 通过相同单轮、循环和 seek 对照后退役。测试窗口退出，编解码兼容模式恢复关闭。
+
+正式交付改为由 ASL 维护完整的 Ubuntu FFmpeg 包，替换自带包并保留标准 ffmpeg 命令。完整包通过功能覆盖和真机硬解回归后删除临时验证入口。不建议用户自行更新或覆盖 ASL 提供的 FFmpeg 及配套库。上述真机数据仍属于临时验证构建。
+FFmpeg 硬解兼容构建由 ASL 维护，暂不建议用户自行更新或替换相关构建。若后续提供系统替换包，由 ASL 负责版本更新和回归验收。
+
+## 玄戒硬件解码扩展计划
+
+H.264 完整 FFmpeg 包的真机回归通过后，在普通 ASL 进程通过 MediaCodec 枚举玄戒硬件解码器。按 MIME、profile、level、位深和实际支持的分辨率整理能力表，并用真实码流验证。逐个格式接入 VA-API，确认解码、逐帧 NV12 或对应高位深像素校验、重排、EOF 排空、seek 和表面导出后，再公开对应 profile。复用现有 AHardwareBuffer 与 Mali 转写路径。继续保留应用的标准软件解码兜底。
+
+## 2026-12-04 完整系统 FFmpeg 真机验收
+
+小米平板 Ubuntu 从 `7:8.0.1-3ubuntu2` 升级到 ASL 维护的
+`7:8.0.1-3ubuntu2+asl1`。沿用 Ubuntu 完整打包规则。一次 apt
+事务升级 FFmpeg 和安装中的七个配套库，无包被移除，dpkg 审计无未配置包。
+
+- 系统 `/usr/bin/ffmpeg` 的编码器、解码器、封装格式和滤镜列表与原版一致。
+  合成 H.264/AAC MP4 的编码、封装与双轨解码通过。
+- Manet 图形会话启用 ASL 视频编解码兼容模式，使用
+  `c2.xring.avc.decoder`。带 B 帧的 1080p30 素材单轮 600 帧、两轮
+  1200 帧，NV12 帧哈希与 PTS 全部和软解一致。
+- 同一系统 libavcodec 的 seek 探针按 80、600、300 帧三段通过。
+  软硬解结果一致，日志包含显式排空与重置。
+- 删除平板临时 `ffmpeg-asl-eof` 入口和对应验证可执行文件。恢复原图形
+  后端设置和视频编解码兼容开关。测试素材和结果保留供后续对照。
+- 新 APK 随包携带八个 deb。平板覆盖安装后，从原版 Ubuntu FFmpeg
+  重新走 ASL 自动升级入口，系统版本和初始化标记均确认是补丁版。
+  全新 Ubuntu 安装也接入同一安装函数。未清空平板进行首次安装复测。
+
+## 2026-12-04 FFmpeg 8.0.4 真机验收
+
+复用 Ubuntu 标准版和扩展版打包配置，加入适配 8.0.4 的显式排空与
+seek 重置补丁，输出 `7:8.0.4-3ubuntu2+asl1`。先用隔离包跑完
+真机回归，再切换系统包。系统 `/usr/bin/ffmpeg` 保留原功能列表，
+H.264/AAC 编码、封装和解码通过。Manet 会话中玄戒硬解带 B 帧的
+1080p30 单轮 600 帧、循环 1200 帧，NV12 和 PTS 与软解一致。
+系统库 seek 探针 80、600、300 帧三段通过。
+
+新版 APK 随包携带八个运行包。平板覆盖安装后，实测用八个回滚包
+恢复 8.0.1，再由 ASL 正式入口自动升级到 8.0.4。版本标记、FFmpeg
+及 libavcodec 一致，dpkg 审计通过。首次初始化已接入同一安装函数，
+未清空设备重测。构建产物及 APK 已归档，旧版归档保留供回滚。
+
+## 2026-12-04 玄戒 MediaCodec 解码能力
+
+小米平板 M367FC，MediaCodecList 枚举普通、非别名的硬件组件。
+Profile 和 level 取自 Android SDK 常量。分辨率和帧率是
+VideoCapabilities 的查询结果，吞吐以单独实测为准。
+
+| 解码器 | MediaCodec 报告的 Profile 和位深 | 报告的 level | 1080p30/60 | 3840×2160p30/60 | 7680×4320p30/60 |
+| --- | --- | --- | --- | --- | --- |
+| c2.xring.hevc.decoder | Main / Main Still 8-bit，Main10 / Main10 HDR10 / HDR10+ 10-bit | High Tier 6 | 是 / 是 | 是 / 是 | 是 / 否 |
+| c2.xring.vp9.decoder | Profile 0 8-bit，Profile 2 / HDR / HDR10+ 高位深，已验证 10-bit | 5.1 | 是 / 是 | 是 / 是 | 否 / 否 |
+| c2.xring.av1.decoder | Main8 8-bit，Main10 / HDR10 / HDR10+ 10-bit | 6.0 | 是 / 是 | 是 / 是 | 是 / 否 |
+
+三款解码器均未报告 8192×4320p30。VP9 Profile 2 的 12-bit、HDR
+变体以及 8K 仍需独立码流验证。
+
+### 真机码流验证
+
+用系统 FFmpeg 8.0.4 编码 testsrc2 作为可复现输入。640×360、30
+fps 的 HEVC Main/Main10、VP9 Profile 0/2 和 AV1 Main8/Main10
+六组样本各 60 帧，玄戒均输出 60 帧。输出 PTS 与输入时间戳按显示
+顺序一致，全部收到 EOS。另用 3840×2160、60 fps HEVC Main10
+样本验证 12 帧完整输出。这一短样本证明格式可解码，尚未测 4K60
+持续吞吐。
+
+Main10 默认输出 color-format 19（8-bit 平面 YUV）。显式请求
+COLOR_FormatYUVP010（54）后，三个组件在对应 10-bit 样本上都
+交付 P010。HEVC Main10 的 640×360 输出 stride 为 1280 字节，
+共 41,472,000 字节，与系统 FFmpeg 软解转换成 p010le 后逐字节
+一致。两份文件的 SHA-256 都是
+9336a0459a43a0c809741536e964422a8712445df94e835f8640439c1b9818fa。
+
+HEVC Main 与 Main10 还通过了带内参数集测试。配置时移除 csd-0，
+将原始 Annex B VPS/SPS/PPS 放在首个访问单元前。两组均正常排空
+60 帧，PTS 与输出 CRC 和常规 csd-0 路径一致。
+
+### VA-API 接入状态
+
+通用 VA 驱动当前只发布 H.264。现有传输已有 HEVC MIME 分支，
+但 VA Picture/Slice 解析、参数集重建、DMA-BUF 导出和 GPU
+转写仍只覆盖 H.264/NV12。标准 VA HEVC 参数给出参考帧列表及
+短期参考集的计数或位长度，原始 VPS/SPS/PPS 及引用的 SPS
+短期参考集不能直接按字节转发。接入时需验证这些字段如何与
+实际 slice header 一起生成正确的 HEVC 访问单元。Main10 还要在
+既有缓冲交付协议内增加 P010 字节 stride、平面偏移和 DRM
+格式，并对照 10-bit 输出。未发布 HEVC Profile，未进行 VA-API
+seek 或 mpv 硬解上屏验收，播放器保持原样。
+
+复测探针见
+[MediaCodecDecodeProbe.java](../dependencies/runtime/codec/tests/MediaCodecDecodeProbe.java)。
+`p010:` 前缀要求输出 P010，`annexb:` 前缀用于 HEVC 带内参数集测试。
+
+### 补查全部公开硬件视频解码器
+
+去掉 MIME 白名单后，MediaCodecList.REGULAR_CODECS 在同一台平板
+共枚举到六个非别名玄戒硬件视频解码器。除上表的 HEVC、VP9 和
+AV1 外，另有以下三种。
+
+| MIME | Android 报告的 Profile 和 Level | 分辨率查询 | 实测状态 |
+| --- | --- | --- | --- |
+| video/avc | Baseline、Constrained Baseline、Main、High、High10，Level 6 | 4K60、7680×4320p30 | 标准 H.264 路径已验收，High10 未验收 |
+| video/dolby-vision | Profile ID 32、256，Level ID 256（UHD60） | 通用尺寸接口报 4K60、7680×4320p30，单独按 Profile 测 | 未送真实杜比视界码流 |
+| video/vvc | Profile ID 1、4096、8192、2、4，Level ID 1048576 | 4K60、7680×4320p60、8192×4320p30 | 未送真实 VVC 码流 |
+
+此范围覆盖普通 MediaCodec 枚举接口公开的视频硬解，未枚举
+secure/tunneled 组件，也未验证芯片的私有解码接口。
+
+### High 10、杜比视界、VVC 和 HEVC VA-API 前端
+
+| 实测码流 | 分辨率与位深 | 硬解输出 |
+| --- | --- | --- |
+| H.264 High 10 | 1920×1080p30，10-bit | 玄戒 AVC，P010 60/60，PTS 和 EOS 通过 |
+| Dolby Vision Profile 5 和 8.1 | 1920×1080p24，10-bit | 玄戒 Dolby，各 P010 10/10，PTS 和 EOS 通过 |
+| VVC，Android Profile ID 2 | 1920×1080，10-bit | 玄戒 VVC，P010 60/60，PTS 和 EOS 通过 |
+
+杜比与 VVC 取自 FFmpeg FATE 的 mov/dovi-p5.mp4、mov/dovi-p81.mp4
+和 vvc-conformance/SAO_A_3.bit。VVC 封装的 PTS 依据软解显示顺序
+重建，直接封装曾错误地按解码顺序赋值。杜比样本只验证了帧交付。
+
+ASL MediaCodec 桥复用 DMA-BUF 边界交付 NV12 和 P010。从原始
+HEVC VPS/SPS/PPS 与切片直接提交，两种位深都在中途 reset 后重新
+输出 60 帧，NV12/P010 与系统 FFmpeg 软解逐字节一致，PTS 和 EOS
+通过。探针为 dependencies/runtime/codec/tests/hevc_bridge_probe.py。
+
+实验 VA 前端用 DroidSpaces Apache-2.0 的 HEVC 参数集写入器，
+通过标准 VA-API 参数和切片提交。系统 FFmpeg 在 640×360 带 B 帧
+的 Main 和 Main10 样本各写出 57 帧，已写出的哈希和 PTS 全匹配。
+随后同步尾帧超时。8-bit 无 B 帧样本也只写出 58/60 帧。现有系统
+FFmpeg 的显式 drain/seek 钩子仅接 H.264，HEVC 尚未调用对应接口。
+前端只在 ASL_EXPERIMENTAL_HEVC_VA=1 时报告 HEVC，未装入正式
+VA 驱动资产。带 SPS 短期参考集、SPS 长期参考和自定义缩放表的
+码流仍需覆盖。VA seek 与 mpv 上屏尚未验收。
+
+### HEVC 显式排空、seek 和 mpv 验收
+
+系统 FFmpeg 8.0.4-3ubuntu2+asl2 在 HEVC 接收端确认 EOF 后调用
+vaASLDrainDecodeV1，再交付延迟帧。VA HEVC flush 回调通过
+vaASLResetDecodeV1 重置。与 H.264 共用原有接口，不以同步超时
+判断 EOF。补丁和 35 项经过 SHA-256 校验的构建产物留在项目中。
+
+小米平板 Manet 会话，用系统 FFmpeg 对 640×360p30 带 B 帧的
+Main 与 Main10 各跑单轮 600 帧和循环 1200 帧。PTS 及 NV12/P010
+帧哈希与软解一致。复用同一解码上下文的 seek 探针，两种位深均
+通过 80、600、300 帧三段校验，覆盖解码中及 EOF 后 seek。
+
+系统原版 mpv 0.41.0 使用 vaapi-copy 和 GPU 输出分别播放两个
+20 秒样本。日志确认 NV12/P010、硬件解码及正常 EOF，Android
+截图确认视频内容上屏。该验收覆盖硬解读回后呈现。
+
+随 APK 发布于 Manet 的视频编解码兼容模式。参数集重建目前覆盖
+切片内联短期参考集的 HEVC，SPS 短期参考集、SPS 长期参考集及
+缩放表的码流仍需补齐。此轮未验收直接 DMA-BUF 导入 mpv、HDR 或
+4K 持续吞吐。播放器程序保持原样。
+
+### HEVC SPS 参考集、自定义缩放表和直接 DMA-BUF 呈现
+
+FFmpeg 8.0.4-3ubuntu2+asl3 通过可选 ASL VA 扩展把当前画面的
+VPS/SPS/PPS 原始 RBSP 随画面参数交给驱动。驱动恢复 Annex B
+NAL 的防竞争字节，再发给 MediaCodec。FFmpeg 只有在驱动导出
+该扩展时才发送额外缓冲。不依赖参考集或缩放表的客户端仍可以使用
+原有标准 VA 参数重建路径。
+
+| FFmpeg FATE 样本 | 已确认的码流特性 | 单轮 / 循环帧数 |
+| --- | --- | --- |
+| RPS_A_docomo_4 | Main，416×240，SPS 11 个短期参考集 | 44 / 88 |
+| LTRPSPS_A_Qualcomm_1 | Main，416×240，SPS 12 个短期参考集和 8 个长期参考项 | 500 / 1000 |
+| SLIST_A_Sony_4 | Main，832×480，SPS 自定义缩放表和短期参考集 | 65 / 130 |
+| DBLK_A_MAIN10_VIXS_3 | Main10，SPS 11 个短期参考集 | 8 / 16 |
+
+原始一致性码流从 FFmpeg FATE hevc-conformance 取得。用 FFmpeg
+软解获得显示顺序后为 MP4 补 PTS，码流无重编码。平板上隔离构建与
+正式 APK 的系统 FFmpeg 均完成上述单轮和循环，VA 帧哈希及时间戳
+与同一构建的软解对齐。四组一致性样本及已有 Main/Main10 600 帧
+样本用同一解码上下文测试解码中 seek 和 EOF 后 seek。
+
+原版 mpv 使用 x11egl、vaapi、禁止软解回退，在 Manet 会话上分别
+用 NV12/P010 DMA-BUF 走 GPU 输出并收到 EOF。两种位深播放中均
+取得 Android 画面。无播放器专用补丁。这个结果不包含 4K 吞吐、
+HDR 呈现或所有 Main10 长期参考和缩放表的组合。
+
+八个运行包已随 APK 下发，平板正式入口从 asl2 更新到 asl3，
+保留旧版构建归档。35 个构建产物和验收用 APK 均已保存。
+
+### Main10 同时含 SPS 长期参考项和自定义缩放表
+
+公开 FATE 测试样本检查未找到现成组合。用
+LTRPSPS_A_Qualcomm_1.bit 派生 416×240 的 Main10 测试流，
+保留原有 500 个视频访问单元和长期参考语法，修改 VPS/SPS
+的 profile、位深及一组 4×4 缩放系数。测试辅助脚本是
+dependencies/runtime/codec/tests/hevc_main10_ltr_scaling_fixture.py。
+用 trace_headers 核对 SPS 有 8 个长期参考项，至少一个实际切片
+引用 SPS 长期参考项，自定义缩放表标志为 1。系统 FFmpeg
+8.0.4-3ubuntu2+asl3 软解完整输出了 500 帧 P010。
+
+系统 VA-API 单轮输出 112 帧，其中前 105 帧的 P010 与 PTS 一致，
+随后同步超时。seek 探针在中途 reset 成功，重播再次在 112 帧
+后失败。软解三个阶段为 2、500、253 帧。循环未获得通过结果。
+
+绕过 VA 参数集重建，ASL 桥直接发送相同访问单元，排空后输出
+495/500 帧，像素从第 106 帧开始有差异。Android 原生 MediaCodec
+也只交付 495/500。去掉自定义缩放表的同源 Main10 对照仍缺同样
+五个 PTS（微秒）：3833333、6233333、8633333、11300000、13966666。
+原始 8-bit LTR 样本使用同一玄戒组件完整输出 500 帧。差异可以在
+脱离 ASL 的 MediaCodec 路径复现。目前结果只确立这组派生码流的
+限制，尚需独立 Main10 编码生成的长期参考样本作交叉验证。
+
+4K60 Main10 测试素材已生成，3840×2160、60 fps、1200 帧。
+组合测试未通过，因此未进行条件后置的 mpv 长跑，暂无上屏帧率、
+掉帧或 CPU 占用数据。正式驱动、FFmpeg 和播放器保持原样。
+
+### 独立 Main10 SPS 长期参考对照与 mpv 4K60
+
+用 x265 直接编码 416×240、30 fps、120 帧的 10-bit 图像。
+编码参数为 ultrafast、keyint/min-keyint 60、scenecut 0、closed
+GOP、bframes 0、ref 1、temporal-mvp 0。测试脚本
+dependencies/runtime/codec/tests/hevc_main10_coded_ltr.py 把每组首个
+P 帧对前一张 IDR 的单一短期参考改写为同一张图像的 SPS 长期参考，
+保留 CABAC 和 10-bit 残差。trace_headers 核对 SPS 长期参考计数
+为 1 且实际切片选择该项。改写前后软解 P010 逐字节相同。
+
+原生 c2.xring.hevc.decoder 交付 120/120 帧、PTS 有序、收到 EOS。
+P010 SHA-256 与软解相同，为
+7d54e82559822183da3f4ccf1b97fa4d1eb4ba847d3b28ad8b63f5b83248923d。
+系统 FFmpeg 8.0.4-3ubuntu2+asl3 的 VA-API 单轮 120 帧、循环
+240 帧和同上下文 seek 全部匹配软解。这个对照说明玄戒能正确处理
+独立编码的 Main10 SPS 长期参考。上一轮五个缺失 PTS 局限于已知
+派生样本，仍无法区分是该样本的特定参考结构、参数集改写还是芯片
+对该组合的处理。此次独立样本未同时使用自定义缩放表。
+
+完成对照后，用原版 mpv 0.41.0、x11egl、vaapi 和 P010 DMA-BUF
+播放 3840×2160、60 fps 的 1200 帧 Main10 样本，关闭音频和软件
+解码回退。Manet 会话，mpv 报显示约 119.97 Hz。Android 截图有
+实际视频。80 秒墙钟测试未播完首个 20 秒循环。
+
+| 4K60 指标 | 真机测量 |
+| --- | --- |
+| 统计窗口 | 去掉启动段，第 5.82 至 79.10 秒，共 73.28 秒 |
+| 播放进度 | 1.30 至 19.08 秒，约 0.243 倍实时 |
+| mpv VO 掉帧 | 增加 699，解码器掉帧计数增加 0 |
+| SurfaceFlinger 缓冲就绪速率 | 230 个去重时间戳覆盖 44.53 秒，约 5.14 次/秒 |
+| 实际呈现时间戳 | 此层返回的 present 列重复，无法独立统计屏幕唯一帧 |
+| mpv CPU | 进程 ticks 平均 7.68%，100% 为一个逻辑核 |
+| ASL 图形进程 CPU | 15 个 top 样本平均 110.7%，范围 103–118% |
+| mpv 进程 RSS | 平均约 530 MiB，包含共享映射 |
+
+播放器的 60 fps 属性代表源帧率。当前数据确认走 P010 直接导入，
+播放远低于实时。ASL 图形进程 CPU 超过一核，但这轮未拆分
+MediaCodec、P010 交付和合成器的耗时，无法据此定位瓶颈。
+未修改播放器、正式驱动或系统 FFmpeg。
+
+### 4K60 P010 的 Codec2 拷贝瓶颈与 Surface 对照
+
+沿用 1200 帧 Main10 4K60 样本、原版 mpv 0.41.0、Manet、X11 EGL
+和直接 VAAPI P010 导入。14 秒 Perfetto 基线中，玄戒 Codec2 输出侧
+`copyToMediaImage / ImageCopy: generic` 203 次，平均 61.14 ms，
+累计 12.41 秒。ASL x11 进程的 CodecLooper 累计 CPU 12.46 秒，
+Wayland 合成线程约 0.04 秒。玄戒完成通知与原生 dequeue 的 trace
+含同一个提交 token。无法将该 token 继续关联到 mpv EGL 导入和 Android
+实际呈现。FrameTimeline 只提供了其他层，目标 BLAST layer 的
+latency present 列一直重复。
+
+ASL 改用 CPU 可读 P010 AImageReader Surface。解码器交付 AHB，
+ASL 校验平面像素 stride、行 stride、UV 连续布局和帧 PTS，再按行
+复制到原有线性 DMA-BUF。Surface 配置失败时回到字节缓冲。
+运行中读回失败后，当前会话报错，后续同进程会话使用字节缓冲。
+H.264 的 Mali NV12 和原有 VA/播放器接口沿用原路径。
+
+Surface 对照中通用 Codec2 拷贝为 0 次，CodecLooper CPU 从
+12.46 秒降到 0.16 秒。14 秒里有 736 次 AHB 获取，约 52.6 次/秒，
+lockYCbCr 平均 0.026 ms。负责接收和复制的 ASL 线程仍用 11.10 秒
+CPU。测试显示 CPU 压力从 Codec2 通用转换转移至 P010 交付，
+尚未细分行复制和 DMA-BUF 缓存同步的耗时。
+
+| 原版 mpv 4K60 | 字节缓冲 | P010 Surface |
+| --- | --- | --- |
+| 影片时间推进 | 约 0.24 倍实时 | 约 0.94 倍实时，80 秒内过 3 次 EOF |
+| BLAST 缓冲就绪速率 | 5.14 次/秒 | 8.50 次/秒，532 个去重时间戳跨 62.46 秒 |
+| VO 掉帧 | 73.28 秒增加 699 | 后两个完整循环最后一次采样分别为 977 和 1022，循环后清零 |
+| 解码器掉帧计数 | 0 | 0 |
+| mpv CPU | 7.68% | 17.02% |
+| ASL x11 CPU | 110.7% | 平均 102.3%，17 个 top 样本范围 88.8–118% |
+| mpv RSS | 平均约 530 MiB | 平均约 508 MiB |
+
+CPU 百分比以一逻辑核为 100%。就绪速率仅反映 Android 收到缓冲，
+不作屏幕唯一呈现帧率使用。4K 样本前 120 帧的 P010 哈希、PTS
+与软解逐帧匹配。独立 Main10 SPS LTR 样本单轮、循环和 seek 也
+通过。播放器原版二进制。60 fps 尚未达到。
+
+#### P010 后续优化待办
+
+保留已验证的 P010 Surface 交付。恢复此任务时，先把 AHB 逐行复制和
+DMA-BUF CPU 缓存同步分别计时，再比较 GPU 转写或保留原始句柄的方案。
+验收沿用同一个 4K60 Main10 样本，检查逐帧 P010、PTS 与 seek，并为
+ASL Surface 补充可与源帧对应的实际呈现时间戳。记录掉帧及 x11 CPU。
+
+
+### 2026-12-05 · Firefox 161.0 玄戒 1080p60 正式包回归
+
+小米平板亮屏，正式 APK
+`87f60042abe24abaf19a699755de730e3a89542e8c0d5e6f1f49d9e5a4f84609`，
+Manet 独立会话，原版 Firefox 161.0（BuildID 20261118180411），
+临时干净配置，播放原 `/tmp/asl-video-bench/clip.mp4`。
+Chrome、VLC 及 Venus 未参与。日志确认 H.264 使用
+`c2.xring.avc.decoder` 和 Mali NV12 Surface 转写，
+Firefox 成功加载 ASL VA-API。
+
+两分钟正式包基线中，网页最长 9.018 秒无视频帧提交回调，
+报告累计丢 6544 / 6668 帧。同一窗口的 Android BLAST 层
+平均实际呈现 53.9 fps、最低五秒 49.4 fps。Android 层呈现
+包含窗口重绘，视频回调可在同一时段为零。
+
+隔离诊断轮用 VA token、单调时间和 Firefox VA 交付日志配对。
+每次循环 token 可重置，按输出时间择与当前 VA 同步相邻的
+记录，再找同轮输入。3364 帧各阶段中位数 / P95（ms）：
+
+| 阶段 | 中位 / P95 |
+| --- | ---: |
+| 玄戒 MediaCodec 入队 → 输出取到 | 11.84 / 13.87 |
+| 输出取到 → Mali NV12 转写交付 | 2.91 / 6.04 |
+| VA 等待表面同步 | 14.92 / 18.45 |
+| 宿主完成交付 → VA 同步返回 | 0.09 / 0.24 |
+| VA 同步返回 → 下一包入队 | 2.94 / 5.62 |
+
+同步耗时包含前两阶段中的等待，不能重复相加。
+约 5.076 秒视频回调停更期间，玄戒和 VA 各交付 261 帧，
+ASL 仍有约 259 次合成场景记录。视频恢复回调中有 21 个
+事件能用媒体 PTS 匹配到同帧 VA 记录、玄戒输出和浏览器提交
+回调。ASL 合成及 SurfaceFlinger 使用单调时间对齐该窗口，
+没有把普通重绘强行映射成同一视频帧。该版本的
+RenderCompositor 日志没有输出独立的 WebRender 帧 ID。
+
+多个阶段的串行工作合计超过 60 fps 预算。宿主到 VA 回包
+通知开销很小，现有结果未证明可删除同步或可直接导出此
+PRIVATE NV12 Surface。此次只使用隔离探针，没有提交未验证
+的通用驱动改动。最后用未加探针的同一正式 APK 复测和测 CPU。
+
+无探针复测覆盖 110 秒。网页累计丢 6067 / 6237 帧，最长
+6.963 秒无新视频提交回调，至少一个五秒窗口为零。Android
+实际窗口层平均 56.0 fps、最低五秒 49.6 fps。运行期间
+以五秒间隔采 18 次 Android top，取每次第二个一秒采样，
+按可见线程汇总。Firefox 全进程平均 / 中位 / 峰值
+85.3% / 27.0% / 596.0%，ASL 图形 32.6% / 32.5% / 44.0%，
+玄戒 Codec2 服务 28.3% / 29.0% / 34.0%。100% 为一个逻辑核。
+Firefox CPU 波动较大。首轮瞬时采样受启动和线程采样影响，
+CPU 以这组固定间隔复测为准。测试窗口关闭，正式包保留，
+恢复自动图形后端与关闭视频兼容，恢复平板熄屏状态。
+
+
+### Firefox 161.0 Manet 硬解停更的合成前定位（2026-12-05）
+
+同一段 1080p60 视频，原版 Firefox 161.0、Manet 与玄戒硬解。
+用 Gecko Profiler 记录媒体队列、VideoSink 和 WebRender，
+通过 VA 同步日志的 UTC/单调时钟对照，与网页视频回调、
+ASL Wayland 提交和合成记录对齐。以时间窗统计各层事件，
+未把窗口合成次数当作视频帧数。
+
+| 无新视频回调间隔 | VA 同步完成 | Firefox 视频入队 | VideoSink 丢帧 | Wayland 新提交 | ASL 合成记录 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 5.480 秒 | 279 | 280 | 279 | 1 | 281 |
+| 5.035 秒 | 290 | 289 | 289 | 1 | 257 |
+| 4.513 秒 | 230 | 229 | 228 | 1 | 235 |
+
+最长停更窗口只出现一次 WebRender 渲染记录。窗口内一帧
+结束 PTS 33.483 秒，VideoSink 判定时播放时钟已到 37.301 秒，
+落后约 3.82 秒。观测到视频在提交给 WebRender 之前因迟到被丢弃。
+2644 次 VA 同步中位 15.35 ms、P95 18.24 ms。此处仍需区分
+硬解串行吞吐积累的迟到与媒体时钟跳变对累计迟到的影响。
+下一轮应对齐连续帧的媒体时钟、PTS、VA 同步和下一包入队，
+量出迟到增长的斜率及跳变点。
+
+本轮开启 Gecko 和图形探针，瞬时 CPU 样本不用于性能比较。
+无探针正式包的固定间隔样本见上节。验收后恢复正式 APK、
+自动图形后端及熄屏，Firefox 已退出。
+
+#### 迟到量逐帧对齐与关闭探针对照
+
+用上节留存的 Gecko、VA 和 Android 日志回查，不修改 Firefox。
+按同一轮 PTS 配对 Firefox 视频帧与 VA 回包，按单调时间和连续
+token 配对 VA 返回与下一包入队。剔除 PTS 非连续的样本后，
+两段分别剩 931 和 1045 对相邻丢帧，样本 PTS 每帧前进
+16.667 ms。两段播放时钟中位分别前进 18.597 和 19.560 ms，
+对应设备单调时钟 18.592 和 19.559 ms。迟到量从首次丢帧的
+24.2 ms 累积到约 1.03、2.24、4.84 秒。连续片段里未发现
+能解释这数秒迟到的播放时钟跳变。
+
+VideoSink 记录的丢弃帧结束 PTS 已落在播放时钟后面。玄戒仍在
+输出，但端到端串行交付速度跟不上素材。2642 个相邻 token 的
+VA 返回到下一包入队中位 3.05 ms，P95 5.93 ms。该耗时在
+VA 同步之外，且跨越浏览器和 VA 桥，不能全部算成驱动 CPU。
+暂未验证有能回收全部帧预算的通用改动，因此保持正式实现。
+后续应隔离测 NV12 Surface 获取和 Mali 转写的耗时与像素，
+结合 FFmpeg 校验再判断能否减少关键路径上的同步等待。
+
+同一视频、同一原版 Firefox 161.0 与 Manet，正式 APK 关闭
+Gecko、VA 及合成诊断后复测约 128 秒，日志确认玄戒和 Mali NV12。
+Firefox 网页视频回调最长间隔 10.10 秒，最低连续五秒为 0 fps，
+网页累计报告掉帧 6985 / 7115（98.2%）。视频回调只统计视频更新，
+未用 Android 窗口层重绘代替。播放中间 23 个固定一秒样本按
+Android top 可见线程汇总，100% 为一个逻辑核。
+
+| CPU | 平均 | 中位 | 样本峰值 |
+| --- | ---: | ---: | ---: |
+| Firefox 进程组 | 37.1% | 24.0% | 172.0% |
+| ASL 图形进程 | 28.4% | 28.0% | 34.0% |
+| 玄戒 Codec2 服务 | 27.8% | 29.0% | 39.0% |
+
+本轮只有正式包基线，没有修复后数据。VLC 和 Venus 未参与。
+
+### Firefox 1080p60 NV12 取帧和零拷贝（2026-12-05）
+
+在小米平板用原版 Firefox 161.0、Manet 和同一段 1080p60
+视频，对齐 MediaCodec token、Surface 处理、VA 同步返回与
+下一包到达。探针统计只用于阶段定位。
+
+| 阶段 | 样本数 | 中位 / P95（ms） |
+| --- | ---: | ---: |
+| MediaCodec 释放输出到 Surface | 1734 | 0.288 / 0.685 |
+| AImageReader 取缓冲并校验 | 1734 | 0.015 / 0.028 |
+| Mali NV12 转写，含 GPU 等待 | 1734 | 2.783 / 5.624 |
+| 归还 AImage | 1734 | 0.041 / 0.074 |
+| 宿主发送 VA 回包到 VA 同步返回 | 1705 | 0.027 / 0.229 |
+| VA 同步返回到下一请求抵达宿主 | 1705 | 2.606 / 5.667 |
+| 下一请求抵达宿主到 MediaCodec 入队 | 1705 | 0.788 / 1.656 |
+| VA 同步返回到下一包在 MediaCodec 入队 | 1705 | 3.510 / 6.931 |
+
+末三行的中位数由各自样本计算。VA 同步到宿主接收包含浏览器
+排程和 VA 工作，不能全部归因于桥。host 回包到 VA 醒来很短，
+可直接省掉的阶段主要是 Mali 转写。
+
+gralloc 报告 FourCC NV12、线性 modifier、两个平面。候选包
+沿用 P010 的 DMA-BUF 租约。识别到唯一可同步的 DMA-BUF 且
+布局匹配时，把玄戒输出交给 VA，保留 AImage 到租约释放。
+不能确认布局或达到租约上限时沿用 Mali 转写。1920×1088
+缓冲的 stride 为 1920，UV offset 为 2088960，分配大小
+3133440 字节。这段直出省掉玄戒输出到 VA 缓冲间的转写，
+其后浏览器合成和 Android 呈现仍属于独立阶段。
+
+候选包已用系统 FFmpeg 将同一段视频软解和 VA 硬解对照。
+1200 帧的 NV12 framemd5 整文件一致，包含 PTS。
+两份文件 SHA-256 均为
+`ff33ff2ad7766e10f4092dee3649ca55cabab956df47d84479dfbeb7fd25dbf5`。
+
+关探针后对照长跑约 128 秒。以下帧率按 Firefox 的视频提交
+回调统计。它只计视频更新，未将 ASL 窗口合成重绘计入，
+也未把浏览器回调当作 Android 的物理呈现时间戳。
+
+| 结果 | 正式包基线 | NV12 直出候选包 |
+| --- | ---: | ---: |
+| 最长视频停更（秒） | 10.10 | 1.77 |
+| 最低连续 5 秒视频帧率 | 0.0 | 0.6 |
+| 视频回调数 | 82 | 625 |
+| Firefox 报告掉帧 | 6985 / 7115 | 6805 / 7630 |
+| Firefox 进程组 CPU 平均 / 中位 / 峰值 | 37.1% / 24% / 172% | 55.7% / 35% / 316% |
+| ASL 图形进程 CPU 平均 / 中位 / 峰值 | 28.4% / 28% / 34% | 25.6% / 25% / 32% |
+| 玄戒 Codec2 CPU 平均 / 中位 / 峰值 | 27.8% / 29% / 39% | 29.3% / 30% / 42% |
+
+CPU 各用播放期间 23 个一秒样本，100% 为一个逻辑核。
+Firefox 交付更多视频更新的同时，进程组 CPU 升高，整条链路
+的 CPU 没有随 ASL 图形进程一起下降。仍不能判定 1080p60
+已稳定。另一次短跑启用 VA 诊断，1430 次成功同步中 539 次
+租约直出，其余 891 次同步对应的 token 未直出，记录显示此时
+三份直出租约占满。后续可隔离验证限制是否能安全放宽，并同步
+检查 MediaCodec 缓冲压力、客户端延迟归还与关闭后 FD 基线。
+
+通用 NV12 改动合入正式构建，保留 Mali 转写兜底。无探针长跑包
+使用同一个编译产物，正式 APK 使用去除符号后的版本。正式 APK
+SHA-256 为
+`3a01155d7f0fb9be5599aec82648feb0afdd89de80389a720d94351a298729ab`。
+Firefox 使用原版，VLC 和 Venus 未参与。
+
+正式 APK 已覆盖装到平板，独立复测 FFmpeg 1200 帧，
+可见 NV12 和 PTS 仍全部一致。结束后恢复自动图形后端、
+关闭视频兼容开关和熄屏。
+
+### Firefox 1080p60 NV12 直出租约档位（2026-12-05）
+
+同一小米平板、Manet、原版 Firefox 161.0 和同一段 1080p60。
+逐档只改 NV12 的直出租约上限，AImageReader 多保留一槽供
+转写兜底。P010 维持 3 个租约。短跑的同步统计以相邻 token
+为准，跨解码会话的 token 重置不进入间隔计算。
+
+| NV12 租约上限 | 直出 / 成功同步 | 直出比例 | 相邻同步间隔中位 / 最大 |
+| --- | ---: | ---: | ---: |
+| 3（前轮探针对照） | 539 / 1430 | 37.7% | 16.77 / 27.87 ms |
+| 4 | 559 / 1159 | 48.2% | 16.82 / 31.03 ms |
+| 5 | 551 / 1163 | 47.4% | 16.83 / 36.74 ms |
+| 6 | 745 / 1175 | 63.4% | 16.61 / 28.66 ms |
+| 8 | 1189 / 1189 | 100% | 16.56 / 30.09 ms |
+
+8 档从 VA 同步完成到释放前最后一条同步记录，按同一 token
+得到租约持有时间的下界，中位约 84 ms、P95 约 163 ms。
+这不是逐次 release 的精确时刻。片段中同时占到 8 份租约，
+玄戒仍持续出帧。隔离包超时退出一度停在安卓错误页，那个
+状态的 FD 数没有作为关窗验收。后续改用浏览器正常退出，
+在同一个暖 ASL 图形进程核对每次前后 FD。
+
+8 档三次正常退出，ASL 图形进程 PID 均为 28502。第一次
+启动前 243 个 FD，退出后 214 个。后两次均为 214 → 214，
+两次播放中最高见 386 个。此次未见关闭后 FD 随会话累积。
+正常运行中，Firefox 复用 VA 表面时，VA 驱动在
+vaBeginPicture 归还旧 AImage 租约并关闭该表面的旧 FD。
+销毁表面或解码上下文时也会释放对应资源。
+
+正式包启用 NV12 8 个租约、9 个 AImageReader 槽，
+仍保留转写兜底。关闭解码会话时只写一条帧数汇总，
+长跑关闭逐帧和 VA 探针。正式 APK 已安装，FFmpeg 同片源的
+1200 帧 NV12 与 PTS 校验全部一致。正式 APK SHA-256
+`7fde901abc632bb3d695f21f51eec8491b1a25ce4680680046afc12ff6ba1d34`。
+
+正式包关探针长跑 128.1 秒。Firefox 正常退出，宿主七个解码
+会话汇总为 7733 帧直出、0 帧转写，本轮直出比例 100%。
+网页报告掉帧 12 / 7706（0.16%）。3172 次视频回调，最低
+连续 5 秒回调率 24.18 fps，最长回调间隔 121.08 ms，
+未观察到此前的秒级冻结。该轮只记录网页回调次数，没有采集
+presentedFrames，24.18 fps 不能用于判定真实视频上屏帧率。
+SurfaceFlinger 独立窗口层平均呈现 88.25 fps、最低 5 秒
+68.8 fps，含非视频更新，也不能用于判定视频帧率。
+
+同一轮 CPU 以单个逻辑核为 100%。23 个固定间隔样本中，
+剔除两个线程汇总超过设备十核容量的样本。其余 21 个样本的
+平均 / 中位 / 峰值为 Firefox 进程组 59.7% / 60% / 72%，
+ASL 图形进程 31.2% / 31% / 36%，玄戒 Codec2 服务
+30.3% / 31% / 36%。Firefox 保持原版。测试结束后，平板
+保留新 APK，恢复自动图形后端、关闭视频兼容开关并熄屏。
+
+#### 补测 Firefox 累计视频提交帧数
+
+同一正式 APK、原版 Firefox 161.0、Manet 和同一段 1080p60，
+关闭驱动逐帧探针。网页每 500 ms 记录
+requestVideoFrameCallback 的 presentedFrames 累计值。
+128.569 秒有效区间内，累计提交平均 60.01 fps，
+约 5 秒滑动窗口最低 60.00 fps。同期网页执行了 3197 次
+回调，最长回调间隔 80.94 ms，未观察到秒级冻结。
+Firefox 报告丢 23 / 7735 帧（0.30%）。七个玄戒会话
+累计直出 7741 帧，转写 0 帧。两套计数覆盖范围及语义不同。
+
+本轮 SurfaceFlinger 窗口层的实际呈现列没有落在采样时窗的
+有效时间戳，不能报告物理上屏帧率。presentedFrames 证明
+浏览器向合成器的提交速度，未证明每帧扫描到屏幕。CPU 沿用
+上一轮相同 APK 的固定间隔复测，本轮未重采。Firefox 正常退出，
+恢复自动后端、关闭编解码兼容开关并熄屏。
+
+### Firefox NV12 直出绿屏复现
+
+保持 NV12 8 租约。隔离测试为 AImageReader 的 GPU 采样 usage
+增加 CPU_READ_OFTEN。真机确认 832 帧均走线性 NV12 直出，
+stride 1920、UV offset 2088960，无转写。三张亮屏 Android
+截图仍出现整块绿屏。视频区域多点 RGB 均为 (30,76,16)，
+此时 Firefox 的累计视频提交计数仍增长。该 usage 改动撤销，
+APK 保留 NV12 直出。此前的 FFmpeg 像素读回和浏览器提交率
+不能作为画面验收。下一步需要用同一 VA PRIME2 描述符和 FD，
+对照 CPU 读回与 Manet EGL 的 R8、GR88 纹理采样，同时检查
+帧和租约的关联。FrameTimeline 采集未找到 ASL 目标图层记录。
+
+### NV12 绿屏根因与正式包复测
+
+Firefox 的 libva 跟踪记录多帧按 vaEndPicture →
+vaExportSurfaceHandle → vaSyncSurface 调用。旧 NV12 导出在
+SURFACE_PENDING 立即返回备用线性 FD。解码完成后，直接租用
+玄戒输出，并将另一个 FD 设为该 VA 表面的实际内容。后续同步
+不能改变 Firefox 已持有的 FD。Firefox 合成的是尚未获得该帧
+内容的备用缓冲。FFmpeg 先同步再读回，因此漏掉此调用顺序。
+
+VA 导出统一在待处理帧完成后才选择 FD，保持 NV12 八租约。
+正式 APK 61b57e44f5b5ca9a4826b01fde89f86fd23a5f22e616d15b56b51fe6208af7ef
+覆盖安装。亮屏用同一段 1080p60 视频复测原版 Firefox + Manet，
+约 16 秒收到 952 次累计视频提交、浏览器报告 6 / 951 帧丢弃。
+宿主统计 974 帧全部直出，转写 0 帧。三张亮屏截图均显示六条
+色带，红、绿、黄、蓝、品红、青采样值可区分，运动图案位置变化。
+本轮是颜色短测，未重新测物理呈现帧率、CPU 或长期冻结。
+Firefox 已退出，恢复自动后端、关闭兼容开关和熄屏。
+
+### NV12 导出修复后正式 APK 回归
+
+小米平板亮屏，同一段 1080p60 H.264，Manet，正式 APK
+61b57e44f5b5ca9a4826b01fde89f86fd23a5f22e616d15b56b51fe6208af7ef。
+系统 FFmpeg 软硬解 1200 帧的 NV12 和 PTS 完全一致。Firefox
+和 mpv 的 Android 截图都显示正常六色条，六个区域的 RGB
+在采样中最多相差 1。两款均走玄戒硬解和 NV12 直出，播放期
+会话的宿主输出汇总分别为 7742 和 4337 帧直出，转写均为 0。
+
+Firefox 运行约 129 秒。presentedFrames 视频提交平均
+60.01 fps、最低 5 秒 59.53 fps，最长视频回调间隔 82.6 ms，
+掉帧 14 / 7735，未见秒级冻结。mpv 对照约 73 秒，
+使用 VA-API 和 Wayland GPU 输出，四段状态日志的显示掉帧
+计数最大值分别为 2、0、0、0，解码掉帧均为 0。
+Android 窗口层的连续样本中，Firefox 呈现间隔中位 8.32 ms，
+mpv 为 16.66 ms。窗口层包含重复内容，采样区间也有空档，
+因此不作为逐视频帧实际物理上屏率或最低五秒的证明。
+
+| CPU 平均 / 中位 | Firefox（50 个样本） | mpv（25 个样本） |
+| --- | ---: | ---: |
+| 播放器进程组 | 66.6% / 56% | 31.4% / 32% |
+| ASL 图形进程 | 41.5% / 43% | 35.3% / 35% |
+| 玄戒 Codec2 | 29.5% / 30% | 23.1% / 23% |
+| SurfaceFlinger | 42.0% / 42% | 24.5% / 24% |
+
+CPU 以一个逻辑核为 100%，取 top 第二个一秒采样并跳过
+启动、结束和无效样本。VLC 与 Venus 未纳入。测试后两款
+播放器都已退出，恢复自动图形后端、关闭兼容开关并熄屏。
+
+### Firefox 1080p60 CPU 与呈现节拍对照
+
+同 APK、同片、Manet 和原版 Firefox。上一轮线程采样中，
+Firefox 的 SurfaceFlinger RenderEngine 平均 17.9%，mpv 10.0%。
+Firefox 的 ASL 图形进程占用还包括非 UI 线程、Mali 事件线程和
+Wayland 合成线程，不能全部归给 Choreographer。正式源码所用
+合成器的 vsync 路径只在场景标脏时绘制，不能假设每个 tick 都
+重新绘制。下一步应将 Wayland buffer commit、damage、ASL
+实际送出的缓冲 ID 和 SurfaceFlinger 呈现按帧配对，量出重复提交。
+
+| 条件 | 平均 / 最低 5 秒视频提交 fps | 掉帧 | Firefox / ASL / 玄戒 / SurfaceFlinger 平均 CPU |
+| --- | ---: | ---: | ---: |
+| 120 Hz 基线（40 样本） | 60.00 / 59.55 | 10 / 7734 | 72.1% / 43.0% / 30.8% / 41.1% |
+| 请求系统 60 Hz（39 样本） | 57.18 / 49.97 | 101 / 7713 | 88.7% / 37.6% / 27.9% / 37.7% |
+| 临时 Firefox layout.frame_rate=60（48 样本） | 60.01 / 59.52 | 10 / 7732 | 70.5% / 41.8% / 30.1% / 42.9% |
+
+CPU 以单个逻辑核为 100%。两次 120 Hz 运行最长视频回调间隔
+约 81 和 82 ms。请求系统 60 Hz 的运行中实查面板仍为 120 Hz，
+窗口呈现间隔中位 8.33 ms，最长视频回调间隔约 4 秒。该轮不是
+60 Hz 性能数据，也不能把卡顿直接归因于请求。Firefox 临时配置
+下窗口呈现间隔中位仍为 8.33 ms，CPU 变化小且未重复证明。
+不合入配置或限频变更。测试结束恢复原刷新率请求、自动后端、
+关闭视频兼容开关，并退出 Firefox 和熄屏。
+
+### Firefox 1080p60 重复场景定位
+
+正式 NV12 修复包只替换合成器作隔离诊断，Firefox 和 VA
+驱动保持相同。亮屏 120 Hz，同一视频。23.287 秒对齐窗口中，
+记录 Wayland DMA-BUF 挂载 1393 次；ASL 合成 2768 次，
+1391 次使用新提交，1377 次继续使用同一代缓冲。按缓冲 ID 的
+最新挂载代次统计，区分同一个 ID 被客户端重用。同期 Android
+窗口层收到 2768 个有效呈现时间戳。这个对照说明存在实质的
+重复合成和呈现，不能用窗口层的 120 Hz 当作视频帧率。
+
+启用标脏来源探针后，2301 次标脏来自 surface_commit。
+其中主视频子 surface 有 1481 次仅请求 frame callback、
+无新缓冲且无 damage 的提交，另有 793 次有缓冲和 damage。
+绘制与内容提交的两个阶段需要分离，确保只请求回调时仍能
+在下一显示节拍收到通知，同时不把脏标记传播给场景。
+
+子 surface 修正版在只有 frame callback、没有附加缓冲、
+damage、颜色变更、子窗口位移或呈现反馈时，按 vsync 派发回调
+而不重绘。仅覆盖顶层的第一轮候选未降低重复合成。扩展到实际
+产生日志的子 surface 后，28.21 秒对齐窗口中有 1691 次新挂载、
+1690 次合成。记录到的 1690 次合成都对应新的缓冲提交。
+Firefox 视频提交平均 60.04 fps、最低 5 秒 59.59 fps，
+掉帧 3 / 2151，最长回调间隔 47.22 ms。真机截图六色条正常。
+
+11 个探针内 CPU 样本中，ASL 图形进程中位 37%，
+SurfaceFlinger 中位 24%、平均 24.5%。上次无探针正式包基线
+的对应中位数为 43% 与 41%。候选的 Firefox 进程 CPU 样本有
+较大尖峰，两轮的探针和采样时长不同。不能从这组短测断言
+整体 CPU 降幅。窗口层呈现采样有空档，沿用视频提交率口径。
+候选保留于 asl-wayland-callback-only-experiment.patch。
+暂未进行菜单、缩放、切后台恢复及无逐帧探针长跑回归，
+正式 APK 已装回，恢复自动后端和熄屏。
+
+#### 合入前回归
+
+从 ASL-Native 正式源码应用隔离补丁，构建关闭逐帧探针的
+候选。小米平板 Firefox 1080p60 长跑 129.2 秒，平均提交
+59.99 fps，最低 5 秒 59.75 fps，11 / 7735 掉帧，最大回调
+间隔 111 ms。窗口呈现连续样本的间隔中位 16.63 ms。
+48 次 CPU 样本的中位数为 Firefox 54%、ASL 图形 38%、
+玄戒 23%、SurfaceFlinger 25%，原 120 Hz 正式包是
+56%、43%、31%、41%。候选 Firefox 和 ASL 的算术平均受
+少数尖峰影响，本轮未确认这两项的平均值下降。
+
+临时改变屏幕有效尺寸后应用重排，恢复尺寸并从最近任务回到
+原窗口后，图案和累计提交均继续推进。复测 Firefox 文件菜单
+时，候选截图在标签栏和工具栏出现局部空白，正式包按相同
+键盘操作的对照图未见该局部空白。两轮也都没有可靠捕获
+下拉菜单，不能给菜单验收通过。当前只确认候选存在需要
+解释的交互差异，未把根因归给某个具体回调。
+暂缓合入，平板保留正式 APK，临时尺寸、自动后端、
+编解码兼容开关和熄屏状态已恢复。
+
+### Firefox 菜单与工具栏空白分离验证
+
+同一台平板用正式包和去重候选分别抓 WAYLAND_DEBUG。
+Firefox 发出 xdg_surface.get_popup 后，正式包约 6.75 ms、
+去重候选约 9.11 ms 就收到 popup_done。两轮都没有先收到
+xdg_popup.configure。当前合成器的 get_popup 实现建立对象后
+直接发送 popup_done，故菜单无法留在屏幕上。这是两个包共有
+的路径。
+
+把仓库中已有的 asl-xdg-popup.patch 应用到隔离构建后，
+Firefox 收到 popup.configure(0, 62, 642, 1085)，确认
+xdg_surface.configure 后提交菜单缓冲。只触发一次 Alt+F，
+亮屏截图确认「文件」下拉菜单原位显示，Escape 可以关闭。
+此前 Alt+F 后再点「文件」会让已经打开的菜单被客户端关闭，
+不能把第二次点击后的截图当作打开失败。
+
+关闭菜单一秒后的截图仍可见标签栏和地址栏局部空白。
+分别用「弹窗补丁 + 限定到已有内容的独立 DMA-BUF 子 surface
+去重」以及「只含弹窗补丁，完全没有去重」两版复测，
+复现了同一类工具栏异常。可以排除去重是复现该现象的必要
+条件，尚未定位像素在 Firefox 提交前还是 ASL 合成中丢失。
+两轮都恢复正式 APK，未把弹窗和去重候选混合合入。
+
+#### 工具栏像素丢失位置
+
+只含弹窗补丁的隔离合成器在接收客户端缓冲时单独读回。
+两份顶层 wl_surface#45 的 SHM 是透明底层。工具栏实际像素
+来自 wl_surface#41 的 3065×1825 线性单平面 DMA-BUF。
+读回在导入 ASL 绘制之前，按 DMA-BUF 同步协议访问。
+菜单前的缓冲能看到完整标签、返回键及地址栏。关闭菜单后，
+多次提交缓冲的同一位置已经出现空白，和 Android 截图吻合。
+Wayland 日志显示后续连续挂载的 damage 主要为视频区
+(197, 322, 2672, 1503)，工具栏没有随视频帧重新绘制。
+这将异常定位到 Firefox 向合成器交付缓冲之前，尚不能在
+WebRender 局部重绘和 Manet/Mesa 交换链内容保留之间定责。
+
+同一弹窗候选用 ASL 软件图形后端、关闭硬解兼容开关、
+原版 Firefox，同一材料和 Alt+F / Escape 操作对照。
+关闭菜单后截图中标签文字和可见的地址栏区域保持正常。
+这组软件对照同时改变了图形后端和硬解状态，因此不能单独
+归因于某个 Mesa 组件。硬件路径未修复，保持合入暂停。
+正式 APK 已装回，关闭测试会话并恢复自动后端和熄屏。
+
+### Manet 工具栏修复与合入
+
+小米平板同一隔离合成器、Firefox 和视频，Manet 只关闭硬解
+后仍复现菜单关闭后的工具栏空白。此前读回已确认空白写在
+wl_surface#41 的 3065×1825 线性 DMA-BUF 内，ASL 在导入和
+合成前就能看到。保留 Manet 和玄戒硬解，仅将 Zink
+render pass tracking/optimizations 关闭（ZINK_DEBUG=norp），
+菜单关闭后标签、地址栏和导航按钮均保留。由此验证的是
+Manet/Zink 的 render pass 优化路径触发，尚未追到单条
+WebRender 绘制或具体 Vulkan load/store 指令。
+
+合并候选包括 xdg_popup 的配置、归属及位置处理，回调去重
+只覆盖已有内容、独立提交的 DMA-BUF 子 surface，并保留视觉
+状态变化的重绘。ASL 使用选中的 Manet 后端时默认使用 norp，
+应用可以通过显式 ZINK_DEBUG 保留自己的诊断选择。
+原版 Firefox 同一 1080p60 片源，关逐帧探针跑 103.7 秒，
+视频提交平均 60.00 fps、最低 5 秒 59.56 fps，掉 6 / 6202 帧，
+最长视频回调间隔 81.36 ms。玄戒的五轮完整解码会话均记录
+1200 帧 NV12 直出、0 帧转写。24 个一秒 CPU 样本的平均为
+Firefox 59.8%、ASL 38.0%、玄戒 22.6%、SurfaceFlinger 24.9%，
+100% 为一个逻辑核。提交帧率不等同物理面板逐视频帧计数。
+
+正式 APK 73808b06c2fa38b76a726162fe85b158ece99cff509d331478aa500e60942ce5
+覆盖装到平板。不注入 Zink 测试参数，真机截图确认文件菜单
+原位展开、Escape 关闭，标签和地址栏完整。Firefox 已退出，
+恢复自动图形后端、关闭硬解兼容开关并熄屏。
+
+### 正式 Manet 工具栏合入后的跨应用回归
+
+正式 APK 73808b06c2fa38b76a726162fe85b158ece99cff509d331478aa500e60942ce5，
+小米平板亮屏 120 Hz。Chrome 由正式图标启动，标签栏、地址栏、
+主菜单显示正常。Mousepad 由正式图标启动，文件菜单原位出现，
+菜单和内容区随尺寸重排。两款均经临时显示尺寸变化核对，
+该操作覆盖视口缩放，未单独验证自由窗口边缘拖动。mpv 正常
+切换全屏、适配尺寸，独立复测可见屏幕播放控件。Firefox 与
+mpv 播放均确认玄戒 VA 硬解、NV12 直出，视频色条正常。
+
+同片 1080p60，Firefox 播放约 112.7 秒，mpv 正式采样约
+101 秒。另取其中 16 秒 Android 录屏，用原始 PTS 解码，
+在视频活动区域比较相邻灰度像素，阈值 0.10 或 0.20 平均
+灰度差得到相同的更新计数。以下可见内容更新率取录屏中间
+12 秒。窗口层呈现来自 SurfaceFlinger 的有效时间戳，
+录屏约 60 fps，无法独立逐次验证物理面板扫描。
+
+| 指标 | Firefox | mpv |
+| --- | ---: | ---: |
+| Android 可见视频更新 平均 / 最低 5 秒 | 59.83 / 59.6 fps | 59.29 / 58.6 fps |
+| 窗口层呈现间隔中位 | 16.67 ms | 16.67 ms |
+| 播放器掉帧 | 4 / 6745 | 16 次显示掉帧，0 次解码掉帧 |
+| 播放器 CPU 平均 / 中位 | 60.5% / 55% | 29.9% / 30% |
+| ASL 图形进程 CPU 平均 / 中位 | 37.7% / 38% | 36.4% / 36% |
+| 玄戒 Codec2 CPU 平均 / 中位 | 23.6% / 25% | 23.6% / 24% |
+| SurfaceFlinger CPU 平均 / 中位 | 24.6% / 25% | 23.8% / 24% |
+
+CPU 取录屏结束后的一秒样本，分别 21、23 组，100% 为一个
+逻辑核。Firefox 浏览器合成提交平均 59.99 fps、最低五秒
+59.38 fps，最长视频回调间隔 81.72 ms，未见秒级停更。
+mpv 掉帧计数按循环段的最大值相加，包含开播、全屏与尺寸
+操作及录屏，前两个循环占 14 帧。最后退出附近有一条
+vaExportSurfaceHandle 解码错误与 EGL 映射失败，播放期间
+未见重复出现，尚未验证其清理时序。正式 APK 保留，视频
+测试应用已退出，临时尺寸恢复、关闭兼容开关并熄屏。
+
+### mpv seek、退出 VA 表面生命周期与自由窗口回归
+
+正式旧包三轮播放、前后 seek、退出，1655 次 VA 导出中有
+5 次解码错误。对齐日志后发现错误也发生于旧解码上下文重建，
+而非只在最后关闭。只保留已完成直出表面的 FD 后，仍能
+复现。状态探针记录到出错的表面仍归旧上下文，raw_fd 未取得，
+表面在 seek 的 flush 中从待输出转为失败。关闭上下文会
+提前使另一类已完成的直出帧失效，故同时修正这两个生命周期。
+
+驱动在明确收到 reset/seek 时先用有界排空收取已提交的旧帧，
+再 flush。普通等待仍不发送 EOS。已完成 VA 表面在上下文关闭
+后保留自身 DMA-BUF 引用，直至表面复用、销毁或 VA 终止。
+重新绑定时不向新解码器释放旧租约。隔离修复版三轮共 1812
+次导出全部成功，前后 seek 后继续播放。三轮活动期 ASL 图形
+进程 FD 为 334、338、335，关闭后对应图形进程与 mpv 退出，
+恢复无这些进程的启动前状态。这不是同一常驻进程的空闲 FD
+对照。
+
+正式 APK 16e1c06d01bca6113077d49d984bcfc9d1a2c3eb06115ed97e0b318672a34d5a
+覆盖安装。用同一 1080p60 素材播放约 64 秒后再前后 seek 和退出，
+日志无 VA 导出或 EGL 映射错误。Android 录屏中间 12 秒的
+可见更新平均 60.00 fps、最低 5 秒 59.8 fps，帧间隔采样中位
+16.67 ms。mpv 日志各段最大显示掉帧合计 12，解码掉帧 0，
+该计数包含开播、录屏和 seek。12 个录屏结束后的固定一秒
+CPU 样本，平均 mpv 30.2%、ASL 36.2%、玄戒 22.6%、
+SurfaceFlinger 24.8%，原正式包分别为 29.9%、36.4%、
+23.6%、23.8%。100% 为一核。两轮时长及样本量不同，数据
+未显示明显性能回归。
+
+Chrome 与 Mousepad 真机均进入安卓自由窗口，以实际触摸拖动
+右下边缘。截图可见窗框缩小，Chrome 地址栏和 Mousepad 菜单栏
+保持显示。两次 Android 任务的报告边界都从
+[2288,202][3338,2077] 变到 [2288,202][3338,2069]，
+这组逻辑边界不量化 HyperOS 的视觉缩放。播放器源码未改动。
+平板保留正式 APK，已关闭测试会话并恢复自动图形后端和熄屏。
+
+### 2026-12-05 · 正式 VA-API 回归：B 帧尾帧与前后 seek
+
+小米平板使用正式 APK
+`16e1c06d01bca6113077d49d984bcfc9d1a2c3eb06115ed97e0b318672a34d5a`，
+图形后端 Manet，临时开启 ASL 硬解兼容。Ubuntu 系统 FFmpeg
+`8.0.4-3ubuntu2+asl3` 使用 APK 提供的 VA 驱动，未替换播放器。
+
+| 真实码流 | VA 回读 | 单轮 | 循环 | 前后 seek |
+| --- | --- | --- | --- | --- |
+| H.264 带 B 帧 | NV12 | 600/600 | 1200/1200 | 匹配 |
+| HEVC Main 带 B 帧 | NV12 | 600/600 | 1200/1200 | 匹配 |
+| HEVC Main10 带 B 帧 | P010 | 600/600 | 1200/1200 | 匹配 |
+
+尾帧、PTS 和逐帧像素摘要与软解一致。seek 探针链接系统 FFmpeg
+共享库，比较初始、前移及后移三段的软硬解输出，硬解日志记录显式
+reset/drain。系统 FFmpeg 的 H.264/AAC 普通编解码烟测也通过。
+
+同一段 1080p60 H.264 彩条，两款原版浏览器用临时配置目录。
+开播 8 秒向前跳到媒体 14 秒，开播 20 秒回到媒体 3 秒。
+Firefox Wayland 由解码器日志确认前后 seek 后继续交付玄戒 NV12。
+Chrome X11 使用既有显式 VA 设备和 ANGLE 参数，一个玄戒解码器
+贯穿本轮，关闭时报告 2306 帧直接输出、1047 帧转写。
+Android 截图确认两款浏览器在两次 seek 后均有对应的彩条画面。
+Firefox 首次运行提示遮住了部分画面。
+
+| 浏览器 | 结束网页掉帧计数 | 稳态最低约 5 秒视频回调 | 后跳最长视频回调间隔 | 浏览器 / ASL / 玄戒 / SurfaceFlinger 平均 CPU |
+| --- | --- | --- | --- | --- |
+| Firefox | 12/2966 | 59.76 fps | 1.70 s | 130.7% / 27.7% / 25.9% / 17.3% |
+| Chrome | 0/3317 | 59.20 fps | 1.06 s | 40.0% / 29.6% / 27.3% / 19.3% |
+
+每款 15 个约一秒的 CPU 样本，100% 为一个核。帧率来自网页
+视频回调，Android 截图单独确认画面，未采硬件呈现栅栏。
+掉帧计数为浏览器报告，seek 的暂停应看回调间隔。
+
+### 2026-12-05 · Chrome 预导出 VA 表面的颜色修复
+
+上轮 Chrome 的开播截图存在整片 RGB (30,76,16) 绿画面，seek 后
+截图能看见彩条但用户仍观察到错乱，因此上轮不能作为颜色验收。
+独立 libva 跟踪显示，Chrome 对新建表面先调用
+vaSyncSurface / vaExportSurfaceHandle，随后才第一次
+vaBeginPicture / vaEndPicture。导出日志为 `token=0` 且 FD 指向
+分配时的线性缓冲；玄戒后续出帧时驱动仍会租用另一块 DMA-BUF。
+此前处理待完成表面的导出未覆盖预导出顺序。浏览器缓存的导入
+不会随驱动内部更换 FD 自动更新。
+
+正式修复在导出已分配的线性 DMA-BUF 成功后记录该表面仍需写回
+此缓冲。VA 收帧按目标槽位将该约束交给 Android 解码桥，复用
+已有转写路径并保留玄戒解码。未预导出且满足条件的表面仍能直出。
+Linux VA 驱动和 Android 解码桥使用同次构建，随 APK 成对覆盖。
+保留上一版二进制在构建暂存目录用于回滚。
+
+修复 APK SHA-256
+`f42fac9e59d34a0fb08322a3599fe73d786cf8c2f0be0d967e9b994a2536df39`。
+平板 Chrome 真机使用 Manet + X11 与同一 1080p60 片源，开播及前后
+seek 后四张样本均可区分六条色带。日志显示 22 次预导出，
+玄戒完成 2829 帧，全部写回既有线性缓冲。回调稳态最低约 5 秒
+59.40 fps，浏览器报告 0/2791 掉帧。12 个 CPU 样本中 Chrome /
+ASL / 玄戒 / SurfaceFlinger 平均 38.2% / 32.3% / 27.7% / 23.8%，
+100% 为一核。现有帧率计数来自网页回调，截图用来校验像素。
+
+### 2026-12-05 · Venus 恢复排查
+
+同一台平板恢复 Venus 对照，正式会话日志报告
+`Virtio-GPU Venus (Mali-G2-Ultra-NX MC16)`，原版 Firefox 前后
+seek 后持续交付视频。正式会话脚本仅给 Manet 和 MaliBridge
+开启 VA 显示载体。给隔离 Venus 进程恢复 VA 桥接环境后，仍未
+观察到玄戒出帧，因此此次对照仅完成软件解码播放。此前 vtest
+外部 DMA-BUF 导入是在隔离 APK 上验证的。后续需要先核对 APK
+内 Guest ICD 和宿主 vtest 是否同时支持版本 5 的导入，再用 VA
+样本验证外部缓冲导入，全程保留原版浏览器。
+
+正式包内 vtest 可执行库 SHA-256 为
+`144ed26b2724fe2ea8533b4f28ca29112629788f8c9bf67f6a094609e3a23318`，
+其动态符号表没有本项目协议 5 导入处理器所调用的
+`virgl_renderer_resource_import_blob`。独立验收构件
+`23e68a8d1c7b0fa56ac3a905d0ae32b9f487de7a1745916c3f5424b1bfff37aa`
+有该符号。正式 Guest ICD 仍是先前发布的
+`a7ac78187ac1a085572cf13786aac96b645aadf7bc9a74fad451266309427bec`。
+因此下一轮需先在隔离包配齐 Venus Guest 和宿主两端，再验收硬解。
+
+### 2026-12-05 · 缓冲修复后 FFmpeg 与 Firefox 复验
+
+系统 FFmpeg 在新包重复 H.264 NV12、HEVC Main NV12、HEVC
+Main10 P010 的 600 帧、1200 帧及 seek，均与软解相符，
+两个验证脚本退出码均为 0。普通 H.264/AAC 编解码也通过。
+
+原版 Firefox Wayland 的五个解码段共 2687 帧直出、0 帧转写，
+前后 seek 均有彩条画面。网页报告 8/2402 掉帧，稳态最低约
+5 秒 59.96 fps。后跳回调间隔最高 2.16 秒，仍有可见等待。
+12 个 CPU 样本中 Firefox / ASL / 玄戒 / SurfaceFlinger 平均为
+164.8% / 27.7% / 25.1% / 22.1%。本轮关闭首次运行提示以便
+获取完整画面，且样本时长与旧轮不同，不能归因浏览器 CPU 差值。
+
+### 2026-12-05 · Chrome 同帧硬解与软解颜色对照
+
+修复包、同一 Chrome、同一 Manet/X11 窗口及同一片源，唯一改动
+是对照组禁用硬解。两轮视频回调均报告 mediaTime=5.000 s 时
+冻结，取得实际 Android 3408×2272 截图。硬解轮的玄戒日志有
+218 帧写回，软解轮无新玄戒会话。肉眼对照六色彩条、斜线、
+棋盘格和点线图案位置一致。视频区域规则网格取了 7776 点，
+通道平均绝对差为 1.00/255，其中 7350 点三个通道差均不超过
+3，155 点至少一个通道差超过 30。保留该误差记录，无逐像素
+完全一致的结论。本轮结束关闭测试窗口，恢复自动图形后端，
+关闭 VA 兼容开关并熄屏。
+
+### 2026-12-05 · Venus 协议 5 双端重建与隔离验证
+
+平板 Ubuntu 从已应用 DMA-BUF 补丁的 Mesa 26.3.1 源码重新编译
+Venus ICD，Android 用 NDK 从已应用同一协议的 virglrenderer
+1.3.0 源码重建 vtest，沿用原 render server 和 renderer 库。
+构建和覆盖测试使用临时项目，正式项目构件先保留原版本。
+
+第一次宿主构建漏了 `ENABLE_VENUS`，直接拒绝启动参数。补齐后
+双方能协商协议 5，但仍没有 Vulkan 设备。用此前通过的协议 5
+宿主对照，同一新 Guest ICD 能枚举 Mali。对照 ELF 发现旧宿主
+使用 eventfd，新宿主漏了 `HAVE_EVENTFD_H`，从而在 vtest
+最大时间线查询中返回 0。补齐该项后重新构建的隔离包能选中
+`Virtio-GPU Venus (Mali-G2-Ultra-NX MC16)`。宿主日志确认
+协商到协议 5 并给真实导入的 DMA-BUF 返回资源 ID。UNIX
+套接字探针在旧宿主对照也收到了 (1, 11, 5) 协议回复。
+
+候选 APK SHA-256
+`cff95908e23c5da6dc692fafd2738d1a444d66e7e0a50f5844b9a516cbff803c`。
+新 Guest ICD SHA-256
+`ce3d087bbe95345d7909be60c55e1d7a2518b243e6f8cbfad828044c053a150c`。
+
+两款原版浏览器在隔离包各约 44 秒，使用相同 1080p60 H.264
+彩条，开播 8 秒向前跳到媒体 14 秒，开播 20 秒返回媒体 3 秒。
+截图显示两个跳转后均恢复彩条，协议日志分别确认导入了 DMA-BUF。
+Firefox 五段共 2688 帧直出，Chrome 2818 帧写回预导出的缓冲。
+Firefox 复核临时关闭首次运行提示，第一轮允许强制尝试 VA，
+随后保留默认媒体设置也确认了玄戒，Chrome 沿用先前授权的
+显式 VA 设备参数及原版二进制。
+
+| 浏览器 | 视频回调最低约 5 秒 | 网页掉帧 | 前跳 / 后跳最长回调间隔 | 浏览器 / ASL / 玄戒 CPU | vtest / render server CPU |
+| --- | --- | --- | --- | --- | --- |
+| Firefox Wayland | 59.58 fps | 17/2378 | 0.66 / 2.05 s | 176.2% / 23.7% / 23.6% | 6.9% / 15.5% |
+| Chrome X11 | 59.40 fps | 0/2787 | 0.78 / 0.86 s | 40.1% / 33.9% / 24.1% | 3.7% / 6.2% |
+
+CPU 为约一秒采样，Firefox 11 次、Chrome 12 次，100% 为一核。
+Firefox 第一轮开启逐帧日志，CPU 含日志开销。视频回调速率和
+Android 截图分别用于观测更新节拍和画面，未测物理逐帧呈现。
+Firefox 后跳仍有约两秒等待，与先前 Manet 约 2.16 秒同量级。
+
+通过隔离验收后，将去掉探针的宿主与同一 Guest ICD 一起打进
+正式 APK。ASL 的视频兼容开关也为 Venus 会话配置已有 VA
+驱动和 EGL 载体。正式 APK SHA-256
+`6b4d1d00b6c42e00465226bd93ff60fc5fe9b505f4ddb809ba3906d56c664406`。
+
+正式 APK 覆盖装机后，板端 APK 与 Guest ICD 哈希分别等于上述
+正式 APK 和新 ICD 哈希。对运行中的正式 vtest 从其 UNIX
+套接字实发协议查询，收到 `1 11 5`。再用同一视频复测两款
+原版浏览器约 33 秒。Firefox 使用默认媒体设置，Chrome 使用既有
+兼容启动参数。两次 seek 后 Android 截图均显示正常彩条。
+玄戒日志确认 Firefox 2033 帧直出，Chrome 2158 帧写回已导出
+缓冲，未见软解回退。
+
+| 浏览器 | 视频回调最低约 5 秒 | 网页掉帧 | 后跳最长回调间隔 | 浏览器 / ASL / 玄戒 CPU | vtest / render server CPU |
+| --- | --- | --- | --- | --- | --- |
+| Firefox Wayland | 59.58 fps | 7/1752 | 1.92 s | 192.6% / 25.2% / 23.2% | 6.2% / 15.1% |
+| Chrome X11 | 59.40 fps | 0/2122 | 1.00 s | 45.2% / 30.4% / 26.5% | 4.0% / 7.8% |
+
+每款 8 个约一秒 CPU 样本，100% 为一个核。帧率来自视频回调，
+未采物理逐帧呈现。没有修改浏览器。结束后退出测试会话、恢复
+自动后端、关闭视频兼容开关并熄屏，平板保留正式 APK。
+
+### 2026-12-05 · Firefox 后跳预滚与 CPU 分项
+
+小米平板、正式 APK、原版 Firefox、同一段 1920×1080 60 fps
+H.264 彩条。通过正式图形会话分别选择 Venus 和 Manet，临时开启
+ASL 视频兼容。同一文件的关键帧从 0.000 秒起每 4.167 秒一帧。
+浏览器测试页标记 seek 请求和目标视频回调，Android 录屏按标记与
+视频画面变化对照。另读取目标 BLAST 图层的 SurfaceFlinger 实际
+呈现时间戳。录屏只作内容对照，图层呈现可包含重绘。
+
+| 测试 | 后端 | 解码器重建开始 | 玄戒首张 NV12 投递 | Firefox 目标帧回调 | Android 画面变化 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 跳到 0 秒关键帧 | Venus | 62 ms | 93 ms | 101 ms | 100 ms |
+| 跳到 0 秒关键帧 | Manet | 36 ms | 53 ms | 60 ms | 67 ms |
+| 跳到 GOP 内 3 秒 | Venus | 57 ms | 82 ms | 2081 ms | 2083 ms |
+| 跳到 GOP 内 3 秒 | Manet | 40 ms | 58 ms | 2496 ms | 2483–2517 ms |
+
+均从测试页的请求时间计。浏览器时间与宿主 logcat 通过同一设备
+的单调时钟对齐，录屏按两次标记相差计时，精度约 17 ms。
+对照轮里，目标回调后第一条可用图层实际呈现时间戳差
+Venus 29.7–44.1 ms，Manet 18.0–19.3 ms。录屏和实际图层
+计数共同确认，秒级停更发生在目标视频帧提交之前。
+
+额外一轮 Venus 的 Perfetto 中，3 秒后跳用 2183 ms。
+旧会话在 3 ms 仍出最后一帧，新会话第 1 帧在 55 ms 出队，
+第 181 帧在 2175 ms 出队。新会话需要从关键帧顺序预滚 180 帧
+才能到目标。期间 183 次 MediaCodec 出队累计 1428 ms，
+出队中位 7.73 ms；182 次桥接回包累计 6.35 ms，中位 0.03 ms。
+后半段出队等待更长，第 121–180 帧的两段均值约 13 ms。
+当前驱动已经在提交和收帧间分离接口，并启用低延时等提示。
+测到的主要等待是输出就绪和预滚节拍。没有测到可通过调整
+VA 回包或额外合成步骤消除的驱动阻塞，因此本轮保持代码不变。
+
+约 72 秒的四次跳转对照记录，Venus 后跳两次实际回调等待
+1.06、2.23 秒，Manet 为 2.07、1.92 秒。通过 /proc 的
+进程和各线程累计 CPU 时间差，稳态 Firefox 在 Venus 平均
+54.3%、中位 42.5%，Manet 平均 55.7%、中位 42.4%。
+单秒峰值分别为 195.4%、193.7%，两次最高峰均未落在后跳窗口内。
+Venus 峰值主要是 Firefox 主线程 77%、IndexedDB 与 IPDL 各
+21%；Manet 为主线程 63%、IndexedDB 48%、IPDL 20%。
+稳态 Renderer 平均分别为 11.5%、9.6%。100% 为单核。
+浏览器此前接近两核的读数在本轮只作为尖峰观察，未复现为稳态。
+
+#### 关闭录屏及逐帧探针后长跑
+
+各跑约 123 秒，前段重复到 0 秒及到 3 秒的两个 seek。稳定阶段
+从开播后第 27 秒计，SurfaceFlinger 目标层的实际呈现序列各覆盖
+约 95 秒。玄戒输出日志持续覆盖每轮循环，未观察到软解回退。
+
+| 后端 | 图层实际呈现平均 / 最低 5 秒 | 网页累计掉帧 | Firefox 平均 / 中位 CPU | ASL 图形进程平均 CPU |
+| --- | --- | --- | --- | --- |
+| Venus | 59.66 / 58.6 fps | 29/7250 | 53.2% / 40.3% | 32.7% |
+| Manet | 59.82 / 58.8 fps | 25/7312 | 47.2% / 36.4% | 40.1% |
+
+常规段网页视频回调平均 59.99 / 59.98 fps；图层实际呈现间隔
+最大分别 58.3 / 58.2 ms。图层呈现按 SurfaceFlinger 完成时间戳，
+网页掉帧全轮计，图层可包含非视频重绘。Venus 宿主 vtest 和
+render server 的平均 CPU 另为 8.1% 和 18.5%。稳态 CPU 使用
+累计时间差，各有 94 和 95 个约一秒样本。仍有单秒 Firefox
+峰值 183.5% 和 196.7%。同轮 GOP 内后跳分别 2.44、2.00 秒。
+
+预滚帧的压缩包大小与出队耗时 Pearson 相关约 -0.07，未支持
+以包大小解释后半段变慢。Perfetto 逐帧切片仅覆盖单轮 Venus
+完整的 3 秒跳转，Manet 使用浏览器、宿主首帧日志与 Android
+呈现对照。正式 APK 和播放器均保留原样，退出测试窗口，恢复
+自动后端、关闭临时视频兼容开关并熄屏。
+
+### 2026-12-05 · Firefox、Chrome 和 mpv 的 3 秒预滚队列对照
+
+同一小米平板、同一段 1080p60 H.264、同一 Manet 图形后端和玄戒
+VA 硬解桥。播放到约 8 秒后精确返回 3 秒。Firefox 用 Wayland、
+Chrome 用既有 X11 / ANGLE 兼容参数、mpv 用已验证的 Wayland
+GPU 输出和 `absolute+exact` IPC。浏览器通过本地 HTTP 读取，
+mpv 用同一原始 MP4 本地文件。首次尝试的 mpv gpu-next 输出
+未稳定进入 seek，表中数据来自改用既有 `--vo=gpu` 的复测。
+
+隔离 APK 仅为 Android 入队及取帧、VA 表面就绪和同步边界打点，
+使用桥内部的帧 token 匹配同一帧，未改播放器。每款一次完整
+后跳。浏览器终点是接近目标时间戳的首个视频回调，mpv 终点
+是播放恢复 IPC，均未当成物理上屏时刻。三款均有实际画面。
+
+| 播放器 | 后跳恢复 | 常见在途帧 | 入队到取帧中位 | 阻塞 VA 同步中位 | 上一帧取出到下一包入队中位 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Firefox | 2.339 s | 1 | 7.0 ms | 7.20 ms | +4.0 ms |
+| Chrome | 1.161 s | 3 | 9.0 ms | 2.85 ms | −5.0 ms |
+| mpv | 0.479 s | 5 | 9.0 ms | 1.00 ms | −7.0 ms |
+
+负值表示下一包先入队。180 个新 GOP 相邻包中，Firefox 的
+下一包始终排在前一帧取出之后。Chrome 和 mpv 的相邻包均可
+重叠。Chrome 同一解码上下文还收了 seek 前的尾帧，统计在途和
+时延时只配对 seek 后入队的 token。入队至取帧包括等待应用
+调用取帧，不能视为玄戒硬件历时。Firefox 在新一包提交后立即
+发起 PRIME2 导出，导出等待同一表面就绪，接着的公开
+vaSyncSurface 大多立即成功。Firefox 表面就绪到下一包入队
+中位 2.74 ms；取出到表面就绪中位 1.24 ms。Chrome 和 mpv
+分别以三帧和五帧在途运行，已经验证当前 VA 接口可以流水化。
+
+额外 Firefox 对照将直出 FD 请求单独计时。181 次请求中位
+0.16 ms、P95 0.31 ms、累计 31.12 ms。它只是合并该往返的
+理论节省上限，仍需交付同一 FD 及布局元数据。两轮 Firefox
+后跳分别为 2.339 秒和 2.223 秒，单轮波动已超过这个上限。
+主要差异来自应用是否在等待当前 VA 表面时已提交后续压缩包。
+驱动必须在导出前交付正确的 DMA-BUF，不能给未完成的表面
+提前返回成功，也无法预提交应用还未交来的访问单元。
+本轮没有实测到可稳定缩短预滚的通用驱动改动，未合入探针或协议
+变更。
+
+输出路径有差异。Firefox 与 mpv 的本轮硬解会话使用 NV12 直出，
+Chrome 的已导出表面按原有通用规则写回，使其取帧到 VA 就绪
+中位约 2.61 ms，高于 Firefox 的 1.24 ms 与 mpv 的 0.95 ms。
+即便 Chrome 多了转写，重叠提交仍明显缩短了总预滚时间。
+
+核验后装回先前正式 APK，板端 SHA-256
+`6b4d1d00b6c42e00465226bd93ff60fc5fe9b505f4ddb809ba3906d56c664406`。
+关闭两端探针后，正式 Firefox 同条件回到 3 秒仍持续玄戒硬解，
+网页从 seek 请求到目标帧回调约 2.38 秒。恢复自动图形后端、
+关闭临时视频兼容开关并熄屏。
+
+### 2026-12-05 · Firefox 161.0 VA-API 多帧在途配置核对
+
+平板 `application.ini` 确认 Firefox 161.0，BuildID
+`20261118180411`，SourceStamp
+`b00bde68873aedb80bea5c3ff8eba8344b50d3b4`。对照已留存的
+161.0 发布源码与 2026-12-05 的 Mozilla 主线源码。
+
+- 161.0 的 `MediaFormatReader::NeedInput()` 要求当前
+  `mDecodeRequest` 完成，输入入口一次调用 `Decode(aSample)`。
+  GTK FFmpeg 的 VA 路径取到一帧后，在返回该次解码结果前调用
+  `CreateImageVAAPI()`，其中先导出 PRIME2，再调用
+  `vaSyncSurface()`。Mozilla 主线保留这两个边界。
+  [主线 MediaFormatReader](https://searchfox.org/firefox-main/source/dom/media/MediaFormatReader.cpp#4415)
+  [主线 VA 表面同步](https://searchfox.org/firefox-main/source/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp#4981)
+- `media.video-queue.hw-accel-size` 和 `default-size` 调的是已经
+  解码的画面缓存，`send-to-compositor-size` 调的是送入合成器
+  的画面上限。`force-surface-zero-copy` 调的是 DMA-BUF 表面
+  是否复制。硬解开关只决定硬解是否可用。VA 的硬解初始化将
+  `thread_count` 设为 1。`extra_hw_frames` 是表面池容量，
+  不改变提交时序。没有找到能绕过以上等待边界的首选项。
+  [Mozilla 首选项定义](https://raw.githubusercontent.com/mozilla-firefox/firefox/main/modules/libpref/init/StaticPrefList.yaml)
+  [FFmpeg 表面池字段](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/avcodec.h)
+- 标准 VA-API 已允许客户端在 `vaEndPicture()` 返回后先提交
+  下一表面，再按需等待前面的表面。查询状态或带超时同步也要
+  客户端采用。即使导出本身提前返回，当前 Firefox 随即调用
+  `vaSyncSurface()`，后续访问单元仍未提交。现有 ASL 驱动已
+  由 Chrome 和 mpv 实测支持同一片源的 3 帧与 5 帧在途。
+  [libva 解码与同步接口](https://github.com/intel/libva/blob/master/va/va.h)
+- Mozilla #1750388 记载过 VA-API 串行和慢解现象，合入的是
+  慢解回退策略。#2049301 的预滚流水线提交改的是 macOS
+  VideoToolbox 路径。主线共用 FFmpeg 代码另外具备在有 seek
+  阈值时先丢弃目标前的解码输出、再创建图像的路径，可能减少
+  导出开销。它仍保留单次 `Decode()` 的输入边界，且当前
+  161.0 留存 FFmpeg 源码没有这一段。没有把主线的变化算作
+  平板可用配置或实测收益。
+  [Mozilla #1750388](https://bugzilla.mozilla.org/show_bug.cgi?id=1750388#c39)
+  [macOS 预滚改动](https://github.com/mozilla-firefox/firefox/commit/6a2fdf596591)
+  [主线 FFmpeg 丢弃旧输出](https://searchfox.org/firefox-main/source/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp#4261)
+
+结论是现有原版 Firefox 161.0 GTK VA-API 播放路径没有找到让
+多帧同时在途的配置。没有适用候选，未重跑画面、CPU 或 3 秒
+seek，沿用既有正式包真机结果。播放器、驱动和配置未修改。
+
+### 2026-12-05 · 官方 ARM64 Nightly 的精确后跳对照
+
+在小米平板正式 ASL APK、Manet Wayland 同一配置下，使用现有
+Firefox 161.0 和 Mozilla 官方 Linux AArch64 Nightly 163.0a1
+（BuildID `20261203124804`，SourceStamp
+`2ed5c347edb2451fb174d838a5c9cf848dcd767a`）。按 Mozilla 发布
+清单验证压缩包 SHA-512，临时解包并为每轮创建独立 Firefox
+配置。未替换系统 Firefox、驱动或 APK。按该构建的 SourceStamp
+检查源码，确认 `MaybeDropFrame` 在 `CreateImageForFrame` 前。
+[官方构件目录](https://archive.mozilla.org/pub/firefox/nightly/latest-mozilla-central/)
+[对应解码源码](https://github.com/mozilla-firefox/firefox/blob/2ed5c347edb2451fb174d838a5c9cf848dcd767a/dom/media/platforms/ffmpeg/FFmpegVideoDecoder.cpp)
+
+同一段 1080p60 H.264，静音播放约 8 秒后精确返回 3.000 秒。
+两版均在开播和后跳后由 `c2.xring.avc.decoder` 交付 NV12。测量
+终点为目标视频帧回调，并用 Android 截图验看恢复彩条。
+未开逐帧日志的初轮，161.0 两次为 2.763、2.503 秒，Nightly
+首次为 0.558 秒。Nightly 另一轮启动时 Wayland 连接 Broken
+pipe，未运行到测试页，该轮无有效 seek 或 CPU 数据。
+
+独立 VA 导出跟踪轮中，161.0 从新解码上下文的 token 1 导出，
+Nightly 首次导出为 token 181，正好是目标帧。此前两版先前会话均
+导出到 token 483。该对照证明 Nightly 不再逐帧导出被丢弃的 180
+张预滚表面，参考帧仍交给解码器。跟踪轮 seek 为 2.432 与
+0.603 秒。未在 Nightly 重新测解码器最大在途深度。
+
+补录 Android 画面的对照轮，两版分别在后跳处连续约 2.083 秒与
+0.583 秒近似静止。之后的录屏中没有第二段超过约 0.1 秒的静止，
+Firefox 视频回调最大间隔约 58 ms，Nightly 约 61 ms。该结论限于
+本轮录像及回调窗口。录屏差分只用于检查画面停更，没有用它推导面板帧率。
+
+含该录屏轮在内，关闭逐帧 VA 日志的有效样本为 161.0
+2.763 / 2.503 / 2.085 秒，Nightly 0.558 / 0.586 秒。
+中位约 2.50 秒与 0.57 秒，缩短约 77%。录屏轮通过 /proc
+累计进程 CPU 时间，seek 窗口 Firefox 与 ASL 图形进程合计
+约 1623 / 476 CPU 毫秒，恢复后约 3.6 秒 Firefox 平均
+46.4% / 45.4%，ASL 图形平均 33.5% / 36.7%。
+CPU 以一核 100% 计，独立玄戒服务与 SurfaceFlinger 不计入。
+两个短窗口会受进程调度影响，稳态没有测出明确的 Firefox CPU 降幅。
+
+关闭测试窗口和临时硬解兼容开关，恢复自动后端。正式包、
+系统 Firefox 与原用户配置保留原样。
+
+### 2026-12-05 · Nightly Wayland 断连与 1080p60 长跑
+
+Android 16:09:49 的 Dropbox 崩溃记录与失败轮 Guest 日志（UTC
+08:09:49，`x11-session-3772.log`）对应。新合成器线程已于
+16:09:49.452 在 PID 22687 启动。一个 X11 Activity 销毁时，
+`CompositorSession.close()` 调用 `nativeRequestStop()`，Android
+链接器找不到 JNI 实现，未捕获异常让共享图形进程退出。随后 Nightly
+和 Xwayland 同时丢失 Wayland 连接。16:09:20 另有一次同栈崩溃。
+`llvm-nm -D --defined-only` 确认原 APK 内的合成器缺少该符号。
+
+隔离候选 APK 只替换 ARM64 合成器，恢复仓库已有的
+[会话停止与资源清理补丁](../dependencies/patches/native/asl-compositor-stop.patch)。
+替换库 SHA-256
+`fce42fcf99036f94201c5e516ba051efc6207c2cf2c6c48e9b3f2819992ec3ee`。
+在打包和换库时用 `llvm-nm -D --defined-only` 检查
+`Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeRequestStop`，
+并用相邻两个窗口复测，避免新窗口与正在关闭的窗口一起退出。
+
+原 APK 上的单窗口基线使用同一段 1920×1080 H.264 60 fps 视频、
+Manet Wayland、官方 Nightly 163.0a1 独立配置。约 127 秒内交替跳
+到 14 秒及 3 秒，各六次。六次后跳到目标视频帧回调分别为
+653、578、514、607、570、652 ms，中位约 593 ms。Android
+录屏覆盖的一次约 667 ms 恢复更新。每次后跳后的 Android
+日志均记录 `c2.xring.avc.decoder` 初始化并交付 NV12，临近的
+解码统计为直出且转写为零。页面报告掉帧 19 / 7291。排除开播
+和主动 seek，视频帧回调最大间隔约 81 ms，最低约 57.5 fps
+（约 5 秒的连续回调窗口）。录屏覆盖 25 秒，只验看该段的实际
+输出，不用于推算整轮的物理屏幕帧率。
+
+稳态 `/proc` 取样剔除录屏和 seek 区间，以一核 100% 计。
+Nightly 全部进程平均 45.9%、中位 34.6%，单个约 1 秒采样峰值
+217.6%。ASL 图形进程平均 37.9%、中位 38.4%、峰值 46.4%。
+不含单独的硬解服务与 SurfaceFlinger。
+
+
+候选包多窗口回归播放 74 秒。Nightly 合成线程和三个随后启动
+的 X11 测试窗口均运行在同一 Android 图形进程 PID 32703。
+三个测试窗口分别超时退出，三个合成器线程都单独结束。Nightly
+返回可见时继续出帧，直到其测试会话正常退出，未新增 Android
+图形进程崩溃。前两次未被测试窗口覆盖的后跳耗时 563、694 ms，
+其中录屏覆盖的一次约 567 ms 恢复可见。打开其他窗口期间的前景
+切换会影响视频回调，该轮 FPS 与 CPU 不用于无干扰性能比较。
+
+
+候选包另跑无窗口切换的 126.4 秒。同一 Nightly、Manet 和样片，
+六次回到 3 秒的目标帧回调为 530、570、536、465、541、613 ms，
+中位 539 ms。Android 录屏覆盖的一次约 533 ms 恢复可见，另有
+一张实机截图可见完整彩条。六次均有玄戒 H.264 硬解及 NV12
+交付日志，观察到的解码摘要均为直出、零转写。视频回调稳态平均
+59.95 fps，约 5 秒最低 58.64 fps，页面累计掉帧 28 / 7278。
+排除开播和主动 seek，最长回调间隔约 114 ms，仅一次超过
+100 ms。没有持续冻结或 Wayland 断开。25 秒 Android 录屏的
+每 5 秒画面差分更新为 46.0–49.2 次/秒，该值受采集影响，
+不能视为物理屏幕帧率。稳态 Nightly 平均 CPU 47.0%、中位
+34.6%，ASL 图形进程平均 41.7%、中位 43.2%。与原包本次
+对照相比，ASL 图形进程平均高约 3.8 个百分点，单轮不足以区分
+构件影响和测量波动。
+
+隔离候选 APK SHA-256
+`d1f758e5012c64b0ff28304336d6e72cb48d5c9c92fd36278e839d1b0196a662`。
+本机临时构件位于 `%TEMP%/asl-nightly-stop-qa/candidate.apk`。
+结束后通过平板上已安装 APK 的 SHA-256 验证原包恢复，
+后端恢复 AUTO。Nightly 二进制及隔离配置仍在，正式播放器
+和它的配置未被替换。
+
+
+### 2026-12-05 · 合成器退出修复合入正式 APK
+
+将隔离验证通过的合成器库合入
+`app/src/main/jniLibs/arm64-v8a/libdroiddeckwayland.so`，
+用 ASL 的 `:app:assembleDebug` 重新打包。新 APK SHA-256
+`d18000784820b74cea91ac7b5f923b435b9c465f5f6b7e48d45be8048ce0723`。
+从成品 APK 提取 ARM64 ELF，`llvm-nm -D --defined-only` 确认
+`Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeRequestStop`
+为已定义的全局函数（`T`）。APK 中库的 SHA-256 与隔离验证版本一致。
+旧包保留在本机 `%TEMP%/asl-stop-formal/baseline.apk` 供对照或回滚。
+
+
+真机已覆盖安装，设备端 `base.apk` 的 SHA-256 与本机构建一致。
+Firefox 161.0 与隔离 Nightly 同时各开独立 Android 任务。通过 Android
+单任务移除双向复测，两个浏览器测试窗口分别退出，Wayland 合成器
+线程各自结束，共享图形进程仍为 PID 13398，剩余浏览器的视频帧计数
+继续增长。测试曾尝试点 kiosk 壳的 ×，该操作未可靠结束对应任务，
+本项以 Android 单任务关闭、合成器线程退出及剩余窗口继续出帧为验收口径。
+
+已从各独立配置的 `compatibility.ini` 核对实际加载的版本。上节
+单窗口原包基线为 Nightly 163.0a1，之后隔离 Nightly 在自身目录
+完成上游自动更新。上节出现 114 ms 间隔的隔离修复包轮，以及本节
+换包前后两轮，均为 164.0a1、BuildID `20261204215948`。本节
+两轮适合直接对照合成器构件差异。系统 Firefox 仍是 161.0，
+BuildID `20261118180411`。
+
+
+同轮 Nightly 164.0a1 在相同的 Manet Wayland 配置、同一 1080p60
+H.264 片源下，换包前后各播放约 126 秒、后跳 3 秒各六次。
+CPU 以一核为 100%，取 `/proc` 进程累计量，剔除录屏和主动 seek。
+帧率是页面视频帧回调，Android 录屏只用于核对抽样实际画面及后跳。
+
+| Nightly | 回调最低约 5 秒 | 页面掉帧 | 无主动跳转最大间隔 | ASL 图形 CPU 平均 / 中位 | Nightly CPU 平均 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 换包前 | 58.36 fps | 26 / 7313 | 81.16 ms | 37.4% / 37.6% | 46.4% |
+| 正式修复包，多窗口复测后沿用图形进程 | 57.57 fps | 30 / 7279 | 81.94 ms | 46.8% / 48.2% | 42.8% |
+
+正式包 Nightly 六次回到 3 秒的目标帧回调为 575、363、661、
+450、571、445 ms。Android 录屏覆盖的一次约 583 ms 恢复画面。
+未复现 114 ms 的间隔，期间仍使用玄戒 H.264 硬解和 NV12 直出。
+正式包多窗口复测后这轮的 CPU 增量主要在 Mali 事件线程
+（2.9% → 5.8%）、Wayland 合成线程（2.0% → 4.2%）及占用最高的
+通用工作线程（11.2% → 14.4%，线程名不同，未确认职责相同）。
+该轮与换包前相比有图形进程热启动的差异。
+
+
+原版 Firefox 161.0 在正式修复包上播放约 120 秒。主动跳转
+区间按 seek 完成事件剔除，稳态最低约 5 秒视频帧回调 59.4 fps，
+页面报告 27 / 6520 掉帧，最长稳态间隔约 100 ms。六次后跳均
+恢复，耗时 2.10–2.31 秒，录屏覆盖的一次约 2.33 秒；硬解仍为
+`c2.xring.avc.decoder`，NV12 直出。稳态 ASL 图形进程平均 38.7%，
+Firefox 平均 50.2%。Firefox 161.0 的后跳耗时与之前记录的
+预滚行为一致。
+
+
+补测取消 kiosk 后，Firefox 外壳 × 在一次测试中仍未在 8 秒内
+结束 Android 任务。随后关闭该测试任务验证清理。此现象继续作为
+窗口关闭按钮的单独问题记录，JNI 退出隔离的通过条件以实际任务
+结束和另一个窗口继续更新为准。
+
+
+冷启动正式包后用 Nightly 164.0a1 补测 78.6 秒。四次后跳
+全部恢复，玄戒硬解和 NV12 直出仍正常。稳态视频回调的最长间隔
+80.4 ms，最低约 5 秒 59.52 fps，页面报告掉帧 15 / 4836。
+用三轮共同覆盖的第 33–77.5 秒比对（剔除 seek，录屏已结束），
+ASL 图形进程平均 CPU 为旧包 37.3%、正式包冷启动 40.5%、
+多窗口测试后的正式包 44.8%。冷启动增量约 3.2 个百分点，
+多窗口后的增量约 7.6 个百分点。本轮看到 CPU 上升，尚未隔离出
+多窗口进程状态、Mali 调度和其他负载对增量各自的贡献。
+测试后确认平板仍安装正式修复包，恢复自动后端、关闭临时硬解
+兼容开关，保留隔离 Nightly。安装后未新增 ASL 崩溃记录。
+
+
+### 2026-12-05 · 多窗口退出资源与 1080p60 重复合成回归
+
+正式退出修复包在单窗口播放亮屏时，10 秒内约 572–573 个客户
+GPU 帧对应 1145–1152 次 ASL 合成及拷贝。先前同片按缓冲代次
+的追踪已确认，主要多出来的是独立 DMA-BUF 子 surface 的
+纯回调提交被当成视觉变更。对照 12 月 5 日装机的退出修复库
+同源文件，确认这套构件缺少已经验证过的
+[回调去重补丁](../dependencies/patches/native/asl-wayland-callback-only.patch)。
+重新编译后保留仅请求回调时的 vsync 通知。新缓冲、damage、颜色、
+位置和呈现反馈仍走原来的绘制流程。
+
+三次顺序打开并退出 X11 辅助窗口，基线进程的三个辅助合成器
+线程逐一退出。保留最终一个窗口时的 FD 快照从 338 到 331，
+Mali 设备 FD 均为 8，eventfd 均为 23，sync_file 从 25 到 20，
+DMA-BUF 从 59 到 58。Mali 事件线程保持 3 条，Wayland 合成线程
+保持 1 条。额外保留的是四条 Java 调度工作线程与一条进程回收
+线程，当前采样中没有逐轮增加的 Mali FD 或合成线程。之前多窗
+后较高的 CPU 仍不能仅凭这组数据归因于关闭阶段。
+
+同时恢复外壳关闭的顶层查找。保留有效的键盘焦点目标，缺少
+该目标时查找同一会话最上方的可见顶层，通过标准 xdg_toplevel
+close 请求交给应用；补丁为
+[asl-close-focused-or-visible.patch](../dependencies/patches/native/asl-close-focused-or-visible.patch)。
+以退出修复库原有的其余链接对象重新链接，APK 保留
+`nativeRequestStop` 和 `nativeCloseFocusedToplevel` 两个 JNI 导出。
+成品 APK SHA-256
+`af5dffe23838b2148517792f415bbfd57e33a1078b3345b8f0c04d9468358f5a`。
+
+
+回调去重候选把稳态计数从约 1145 次拷贝 / 573 个新帧降到
+574 次拷贝 / 574 个新帧，确认额外合成可去除。随后 Nightly 长跑
+后段出现新一轮短卡顿。多个 10 秒窗口的新内容提交本身降到
+约 30–42 帧/秒，合成器的拷贝数与到达的新帧数接近。浏览器
+报告 1405 / 7292 掉帧；按主动 seek 的完成事件剔除跳转区间，
+最长帧回调间隔 363 ms。该轮仅凭 10 秒计数还不能定位到 VA
+取帧、客户端节拍或缓冲归还。去重候选保留在本机隔离构建，
+正式包仅纳入外壳关闭的通用修复并保留退出 JNI。
+
+
+只合入关闭修复的正式 APK SHA-256 为
+`4a4d74a3f29ce42c835fc37b4d128bc8105559d3941cdd7a57131078ef197f02`。
+小米平板用原版 Firefox 161.0 和隔离 Nightly 164.0a1 双向复测，
+直接点外壳 ×，未先点击浏览器内容。Firefox 任务 3768 和 Nightly
+任务 3772 分别真实移除，对应合成器线程正常结束。剩余同进程
+窗口继续出帧，页内计数分别为 486→542 和 478→549，
+共享图形进程 PID 18041 保持存活。
+
+只修关闭的正式包主动 seek 长跑也出现短卡顿。页面报告
+1950 / 7233 掉帧，跳转之外最长帧回调间隔 364 ms，ASL 图形
+进程平均 54.0%。去重候选这一轮平均 42.9%。两者的客户端新
+帧到达都在后段减少，因此掉帧无法归结为是否启用去重。旧版
+辅助窗口对照有前后台切换，不能与这两轮的掉帧直接比较。
+
+
+一次无主动跳转的尝试发现自动化超时后仍有一个 Nightly 测试任务
+存活，日志记录两个合成器实例仍在接收客户端缓冲。该轮剔除，
+重新安装 APK 后各只保留一个测试窗口。旧包与只修关闭的正式包
+分别播放同片约 74.9 秒，不主动 seek，期间确认玄戒 H.264 硬解。
+
+| APK | 视频回调均值 / 最低约 5 秒 | 最大回调间隔 | 页面掉帧 | ASL 图形 CPU 平均 |
+| --- | ---: | ---: | ---: | ---: |
+| 旧包 | 60.01 / 59.52 fps | 80.86 ms | 63 / 4495 | 48.8% |
+| 关闭修复正式包 | 60.00 / 57.94 fps | 80.70 ms | 33 / 4495 | 49.2% |
+
+该对照未复现 114 ms 间隔，但仍有较短的帧间隔波动，正式包的
+约 5 秒低谷仍未稳到 60。CPU 差 0.4 个百分点，本次未重现
+之前的多百分点差异。以上为浏览器视频回调口径。现场继续保留
+关闭修复正式包，已核对 APK SHA-256、恢复 AUTO、关闭临时硬解
+兼容开关，且无剩余 X11 测试任务。播放器保持原版。
+
+
+### 2026-12-05 · 逐帧追踪 Nightly 的短卡顿
+
+隔离 APK 只替换合成器和 Android 解码桥，Ubuntu VA 追踪库从
+临时目录加载。Nightly 164.0a1、Manet Wayland、亮屏及同一段
+1080p60 H.264，日志确认 `c2.xring.avc.decoder`。以单调时间
+对齐玄戒、VA 及 Wayland，Firefox 的 UTC 日志以同一进程启动时
+采集的 UTC／单调时钟锚点转换。Android 实际呈现使用目标
+SurfaceView 的 SurfaceFlinger 延迟记录，Perfetto 的显示帧
+和 SurfaceView setBuffer 在覆盖区间互相核对。Vulkan 窗口的
+RGB 缓冲没有解码 token，因此 token 到 Firefox 解码 PTS 可以
+直接配对，后面的 RGB 到显示以缓冲代次和时间窗核对，保留
+无法逐张判定的边界。
+
+原包去重关闭，排除主动 seek。例一在浏览器时间约
+13.547–14.111 秒发生 564 ms 的视频回调断档，期间玄戒输出、
+VA 同步和 VA 导出均持续 29 次，Wayland 主 RGB surface 无新挂载。
+合成器完成 37 次提交，内容代次始终为 615。目标 SurfaceView
+也有 37 个实际呈现时间戳。该窗口的连续 VA 完成间隔中位
+19.38 ms、VA 等待中位 14.79 ms，完成到下一包提交中位
+4.65 ms。PTS 每帧只前进约 16.67 ms，因此即使有持续输出，
+可交给浏览器的帧仍逐步迟到，先缺失的是客户端的新 RGB 内容。
+
+例二在浏览器时间约 106.669–107.153 秒。该 484 ms 内，玄戒、
+VA 同步与导出各 26 次，只有 1 个新 Wayland RGB 缓冲，却有
+32 个合成提交、32 个目标 SurfaceView 实际呈现时间戳。Perfetto
+同窗记录 32 个 SurfaceView setBuffer 及 32 个显示呈现。
+其中 29 次使用上一内容代次 3470。token 634 对应 Firefox PTS
+10.550 秒，在选定窗口起点后 13.46 ms 取到玄戒输出、14.49 ms
+完成 VA 同步、14.51 ms 导出。该窗相邻 VA 完成中位 19.04 ms；
+完成距下一包提交中位 3.57 ms。全轮 8827 个唯一配对的 token 中，
+玄戒取帧到 VA 同步返回中位 0.81 ms。该段的主要现象是显示继续
+重复上一帧，解码交付节拍和客户端选帧累积落后。逐帧日志与
+Perfetto 本身有开销，这轮掉帧率不能用于判断正式播放性能。
+
+这组证据没有发现某一帧在 VA 回包后被 Wayland 或 Android
+丢弃，也未定位到可在驱动内消除全部 16.67 ms 超预算的单项等待。
+以实测 0.81 ms 为限，缩短玄戒取帧后的桥回包本身不足以覆盖
+代表窗口中约 2.4 ms 的每帧缺口。继续用关闭探针的包比较去重
+开关，保持播放器、正式合成器和 Ubuntu 正式驱动原样。
+
+
+#### 去重开关长跑对照（无逐帧探针）
+
+同一 Nightly、Manet、玄戒以及 1080p60 片源，两组都关闭录屏、
+逐帧日志和 Perfetto。先跑正式关闭修复包，随后临时替换成仅
+增加已有回调去重的合成器。每轮按相同节奏交替到 14 秒和 3 秒，
+各 6 次。播放时钟统计剔除主动跳转区间。最低约 5 秒取页面
+`totalVideoFrames - droppedVideoFrames` 的增量。另列视频回调
+计数，以便看出它与有效交付计数之间的差异。
+
+| 去重 | 最低约 5 秒有效视频帧计数 | 最低约 5 秒回调计数 | 最长非主动跳转回调间隔 | 页面掉帧 | ASL 图形 CPU | Nightly CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 关 | 4.60 fps | 51.15 fps | 605 ms | 2025 / 7222 | 52.6% | 48.2% |
+| 开 | 2.80 fps | 45.35 fps | 807 ms | 2074 / 7218 | 44.7% | 39.5% |
+
+CPU 为稳定采样区间的算术平均，以一核为 100%。合成次数与
+新内容数量比值按每 10 秒统计窗口取中位，为 2.51 和 1.00。
+去重减少重复合成和 CPU，但在这组跳转压力里两边都未稳定。
+最低有效视频帧计数为浏览器质量统计；Android 的窗口呈现还
+包含同一视频内容的重复显示。去重构件保留隔离，附加 Vulkan
+和 VA 探针没有进入正式包。
+
+
+压力对照的 Android top 每组取 35 个间隔采样。玄戒 Codec2
+服务平均 20.8%／20.9%，SurfaceFlinger 平均 21.6%／12.9%
+（去重关／开）。这些进程独立于表中的 ASL 图形进程。
+
+另外去掉所有手动 seek，各播放约 77 秒。关闭轮后段显示节拍
+中断，连续播放比较取两轮共同亮屏的前约 49 秒，CPU 取第
+33–48 秒。去重关／开的最低约 5 秒有效视频帧计数分别
+57.18／58.17 fps，最长回调间隔 80.34／80.48 ms，掉帧
+63／2904 和 29／2904，ASL 图形平均 CPU 44.2%／44.5%。
+该轮连续播放的改善不足以通过压力轮的稳定性要求，去重未合入。
+
+复测结束后，设备端 `base.apk` 已核对为带关闭修复的正式 APK
+`4a4d74a3f29ce42c835fc37b4d128bc8105559d3941cdd7a57131078ef197f02`，
+后端恢复 AUTO、临时硬解开关关闭，测试窗口均已退出。
+隔离包及追踪数据保留在本机临时目录 `asl-frame-diag`、
+`asl-short-stall-hw`。未改任何播放器或替换正式 VA 驱动。
+
+
+### 2026-12-05 · Nightly 单帧交付耗时与 DMA-BUF 合并回包实验
+
+同一 1080p60 H.264 视频，Nightly 164.0a1、Manet、玄戒，
+保持正式的关闭修复，合成去重关闭。按同一 token 对齐前轮的
+队列提交回执、玄戒取帧、VA 同步、导出和下一提交回执。
+毫秒数为各段单独计算的中位数；提交时间点在 MediaCodec
+成功入队回执后，未把与回执之间的 IPC 算成芯片执行时间。
+
+| 区间 | 入队回执到取帧 | 取帧到 VA 同步 | VA 同步到导出 | 导出到下一包入队回执 | 相邻入队回执 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 开播后 2–7 秒，298 对 | 11.755 | 0.799 | 0.009 | 3.591 | 16.556 |
+| 跳转后约 13.55–14.11 秒，29 对 | 13.806 | 1.029 | 0.013 | 4.639 | 19.344 |
+| 跳转后约 106.67–107.15 秒，25 对 | 13.492 | 1.017 | 0.014 | 3.485 | 18.656 |
+
+卡顿段仍逐帧取到玄戒输出，主要增量来自取帧等待，以及部分
+区间导出到下一包的间隔。浏览器报告掉帧增长时，VA 已成功
+交付，但新 Wayland RGB 缓冲明显减少。Android 继续呈现旧的
+合成内容，解码 token 在这段路径没有变成新的窗口缓冲。
+
+隔离候选给 VA 桥增加一条收帧协议，将直出的 DMA-BUF FD 和
+stride、UV offset、size 随帧事件一起返回，省去随后一次
+`VDEC_RAW_GET`。旧消息仍由宿主支持；新消息只由这次成对的
+隔离驱动使用。软件转写兜底与租约释放口径保持原样。候选的
+系统 FFmpeg 同片硬解读回 NV12，全 1200 帧及 PTS 的 framemd5
+与软解一致，两份 SHA-256 都是
+`ff33ff2ad7766e10f4092dee3649ca55cabab956df47d84479dfbeb7fd25dbf5`。
+
+
+#### 原版 Firefox 的丢帧位置与实际收益
+
+用原版 Nightly 自带 Gecko Profiler 记录 `VideoSinkDroppedFrame`，
+按 RDD 导出的 PTS 和单调时间匹配启动后的同一解码会话。旧回包
+轮的 1320 条丢帧 marker 中，1190 条能匹配成功 VA 导出；这些
+匹配帧的结束 PTS 全都已落后于 VideoSink 的播放时钟，落后
+中位 159 ms。例一 token 184 对应 3.050 秒 PTS，VA 导出成功
+约 17.65 ms 后，VideoSink 在播放时钟 3.083204 秒时丢弃该帧，
+该帧结束时间为 3.066666 秒。没有匹配上的 marker 不据此定责。
+这解释了先前 Wayland 只拿到一个新 RGB 画面的现象。
+
+在同一个诊断 APK 中切换旧回包和同回包交付 DMA-BUF，按真实
+`AMediaCodec_queueInputBuffer` 返回及取出时刻测量，共匹配
+2537／2558 个连续 token。中位时延单位为毫秒。
+
+| 阶段 | 分两次回包 | 同回包携带 DMA-BUF |
+| --- | ---: | ---: |
+| 入队完成到取帧 | 12.465 | 12.495 |
+| 取帧到 VA 同步 | 0.790 | 0.664 |
+| VA 同步到导出 | 0.010 | 0.010 |
+| 导出到下一包实际入队 | 3.821 | 3.739 |
+| 相邻实际入队中位 / P95 | 17.175 / 20.728 | 16.995 / 20.343 |
+
+使用去重关闭、探针关闭的正式基线和隔离候选，按相同节奏各
+向前跳 6 次、向后跳 6 次，比较约 127 秒的共同覆盖。最低约
+5 秒有效帧率按浏览器 `totalVideoFrames - droppedVideoFrames`
+增量计算，剔除主动 seek。CPU 取第 33–126 秒内不与 seek
+重叠的进程样本，100% 为一个核。
+
+| 指标 | 正式基线 | 合并回包候选 |
+| --- | ---: | ---: |
+| 最低约 5 秒有效视频帧率 | 4.60 fps | 4.40 fps |
+| 页面报告掉帧 | 2025 / 7222 | 1957 / 7186 |
+| 最长非主动跳转回调间隔 | 605 ms | 686 ms |
+| ASL 图形 CPU | 52.8% | 53.6% |
+| Nightly CPU | 46.5% | 44.5% |
+
+候选减少约 0.13 ms 的取帧到同步开销，长跑最低帧率仍未通过，
+协议未合入。实验源码保留于
+[receive-pending-with-raw.patch](../dependencies/runtime/codec/experiments/receive-pending-with-raw.patch)，
+在当前混合换行的工作区用 `git apply --check --ignore-space-change`
+校验。只验收了该 NV12 片源，未覆盖 P010、其他解码客户端或
+新旧协议在线切换。测后设备的 APK SHA-256 已核对为
+`4a4d74a3f29ce42c835fc37b4d128bc8105559d3941cdd7a57131078ef197f02`，
+为正式关闭修复版。后端恢复 AUTO，临时硬解开关关闭，测试窗口
+均已退出，播放器未修改。
+
+
+### 2026-12-05 · Codec2 完成事件与宿主入队的分段对照
+
+小米平板上用同一段 1080p60 H.264、原版 Nightly 164.0a1、
+Manet Wayland 和玄戒硬解。先连续播放，随后交替跳到 14 秒和
+3 秒。隔离 APK 只增加宿主时间戳，VA 追踪驱动由临时路径加载。
+合并回包和合成去重均关闭。Perfetto 只采 video 类别，以
+Codec2 实例、进程和 token 对应 `CCodecBufferChannel::queue`
+和 `onWorkDone`，再接上 ASL 的 take、回包、VA 同步和下一包
+宿主收包。通过 Perfetto 的单调时钟快照换算，共严格串起
+7469 个跨相邻帧的周期。Codec2 的完成时间是 Android 框架给出的
+完成事件，含反馈路径，未测芯片内部的物理执行时间。
+
+先在正常样本中选取未出现明显掉帧的采样窗，再从四次回到 3 秒
+后的卡顿窗口取相同素材帧。483 对样本覆盖 144 个不同帧，
+对应 H.264 POC 逐对相等。排除 seek 本身的等待。以下为毫秒，
+每格是中位数／P95。各段中位数独立计算。
+
+| 阶段 | 正常播放 | 回跳后卡顿 |
+| --- | ---: | ---: |
+| Codec2 入队到完成事件 | 12.01 / 13.33 | 13.82 / 15.14 |
+| Codec2 完成到线程取出 | 0.21 / 0.52 | 0.24 / 0.54 |
+| 取帧到宿主发出 VA 回包 | 0.52 / 1.08 | 0.63 / 1.13 |
+| 宿主回包到 VA 同步返回 | 0.28 / 0.69 | 0.30 / 0.68 |
+| 宿主回包到下一包抵达 | 3.00 / 5.13 | 2.71 / 4.73 |
+| 下一包抵达到 Codec2 实际入队 | 0.34 / 0.79 | 0.41 / 0.87 |
+| 相邻实际入队的整个周期 | 16.68 / 19.12 | 17.92 / 21.06 |
+
+在同帧配对中，入队到完成的增量中位 1.64 ms，取帧唤醒增量
+中位 0.035 ms，宿主再入队增量中位 0.067 ms。回包到下一包
+抵达反而缩短约 0.35 ms。更宽的卡顿分组 3163 帧同样将主要
+增量指向入队到 Codec2 完成。该轮未定位到能收回这段预算且由
+ASL 自己控制的额外等待，保持现有驱动。记录保留于本机临时
+目录 `asl-c2-stage-run`，包含 Perfetto 与 token 原始记录。
+
+
+另以已恢复的正式 APK 和隔离 Nightly 配置关闭逐帧日志、
+Perfetto、录屏，按相同节奏播放约 131 秒。以下最低约 5 秒
+按浏览器 `totalVideoFrames - droppedVideoFrames` 增量计算，
+最长间隔采用页面视频回调。两个指标都排除主动跳转的等待，
+各阶段掉帧列保留该阶段页面上报的全部掉帧。CPU 用稳定区间
+的进程累计时间计算，100% 为一核。
+
+| 播放阶段 | 最低约 5 秒有效视频帧率 | 最长回调间隔 | 页面掉帧 | ASL 图形 CPU | Nightly CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 首次跳转前（第 5–37 秒） | 55.96 fps | 80.56 ms | 60 / 1891 | 53.1% | 57.3% |
+| 反复跳转阶段（第 39–131 秒） | 3.60 fps | 443.16 ms | 1821 / 5259 | 54.9% | 35.9% |
+
+全轮累计掉帧 1890 / 7578。后半段 ASL 窗口仍反复呈现已有
+内容，例如 10 秒内合成 880 次，新提交 122 次。窗口呈现
+次数不用于推算有效视频帧数。
+
+没有发布新驱动或合并任何候选。设备端已核对仍使用带关闭修复
+的正式 APK（SHA-256
+`4a4d74a3f29ce42c835fc37b4d128bc8105559d3941cdd7a57131078ef197f02`），
+恢复 AUTO 和关闭临时硬解开关，测试窗口已退出，播放器保持原版。
+
+
+### 玄戒原生 MediaCodec 单帧在途对照（2026-12-05）
+
+小米平板使用同一 1920×1080 60 fps H.264 素材，文件 SHA-256 为
+`d6965182b425bd96d187f34aca9b711871d7a288717588752c14d8161249a28e`。
+独立 NDK 程序用 MediaExtractor 读压缩样本，把参数集附到首个 IDR，
+以 `c2.xring.avc.decoder` 和 PRIVATE AImageReader 解码。
+启动 Binder 回调线程池后，每次等同一 token 出队、取得 AImage
+并归还，再提交下一包。首轮独立进程未启动 Binder 池时无法完成首帧，
+未将那两次失败计入延迟统计。本轮没有运行 VA、Mali 转写、浏览器、
+Wayland 或屏幕录制。输出核对了 token 和 AImage 时间戳。
+两轮交换 flush 和重建的试验顺序，Perfetto 共核对 3360/3360 帧。
+
+取各组源 PTS 3.000–5.483 秒的 300 帧与连续输入逐对匹配。
+快预滚组在到达 3 秒前尽快提交，到达后与其他组一样目标 60 fps。
+完成为 Codec2 客户端 `onWorkDone` 入口，包含解码服务及回调传递，
+本轮未采厂商硬件执行开始、结束和服务线程调度时间。
+
+| 原生对照 | 入队到完成中位 / P95 | 相对连续的同帧差值中位 | 完成到取帧中位 | 入队到取帧超过 16.67 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 连续 | 12.93 / 13.80 ms | 基准 | 0.35 ms | 0 / 300 |
+| flush 后按 60 fps 预滚 | 14.92 / 16.30 ms | +1.42 ms | 0.34 ms | 27 / 300 |
+| flush 后快速预滚 | 12.93 / 13.82 ms | +0.07 ms | 0.34 ms | 0 / 300 |
+| 重建后按 60 fps 预滚 | 12.89 / 13.76 ms | −0.07 ms | 0.34 ms | 0 / 300 |
+| 重建后快速预滚 | 15.58 / 16.34 ms | +2.57 ms | 0.33 ms | 47 / 300 |
+
+重建后快速预滚两轮的配对中位分别增加 2.18、2.90 ms。
+flush 后按 60 fps 预滚的配对结果为 −0.01、+2.89 ms，
+波动较大。flush 调用耗时 6.43–12.37 ms，重建的停机加启动
+耗时 68.32–76.25 ms，另行计时。单独重建未造成持续慢帧，
+保留实例也未消除所有慢帧。复现支持优先查预滚节奏与 Codec2
+运行状态的交互。原生 AImage 取用和归还另占约 0.60–0.64 ms，
+两种慢帧组增加的时间主要仍在 Codec2 完成之前。此次未将原因
+细分到硬件、固件与宿主调度。
+
+同片另做两轮反序的速率提示试验，逐帧匹配 2400/2400 帧。
+取每组第 60–299 帧，现有 120 fps 提示为 12.98/13.80 ms，
+60 为 12.81/13.73 ms，240 为 12.95/13.93 ms，恢复默认
+速率且关闭低延迟提示为 12.98/13.82 ms。单独将 3 秒后帧按
+PTS 配对，三组中位差分别为 −0.01、+0.06、−0.02 ms。
+没有足够收益修改 ASL 的设置。
+
+已验证的 NV12 AHardwareBuffer → DMA-BUF 直出继续用于消除
+解码后的像素复制，布局、同步或租约不满足时仍走现有兜底。
+此次入队到完成的耗时在该导出之前。60 fps 预算为 16.67 ms，
+入队到完成达到 15.58 ms 时，仅余约 1.09 ms。
+桥接已有显式 flush 接口。现有实测不足以安全改为跨 VA
+上下文复用解码器，或让驱动自行延迟所有应用的预滚。
+本轮没有变更正式驱动和播放器。原生探针源码、编译件、CSV
+与 Perfetto 记录保存在本机临时目录 `asl-decode-single-flight`。
+
+
+同一份跟踪进一步以客户端 Binder `CCodec::ClientListener-WorkDone`
+划界，五组各 300 帧均唯一匹配。连续播放的入队调用、入队返回到
+Binder 回调、回调到客户端 `onWorkDone` 中位分别为
+0.573、12.115、0.212 ms，重建后快预滚分别为 0.608、14.648、
+0.213 ms。慢帧增加的约 2.53 ms 发生在入队调用已经返回、
+客户端尚未收到服务回调之间。客户端取帧线程、VA 桥及渲染
+均在该边界之后。原生跟踪没有标出芯片内部完成时刻，因此
+这段仍包含厂商服务处理与回调投递。
+
+正式 APK 另用未修改的隔离 Firefox Nightly 与 Manet Wayland
+连续播放及交替跳到 14 秒、3 秒，共采样 130.76 秒。
+运行时不加逐帧日志、Perfetto 或录屏。玄戒解码日志确认
+NV12 gralloc 直出，已结束会话汇总均为 0 帧转写。最低约 5 秒
+有效视频速率采用浏览器总帧减掉帧的计数差，候选窗口排除主动
+seek 等待及紧接的 0.65 秒。它衡量视频更新，未用 Android
+窗口的重复呈现估算新视频帧。进程 CPU 的 100% 表示一核。
+
+| 阶段 | 最低约 5 秒有效视频帧率 | 最长视频回调间隔 | 掉帧 / 总帧 | ASL 图形 CPU | Nightly CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 首次跳转前 | 57.38 fps | 58.74 ms | 36 / 1890 | 52.25% | 59.69% |
+| 反复跳转阶段 | 1.80 fps | 928.26 ms | 3043 / 5064 | 55.72% | 33.61% |
+
+全轮掉帧 3084 / 7381。短冻结仍能复现。隔离复测记录保存在
+本机临时目录 `asl-c2-native-followup`。测试窗口已退出，
+正式 APK 哈希仍为
+`4a4d74a3f29ce42c835fc37b4d128bc8105559d3941cdd7a57131078ef197f02`，
+已恢复 AUTO，关闭视频兼容开关。
+
+### 玄戒 Codec2 服务、解码 IRQ 与线程调度（2026-12-05）
+
+同一段 1080p60 H.264，独立原生 MediaCodec 单帧在途。先采 Binder
+和调度，再加解码 IRQ 复测。使用 PTS 及 Binder transaction ID 串起入队、
+服务接收、回调发送和接收。第二次采集到 3360 个 xring_vdec IRQ。
+源 PTS 3.000–5.483 秒各组 300 帧，均有且仅有一个 IRQ 落在服务
+收到该帧到发出回调之间。
+
+| 阶段 | 连续播放中位 / P95 | 重建后快预滚中位 / P95 |
+| --- | ---: | ---: |
+| 入队 Binder 发送到服务接收 | 0.095 / 0.120 ms | 0.095 / 0.118 ms |
+| 服务收到压缩帧到 xring_vdec IRQ | 10.899 / 11.303 ms | 11.959 / 12.269 ms |
+| IRQ 到服务发出回调 | 1.141 / 1.708 ms | 2.264 / 2.904 ms |
+| 回调 Binder 传递 | 0.128 / 0.397 ms | 0.148 / 0.456 ms |
+| 入队返回到客户端收到完成事件 | 12.146 / 13.017 ms | 14.404 / 15.299 ms |
+
+第二轮追踪从 IRQ 到回调逐帧识别 XRingCodec:proc 和回调线程的
+唤醒关系，连续组匹配 298/300 帧，重建后快预滚组匹配 300/300 帧。
+以下为中位数，独立计算。
+
+| IRQ 后子阶段 | 连续播放 | 重建后快预滚 |
+| --- | ---: | ---: |
+| IRQ 到 XRingCodec:proc 被唤醒 | 0.350 ms | 1.276 ms |
+| XRingCodec:proc 就绪到上 CPU | 0.047 ms | 0.264 ms |
+| 回调线程就绪到上 CPU | 0.049 ms | 0.327 ms |
+
+线程调度确实贡献了一部分。最大的单项增量发生在 IRQ 到服务处理
+线程被唤醒之间，约 0.93 ms。另有约 1.06 ms 的增量发生在 IRQ 前。
+系统跟踪可采 xring_vdec IRQ，但驱动命令开始、完成及频率等六个
+厂商事件配置失败，缺少实际硬件起跑时间，无法拆分 IRQ 前的服务
+排队、固件等待与硬件执行。IRQ 后未唤醒段也不能据此判定为固件等帧。
+
+已观测的慢段都位于厂商服务及其内核路径，现有数据没有支持可由
+ASL 控制的通用候选。此轮未改 APK、驱动和播放器，未开展无候选
+条件下的优化长跑，上一轮的正式包基线仍见前一节。原始跟踪和配对
+表在本机临时目录 asl-codec-binder-sched、asl-codec-vdec-trace。
+
+
+### 正式 APK 三后端回归与 Codec2 已知问题（2026-12-05）
+
+Codec2 入队到玄戒 IRQ 的 10–12 ms、Firefox 硬解回跳卡顿均记为
+已知问题，本轮暂停优化。当前真机无法读取硬件命令启动事件，
+服务线程、固件和硬件的 IRQ 前耗时无法完整拆分。上节保留 Binder、
+IRQ 和调度实测，可供后续重新定位。
+
+小米平板 3408×2272，正式 APK，原版 Firefox 使用隔离配置，同一段
+1080p60 H.264。每种后端播放约 42 秒，先连续播放，随后跳到 14 秒
+和 3 秒。会话 GLX 探针三组均报告 Accelerated=yes，分别识别 PanVK
+Mali、MaliBridge Android 专有 Mali 和 Virtio-GPU Venus Mali。
+Android 彩条截图三组均有完整图像。帧率是 Firefox 报告的有效视频
+帧计数，CPU 以单核 100% 计算。下表使用首跳前稳态窗口。
+
+| 后端 | 平均 / 最低约 5 秒视频帧率 | 掉帧 / 总帧 | ASL 图形 / Firefox CPU | 本轮解码 |
+| --- | ---: | ---: | ---: | --- |
+| Manet | 59.01 / 57.97 fps | 21 / 1261 | 50.34% / 62.90% | 玄戒，NV12 全直出 |
+| MaliBridge | 58.88 / 57.15 fps | 24 / 1261 | 31.70% / 58.01% | Firefox VA 探测未打开设备 FD，软解播放 |
+| Venus | 59.14 / 56.98 fps | 19 / 1291 | 34.97% / 62.73% | 玄戒，首段 1032 帧直出、168 帧转写 |
+
+跳回 3 秒后的首帧耗时分别约 2.31、0.21、2.25 秒。
+跳回后的稳态段从发起跳转 2 秒后开始采样，最低约 5 秒有效
+帧率分别为 1.60、59.95、59.94 fps，掉帧分别为 372/432、
+0/480、1/481。Manet 的既有卡顿仍复现，Venus 本轮首帧慢，
+随后恢复。MaliBridge 的软解回退和历史记录一致。
+
+同一正式入口启动系统 vkcube。Manet 和 Venus 的 Android 截图相隔
+约一秒，能看到立方体正常转动。MaliBridge 实际加载
+libvulkan_droidbridge.so 后在 demo_prepare_texture_image 断言，
+复现本文早期记录的纹理初始化失败。MaliBridge 的 GL/Firefox
+播放通过，原生 Vulkan 立方体保留为已知兼容限制。
+
+三轮均点 Android 外壳 ×，3 秒后测试窗口和 vkcube 进程已离开，
+Venus 宿主进程已退出。相同暖 ASL 图形进程 FD 基线及每轮关窗后
+均为 159。测试完成恢复 AUTO，关闭视频兼容开关，未改变播放器、
+驱动或 APK。短回归未覆盖不同码流或长时内存趋势。原始日志、
+帧率及截图保存在本机临时目录 asl-three-backend-regression。
+
+
+### 1080p60 基础播放性能矩阵（2026-12-05）
+
+小米平板，正式 ASL APK，Android 独立窗口，屏幕 3408×2272。
+三种后端各用四款原版应用播放同一段 1920×1080 60 fps H.264 彩条，
+不播放音轨，不跳转，临时开启 ASL 视频兼容模式。片源 SHA-256
+为 `d6965182b425bd96d187f34aca9b711871d7a288717588752c14d8161249a28e`。
+每次播放约 15–18 秒，预热后取约 9–11 秒有效区间，常规组合一轮，Venus 的 mpv 复测一轮。
+Firefox 和 mpv 走 Wayland，Chrome 和 VLC 走 X11。Firefox 使用
+隔离配置。Chrome 使用已验证的显式 Mali VA 设备和 Vulkan ANGLE
+参数，以及当前环境所需的沙箱启动参数。VLC 使用 VA-API、EGL X11
+输出，mpv 使用 VA-API、Wayland GPU 输出。此表对应这些测试配置。
+
+浏览器帧率使用总视频帧减丢帧计数。VLC 使用 oldrc 显示帧计数差
+除以统计间隔。mpv 按媒体时间推进及报告的丢帧估算。三者均为播放
+端指标。CPU 用进程累计时间增量，100% 表示一个逻辑核，应用列含
+浏览器子进程。ASL 图形和 Venus 宿主独立计数，硬件 Codec2 服务、
+Android 系统合成及 Xwayland 未计入。玄戒硬解通过当轮新建
+`c2.xring.avc.decoder` 及交付图像确认。按每组 Android 截图核对彩条。
+
+| 后端 | 应用 | 平均 fps | 区间掉帧 | CPU 应用 / ASL 图形 / Venus 宿主 | 解码 | 区间 |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| Manet | Firefox | 59.38 | 7 | 47.8% / 41.3% / 0.0% | 玄戒硬解 | 10.51 s |
+| Manet | Chrome | 59.99 | 0 | 30.7% / 41.7% / 0.0% | 玄戒硬解 | 10.50 s |
+| Manet | VLC | 59.89 | 0 | 21.7% / 53.2% / 0.0% | 玄戒硬解 | 9.00 s |
+| Manet | mpv | 59.08 | 9 | 33.9% / 41.6% / 0.0% | 玄戒硬解 | 10.48 s |
+| MaliBridge | Firefox | 59.20 | 8 | 58.9% / 21.8% / 0.0% | 软解 | 10.51 s |
+| MaliBridge | Chrome | 60.00 | 0 | 32.2% / 41.7% / 0.0% | 玄戒硬解 | 10.50 s |
+| MaliBridge | VLC | 60.00 | 0 | 20.3% / 41.5% / 0.0% | 玄戒硬解 | 9.00 s |
+| MaliBridge | mpv | 60.01 | 0 | 28.2% / 35.8% / 0.0% | 玄戒硬解 | 10.48 s |
+| Venus | Firefox | 59.33 | 8 | 70.1% / 32.2% / 22.4% | 玄戒硬解 | 10.50 s |
+| Venus | Chrome | 60.00 | 0 | 36.5% / 37.3% / 13.8% | 玄戒硬解 | 10.50 s |
+| Venus | VLC | 58.11 | 2 | 20.9% / 37.1% / 27.0% | 玄戒硬解 | 9.00 s |
+| Venus | mpv | 47.84 | 132 | 31.8% / 28.9% / 46.5% | 玄戒硬解 | 10.87 s |
+| Venus | mpv retry | 47.90 | 127 | 31.6% / 28.0% / 46.1% | 玄戒硬解 | 10.46 s |
+
+MaliBridge 的 Firefox 在 VA 设备探测阶段回到软解。Venus 的 mpv
+两轮均走玄戒，Wayland 输出约 48 fps，掉帧计数同步增长。
+MaliBridge 和 Venus 的 VLC 首次共用测试入口时未启动播放器，
+使用独立快捷方式重跑后取得有效统计，首轮未进入表格。
+本轮未变更驱动或应用配置。临时入口已清理，设备恢复 AUTO，
+关闭视频硬解兼容开关。截图与日志位于本机临时目录
+`asl-basic-matrix`。
+

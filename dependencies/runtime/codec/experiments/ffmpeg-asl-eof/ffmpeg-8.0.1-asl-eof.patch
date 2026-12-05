@@ -1,0 +1,85 @@
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -49,6 +49,10 @@
+ #include "golomb.h"
+ #include "hwaccel_internal.h"
+ #include "hwconfig.h"
++#if CONFIG_H264_VAAPI_HWACCEL
++#include "hwaccels.h"
++#include "vaapi_decode.h"
++#endif
+ #include "mpegutils.h"
+ #include "profiles.h"
+ #include "rectangle.h"
+@@ -1032,8 +1036,16 @@
+     ff_h264_unref_picture(&h->last_pic_for_ec);
+ 
+     /* end of stream, output what is still in the buffers */
+-    if (buf_size == 0)
++    if (buf_size == 0) {
++#if CONFIG_H264_VAAPI_HWACCEL
++        if (avctx->hwaccel == &ff_h264_vaapi_hwaccel.p) {
++            ret = ff_vaapi_decode_asl_eof(avctx);
++            if (ret < 0)
++                return ret;
++        }
++#endif
+         return send_next_delayed_frame(h, pict, got_frame, 0);
++    }
+ 
+     if (av_packet_get_side_data(avpkt, AV_PKT_DATA_NEW_EXTRADATA, NULL)) {
+         size_t side_size;
+--- a/libavcodec/vaapi_decode.h
++++ b/libavcodec/vaapi_decode.h
+@@ -82,6 +82,7 @@
+ 
+ int ff_vaapi_decode_init(AVCodecContext *avctx);
+ int ff_vaapi_decode_uninit(AVCodecContext *avctx);
++int ff_vaapi_decode_asl_eof(AVCodecContext *avctx);
+ 
+ int ff_vaapi_common_frame_params(AVCodecContext *avctx,
+                                  AVBufferRef *hw_frames_ctx);
+--- a/libavcodec/vaapi_decode.c
++++ b/libavcodec/vaapi_decode.c
+@@ -735,6 +735,30 @@
+     return err;
+ }
+ 
++/* Isolated ASL experiment. Its VA driver drains the decoder on context
++ * destruction and keeps completed surfaces available for readback. */
++int ff_vaapi_decode_asl_eof(AVCodecContext *avctx)
++{
++    VAAPIDecodeContext *ctx = avctx->internal->hwaccel_priv_data;
++    const char *vendor;
++    VAStatus status;
++
++    if (ctx->va_context == VA_INVALID_ID)
++        return 0;
++    vendor = vaQueryVendorString(ctx->hwctx->display);
++    if (!vendor || strcmp(vendor, "ASL MediaCodec H.264"))
++        return 0;
++
++    av_log(avctx, AV_LOG_INFO, "ASL EOF before delayed H.264 frames, context %#x\n",
++           ctx->va_context);
++    status = vaDestroyContext(ctx->hwctx->display, ctx->va_context);
++    if (status != VA_STATUS_SUCCESS)
++        return AVERROR(EIO);
++    ctx->va_context = VA_INVALID_ID;
++    av_log(avctx, AV_LOG_INFO, "ASL EOF drain returned\n");
++    return 0;
++}
++
+ int ff_vaapi_decode_uninit(AVCodecContext *avctx)
+ {
+     VAAPIDecodeContext *ctx = avctx->internal->hwaccel_priv_data;
+--- a/libavutil/hwcontext_vaapi.c
++++ b/libavutil/hwcontext_vaapi.c
+@@ -847,6 +847,8 @@
+     map->flags = flags;
+     map->image.image_id = VA_INVALID_ID;
+ 
++    av_log(hwfc, AV_LOG_VERBOSE, "ASL QA sync surface %#x pts=%" PRId64 "\n",
++           surface_id, src->pts);
+     vas = vaSyncSurface(hwctx->display, surface_id);
+     if (vas != VA_STATUS_SUCCESS) {
+         av_log(hwfc, AV_LOG_ERROR, "Failed to sync surface "

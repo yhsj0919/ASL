@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+android {
+    namespace 'dev.asl'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'dev.asl'
+        minSdk 35
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging { jniLibs.useLegacyPackaging = true }
+    buildFeatures { compose true }
+    sourceSets.main.assets.srcDir(rootProject.file("dependencies/xwayland/prebuilt/arm64"))
+}
+
+kotlin {
+    compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 }
+}
+
+dependencies {
+    implementation files('../dependencies/runtime/android/terminal-view-0.118.0.aar', '../dependencies/runtime/android/terminal-emulator-0.118.0-asl-arm64.aar')
+    implementation files('../dependencies/runtime/android/zstd-jni-1.5.7-4.aar')
+    implementation 'org.apache.commons:commons-compress:1.27.1'
+    implementation platform('androidx.compose:compose-bom:2026.03.01')
+    implementation 'androidx.activity:activity-compose:1.13.0'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'top.yukonga.miuix.kmp:miuix:0.8.8'
+}
+
+

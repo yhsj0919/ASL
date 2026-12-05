@@ -1,0 +1,40 @@
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1193,6 +1193,9 @@
+     Bool old_active = xwl_screen->active;
+     double scale, new_width, new_height;
+ 
++    if (xwl_screen->rootless)
++        return;
++
+     /* Maintain our current size if no dimensions are requested */
+     if (width == 0 && height == 0)
+         return;
+@@ -1228,6 +1231,10 @@
+ xdg_toplevel_handle_close(void *data,
+                           struct xdg_toplevel *xdg_toplevel)
+ {
++    struct xwl_window *xwl_window = data;
++
++    if (xwl_window->xwl_screen->rootless)
++        return;
+     DebugF("Terminating on compositor request");
+     GiveUp(0);
+ }
+@@ -1500,8 +1507,14 @@
+             xwl_screen->xwayland_shell, xwl_window->surface);
+     }
+ 
+-    if (!xwl_screen->rootless && !xwl_create_root_surface(xwl_window))
+-        goto err;
++    /* The isolated ASL prototype uses an X Composite redirect owner and
++     * assigns each redirected X window its own xdg-toplevel role. */
++    if (!xwl_screen->rootless ||
++        (!xwl_screen->xwayland_shell && xwl_screen->xdg_wm_base &&
++         getenv("ASL_XWAYLAND_ROOTLESS_XDG"))) {
++        if (!xwl_create_root_surface(xwl_window))
++            goto err;
++    }
+ 
+ #ifdef XWL_HAS_GLAMOR
+     if (xwl_screen->dmabuf_protocol_version >= 4)

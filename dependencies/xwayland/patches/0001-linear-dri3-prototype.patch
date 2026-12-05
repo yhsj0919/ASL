@@ -1,0 +1,156 @@
+--- a/hw/xwayland/xwayland-shm.c
++++ b/hw/xwayland/xwayland-shm.c
+@@ -44,6 +44,11 @@
+ #include "xwayland-pixmap.h"
+ #include "xwayland-screen.h"
+ #include "xwayland-shm.h"
++#ifdef DRI3
++#include <drm_fourcc.h>
++#include "dri3.h"
++#include "linux-dmabuf-unstable-v1-client-protocol.h"
++#endif
+ 
+ struct xwl_pixmap {
+     struct wl_buffer *buffer;
+@@ -320,6 +325,120 @@
+     return NULL;
+ }
+ 
++
++#ifdef DRI3
++static PixmapPtr
++xwl_shm_import_linear(ScreenPtr screen, CARD8 count, const int *fds,
++                      CARD16 width, CARD16 height, const CARD32 *strides,
++                      const CARD32 *offsets, CARD8 depth, CARD8 bpp,
++                      CARD64 modifier)
++{
++    struct xwl_screen *xwl_screen = xwl_screen_get(screen);
++    struct xwl_pixmap *backing;
++    struct zwp_linux_buffer_params_v1 *params;
++    PixmapPtr pixmap;
++    off_t length;
++    uint64_t size;
++    uint32_t format;
++
++    if (count != 1 || !width || !height || bpp != 32 ||
++        (depth != 24 && depth != 32) || modifier != DRM_FORMAT_MOD_LINEAR ||
++        offsets[0] != 0 || strides[0] < width * 4u ||
++        strides[0] > INT32_MAX)
++        return NULL;
++
++    size = (uint64_t)strides[0] * height;
++    length = lseek(fds[0], 0, SEEK_END);
++    if (length < 0 || size > (uint64_t)length || size > SIZE_MAX)
++        return NULL;
++
++    backing = calloc(1, sizeof(*backing));
++    if (!backing)
++        return NULL;
++    backing->size = size;
++    backing->data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
++    if (backing->data == MAP_FAILED) {
++        free(backing);
++        return NULL;
++    }
++
++    pixmap = fbCreatePixmap(screen, 0, 0, depth, 0);
++    if (!pixmap) {
++        munmap(backing->data, backing->size);
++        free(backing);
++        return NULL;
++    }
++
++    screen->ModifyPixmapHeader(pixmap, width, height, depth, bpp,
++                               strides[0], backing->data);
++    format = depth == 24 ? DRM_FORMAT_XRGB8888 : DRM_FORMAT_ARGB8888;
++    params = zwp_linux_dmabuf_v1_create_params(xwl_screen->dmabuf);
++    zwp_linux_buffer_params_v1_add(params, fds[0], 0, 0, strides[0], 0, 0);
++    backing->buffer = zwp_linux_buffer_params_v1_create_immed(
++        params, width, height, format, 0);
++    zwp_linux_buffer_params_v1_destroy(params);
++    wl_buffer_add_listener(backing->buffer, &xwl_shm_buffer_listener, pixmap);
++    xwl_pixmap_set_private(pixmap, backing);
++    return pixmap;
++}
++
++static int
++xwl_shm_linear_formats(ScreenPtr screen, CARD32 *count, CARD32 **formats)
++{
++    *formats = malloc(2 * sizeof(**formats));
++    if (!*formats)
++        return FALSE;
++    (*formats)[0] = DRM_FORMAT_XRGB8888;
++    (*formats)[1] = DRM_FORMAT_ARGB8888;
++    *count = 2;
++    return TRUE;
++}
++
++static int
++xwl_shm_linear_modifiers(ScreenPtr screen, CARD32 format,
++                         CARD32 *count, uint64_t **modifiers)
++{
++    *count = 0;
++    *modifiers = NULL;
++    if (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888)
++        return TRUE;
++    *modifiers = malloc(sizeof(**modifiers));
++    if (!*modifiers)
++        return FALSE;
++    **modifiers = DRM_FORMAT_MOD_LINEAR;
++    *count = 1;
++    return TRUE;
++}
++
++static int
++xwl_shm_linear_drawable_modifiers(DrawablePtr drawable, CARD32 format,
++                                  CARD32 *count, uint64_t **modifiers)
++{
++    return xwl_shm_linear_modifiers(drawable->pScreen, format, count, modifiers);
++}
++#endif
++
++Bool
++xwl_shm_init_linear_dri3(ScreenPtr screen)
++{
++#ifdef DRI3
++    static const dri3_screen_info_rec info = {
++        .version = 2,
++        .pixmap_from_fds = xwl_shm_import_linear,
++        .get_formats = xwl_shm_linear_formats,
++        .get_modifiers = xwl_shm_linear_modifiers,
++        .get_drawable_modifiers = xwl_shm_linear_drawable_modifiers,
++    };
++    const char *enabled = getenv("ASL_XWAYLAND_LINEAR_DRI3");
++    struct xwl_screen *xwl_screen = xwl_screen_get(screen);
++
++    if (enabled && !strcmp(enabled, "1") &&
++        xwl_screen->dmabuf && xwl_screen->dmabuf_protocol_version >= 3)
++        return dri3_screen_init(screen, &info);
++#endif
++    return TRUE;
++}
++
+ Bool
+ xwl_shm_destroy_pixmap(PixmapPtr pixmap)
+ {
+--- a/hw/xwayland/xwayland-shm.h
++++ b/hw/xwayland/xwayland-shm.h
+@@ -32,6 +32,7 @@
+ #include "scrnintstr.h"
+ #include "pixmapstr.h"
+ 
++Bool xwl_shm_init_linear_dri3(ScreenPtr screen);
+ Bool xwl_shm_create_screen_resources(ScreenPtr screen);
+ PixmapPtr xwl_shm_create_pixmap(ScreenPtr screen, int width, int height,
+                                 int depth, unsigned int hint);
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -1123,6 +1123,8 @@
+         pScreen->CreateScreenResources = xwl_shm_create_screen_resources;
+         pScreen->CreatePixmap = xwl_shm_create_pixmap;
+         pScreen->DestroyPixmap = xwl_shm_destroy_pixmap;
++        if (!xwl_shm_init_linear_dri3(pScreen))
++            return FALSE;
+     }
+ 
+     xwl_screen->RealizeWindow = pScreen->RealizeWindow;

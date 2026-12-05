@@ -1,0 +1,492 @@
+diff --git a/dependencies/runtime/codec/venc_server.cpp b/dependencies/runtime/codec/venc_server.cpp
+--- a/dependencies/runtime/codec/venc_server.cpp
++++ b/dependencies/runtime/codec/venc_server.cpp
+@@ -5,6 +5,8 @@
+ #include <android/log.h>
+ #include <android/trace.h>
+ #include <dlfcn.h>
++#include "IMapper.h"
++#include <dirent.h>
+ #include <jni.h>
+ #include <media/NdkMediaCodec.h>
+ #include <media/NdkMediaFormat.h>
+@@ -64,6 +66,132 @@ constexpr int32_t kColorFormatYuv420Planar = 19;
+ constexpr int32_t kColorFormatYuvP010 = 54;
+ std::atomic_bool p010_surface_failed{false};
+ 
++
++
++struct P010Layout {
++    uint32_t stride, uv_offset, size;
++};
++
++static AIMapper *load_p010_mapper() {
++    void *binder = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
++    if (!binder) return nullptr;
++    using OpenHal = void *(*)(const char *, const char *, int);
++    auto open = reinterpret_cast<OpenHal>(dlsym(binder, "AServiceManager_openDeclaredPassthroughHal"));
++    if (!open) return nullptr;
++    DIR *directory = opendir("/vendor/lib64/hw");
++    if (!directory) return nullptr;
++    AIMapper *result = nullptr;
++    while (auto *entry = readdir(directory)) {
++        std::string file(entry->d_name);
++        if (file.size() <= 10 || file.compare(0, 7, "mapper.") || file.compare(file.size()-3, 3, ".so"))
++            continue;
++        auto name = file.substr(7, file.size()-10);
++        void *library = open("mapper", name.c_str(), RTLD_NOW | RTLD_LOCAL);
++        if (!library) continue;
++        auto load = reinterpret_cast<decltype(&AIMapper_loadIMapper)>(dlsym(library,"AIMapper_loadIMapper"));
++        if (load && load(&result)==AIMAPPER_ERROR_NONE && result &&
++            result->version==AIMAPPER_VERSION_5 && result->v5.getStandardMetadata)
++            break;
++        result = nullptr;
++        dlclose(library);
++    }
++    closedir(directory);
++    return result;
++}
++
++struct MetadataReader {
++    const uint8_t *data;
++    size_t length;
++
++    bool read(void *out, size_t size) {
++        if (size > length) return false;
++        if (out) memcpy(out, data, size);
++        data += size;
++        length -= size;
++        return true;
++    }
++
++    bool number(uint64_t &out) { return read(&out, sizeof(out)); }
++
++    bool skip_name() {
++        uint64_t size{};
++        return number(size) && size <= length && read(nullptr, static_cast<size_t>(size));
++    }
++};
++
++static bool read_mapper_metadata(AIMapper &mapper, buffer_handle_t handle, int64_t kind,
++                                 uint8_t *storage, size_t capacity, MetadataReader &result) {
++    int size = mapper.v5.getStandardMetadata(handle, kind, storage, capacity);
++    if (size < 0 || static_cast<size_t>(size)>capacity) return false;
++    result = {storage, static_cast<size_t>(size)};
++    static constexpr char type[] = "android.hardware.graphics.common.StandardMetadataType";
++    uint64_t name_size{}, actual_kind{};
++    if (result.number(name_size) && name_size == sizeof(type)-1 && result.length >= name_size &&
++        !memcmp(result.data,type,name_size)) {
++        return result.read(nullptr,name_size) && result.number(actual_kind) &&
++            actual_kind==static_cast<uint64_t>(kind);
++    }
++    // Stable-C implementations may return only the typed payload.
++    result = {storage, static_cast<size_t>(size)};
++    return true;
++}
++
++static int p010_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned height, P010Layout &layout) {
++    using GetHandle = buffer_handle_t (*)(const AHardwareBuffer *);
++    static const auto get_handle = reinterpret_cast<GetHandle>(
++        dlsym(RTLD_DEFAULT,"AHardwareBuffer_getNativeHandle"));
++    static AIMapper *mapper = load_p010_mapper();
++    if (!mapper || !get_handle || (width|height)&1) return -1;
++    auto handle = get_handle(buffer);
++    if (!handle || handle->numFds<1 || handle->numFds>16) return -1;
++    uint8_t metadata[1024];
++    MetadataReader reader{};
++    uint32_t fourcc{};
++    uint64_t modifier{}, allocation{};
++    constexpr uint32_t p010_fourcc = 'P' | ('0'<<8) | ('1'<<16) | ('0'<<24);
++    if (!read_mapper_metadata(*mapper,handle,7,metadata,sizeof(metadata),reader) ||
++        !reader.read(&fourcc,sizeof(fourcc)) || reader.length || fourcc!=p010_fourcc ||
++        !read_mapper_metadata(*mapper,handle,8,metadata,sizeof(metadata),reader) ||
++        !reader.number(modifier) || reader.length || modifier ||
++        !read_mapper_metadata(*mapper,handle,10,metadata,sizeof(metadata),reader) ||
++        !reader.number(allocation) || reader.length || !allocation || allocation>UINT32_MAX ||
++        !read_mapper_metadata(*mapper,handle,15,metadata,sizeof(metadata),reader))
++        return -1;
++    uint64_t count{};
++    if (!reader.number(count) || count!=2) return -1;
++    uint64_t offset[2], pitch[2], size[2];
++    for (unsigned plane=0; plane<2; ++plane) {
++        uint64_t components{}, step{}, samples{}, rows{}, sx{}, sy{};
++        if (!reader.number(components) || components!=plane+1) return -1;
++        for (unsigned i=0; i<components; ++i)
++            if (!reader.skip_name() || !reader.read(nullptr,3*sizeof(uint64_t))) return -1;
++        if (!reader.number(offset[plane]) || !reader.number(step) || !reader.number(pitch[plane]) ||
++            !reader.number(samples) || !reader.number(rows) || !reader.number(size[plane]) ||
++            !reader.number(sx) || !reader.number(sy) || step!=16*(plane+1) ||
++            sx!=plane+1 || sy!=plane+1 || samples<width/(plane+1) || rows<height/(plane+1) ||
++            pitch[plane]<width*2 || pitch[plane]>allocation ||
++            offset[plane]>allocation || size[plane]>allocation-offset[plane] ||
++            pitch[plane]*(height/(plane+1)-1)+width*2>size[plane])
++            return -1;
++    }
++    if (reader.length || offset[0] || offset[1]<size[0] || pitch[0]!=pitch[1] || offset[1]%pitch[0])
++        return -1;
++    int unique = -1;
++    for (int i=0; i<handle->numFds; ++i) {
++        int fd=handle->data[i];
++        if (lseek(fd,0,SEEK_END)!=static_cast<off_t>(allocation)) continue;
++        DmaBufSync sync={kDmaBufSyncStart | 1};
++        if (ioctl(fd,kDmaBufIoctlSync,&sync)) continue;
++        sync.flags=kDmaBufSyncEnd | 1;
++        if (ioctl(fd,kDmaBufIoctlSync,&sync) || unique>=0) return -1;
++        unique=fd;
++    }
++    if (unique<0) return -1;
++    layout={static_cast<uint32_t>(pitch[0]),static_cast<uint32_t>(offset[1]),static_cast<uint32_t>(allocation)};
++    return unique;
++}
++
++
+ #include "ahb_nv12_gpu.h"
+ 
+ class Decoder {
+@@ -81,7 +209,7 @@ public:
+         release_surface();
+         if (bitstream_) munmap((void *)bitstream_, bitstream_size_);
+         bitstream_ = nullptr;
+-        for (auto &c : captures_) drop(c);
++        for (uint32_t i=0; i<VDEC_MAX_SURFACES; ++i) release_capture(i);
+     }
+ 
+     bool configure(const vdec_config &c, int fd) {
+@@ -158,10 +286,29 @@ public:
+ 
+     void release_capture(uint32_t index) {
+         if (index >= VDEC_MAX_SURFACES) return;
++        release_raw(index);
+         if (gpu_) gpu_->release_target(captures_[index].fd);
+         drop(captures_[index]);
+     }
+ 
++    int raw_fd(uint32_t index) const {
++        return index<VDEC_MAX_SURFACES ? captures_[index].raw_fd : -1;
++    }
++
++    vdec_raw_layout raw_layout(uint32_t index) const {
++        if (raw_fd(index)<0) return {-1,0,0,0};
++        const auto &layout=captures_[index].layout;
++        return {0,layout.stride,layout.uv_offset,layout.size};
++    }
++
++    void release_raw(uint32_t index) {
++        if (index>=VDEC_MAX_SURFACES || !captures_[index].image) return;
++        AImage_delete(captures_[index].image);
++        captures_[index].image=nullptr;
++        captures_[index].raw_fd=-1;
++        --held_images_;
++    }
++
+     void capture(const vdec_capture &c, int fd) {
+         if (c.index >= VDEC_MAX_SURFACES) {
+             close(fd);
+@@ -274,6 +421,7 @@ public:
+                 const bool delivered = receive_surface(out, info, captures_[capture]);
+                 if (trace_p010) ATrace_endSection();
+                 if (delivered) {
++                    event.reserved = captures_[capture].image ? 1 : 0;
+                     event.flags |= VDEC_EVENT_FRAME;
+                     if (!surface_confirmed_) {
+                         LOG("ASL %s first frame delivered", gpu_ ? (config_.codec == VDEC_HEVC_MAIN10 ? "Mali P010" : "Mali NV12") : "P010 surface");
+@@ -370,7 +518,12 @@ private:
+         int fd = -1;
+         uint8_t *data = nullptr;
+         size_t size = 0;
++        AImage *image = nullptr;
++        int raw_fd = -1;
++        P010Layout layout{};
+     };
++    unsigned held_images_ = 0;
++    bool raw_started_ = false;
+ 
+     static void drop(Capture &c) {
+         if (c.data) munmap(c.data, c.size);
+@@ -433,6 +586,7 @@ private:
+     }
+ 
+     void release_surface() {
++        for (uint32_t i=0; i<VDEC_MAX_SURFACES; ++i) release_raw(i);
+         gpu_.reset();
+         if (reader_) AImageReader_delete(reader_);
+         reader_ = nullptr;
+@@ -442,7 +596,7 @@ private:
+ 
+     void open_p010_surface(const vdec_config &config, uint64_t extra_usage) {
+         if (AImageReader_newWithUsage(config.width, config.height, kColorFormatYuvP010,
+-                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | extra_usage, 4, &reader_) == AMEDIA_OK &&
++                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | extra_usage, 16, &reader_) == AMEDIA_OK &&
+             AImageReader_getWindow(reader_, &surface_) == AMEDIA_OK && surface_) {
+             codec_ = create(config, false);
+         }
+@@ -459,7 +613,7 @@ private:
+         return copy_p010_surface(buffer, width, height, capture);
+     }
+ 
+-    bool receive_surface(ssize_t index, const AMediaCodecBufferInfo &info, const Capture &capture) {
++    bool receive_surface(ssize_t index, const AMediaCodecBufferInfo &info, Capture &capture) {
+         if (AMediaCodec_releaseOutputBuffer(codec_, (size_t)index, true) != AMEDIA_OK)
+             return false;
+         AImage *image = nullptr;
+@@ -473,13 +627,29 @@ private:
+         AHardwareBuffer *buffer = nullptr;
+         AImageCropRect crop{};
+         int64_t timestamp = 0;
+-        const bool copied = AImage_getHardwareBuffer(image, &buffer) == AMEDIA_OK &&
++        const bool valid = AImage_getHardwareBuffer(image, &buffer) == AMEDIA_OK &&
+             AImage_getTimestamp(image, &timestamp) == AMEDIA_OK &&
+             timestamp / 1000 == info.presentationTimeUs &&
+             AImage_getCropRect(image, &crop) == AMEDIA_OK && !crop.left && !crop.top &&
+             crop.right > 0 && crop.bottom > 0 &&
+-            capture.size >= (size_t)config_.stride * config_.rows * 3 / 2 &&
+-            write_surface(buffer, crop.right, crop.bottom, capture);
++            capture.size >= (size_t)config_.stride * config_.rows * 3 / 2;
++        if (valid && config_.codec==VDEC_HEVC_MAIN10 && held_images_<12 && !capture.image) {
++            P010Layout layout{};
++            const int fd=p010_dmabuf(buffer,crop.right,crop.bottom,layout);
++            if (fd>=0) {
++                capture.image=image;
++                capture.raw_fd=fd;
++                capture.layout=layout;
++                ++held_images_;
++                if (!raw_started_) {
++                    LOG("P010 gralloc direct %dx%d stride=%u offset=%u size=%u",
++                        crop.right,crop.bottom,layout.stride,layout.uv_offset,layout.size);
++                    raw_started_=true;
++                }
++                return true;
++            }
++        }
++        const bool copied=valid && write_surface(buffer,crop.right,crop.bottom,capture);
+         AImage_delete(image);
+         return copied;
+     }
+@@ -680,6 +850,27 @@ public:
+                 send_event(event);
+                 ATrace_endSection();
+                 decoder_.release_output(deferred_release);
++            } else if (nfds == 0 && (type == VDEC_RAW_GET || type == VDEC_RAW_RELEASE) &&
++                       n == (ssize_t)sizeof(vdec_receive)) {
++                vdec_receive request;
++                memcpy(&request,buf,sizeof request);
++                if (type==VDEC_RAW_RELEASE) decoder_.release_raw(request.capture);
++                else {
++                    int fd=decoder_.raw_fd(request.capture);
++                    auto layout=decoder_.raw_layout(request.capture);
++                    iovec iov{&layout,sizeof(layout)};
++                    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
++                    msghdr msg{};
++                    msg.msg_iov=&iov; msg.msg_iovlen=1;
++                    if (fd>=0) {
++                        msg.msg_control=control; msg.msg_controllen=sizeof(control);
++                        auto *header=CMSG_FIRSTHDR(&msg);
++                        header->cmsg_level=SOL_SOCKET; header->cmsg_type=SCM_RIGHTS;
++                        header->cmsg_len=CMSG_LEN(sizeof(int));
++                        memcpy(CMSG_DATA(header),&fd,sizeof(fd));
++                    }
++                    sendmsg(fd_,&msg,MSG_NOSIGNAL);
++                }
+             } else if (nfds == 0 && type == VDEC_PEEK && n == (ssize_t)sizeof(uint32_t)) {
+                 send_event(decoder_.receive(0, true));
+             } else if (nfds == 0 && n == (ssize_t)sizeof(uint32_t) &&
+diff --git a/dependencies/runtime/codec/venc_proto.h b/dependencies/runtime/codec/venc_proto.h
+--- a/dependencies/runtime/codec/venc_proto.h
++++ b/dependencies/runtime/codec/venc_proto.h
+@@ -6,7 +6,7 @@
+ #define VENC_MAX_BUFFERS 16
+ #define VDEC_MAX_SURFACES 128
+ 
+-enum venc_msg { VENC_CONFIG = 1, VENC_FRAME = 2, VENC_DONE = 3, VENC_BITRATE = 4, VENC_TOUCH = 5, VDEC_CONFIG = 6, VDEC_CAPTURE = 7, VDEC_PACKET = 8, VDEC_RESULT = 9, VDEC_SUBMIT = 10, VDEC_RECEIVE = 11, VDEC_DRAIN = 12, VDEC_FLUSH = 13, VDEC_EVENT = 14, VDEC_PEEK = 15, VDEC_RECEIVE_PENDING = 16, VDEC_CONFIG_SURFACE = 17 };
++enum venc_msg { VENC_CONFIG = 1, VENC_FRAME = 2, VENC_DONE = 3, VENC_BITRATE = 4, VENC_TOUCH = 5, VDEC_CONFIG = 6, VDEC_CAPTURE = 7, VDEC_PACKET = 8, VDEC_RESULT = 9, VDEC_SUBMIT = 10, VDEC_RECEIVE = 11, VDEC_DRAIN = 12, VDEC_FLUSH = 13, VDEC_EVENT = 14, VDEC_PEEK = 15, VDEC_RECEIVE_PENDING = 16, VDEC_CONFIG_SURFACE = 17, VDEC_RAW_GET = 18, VDEC_RAW_RELEASE = 19 };
+ enum venc_touch_action { VENC_TOUCH_DOWN = 0, VENC_TOUCH_MOVE = 1, VENC_TOUCH_UP = 2 };
+ enum venc_codec { VENC_H264 = 0, VENC_HEVC = 1, VDEC_HEVC_MAIN10 = 2 };
+ 
+@@ -87,6 +87,7 @@ struct vdec_receive_pending {
+     int64_t tokens[VDEC_MAX_SURFACES]; // Zero means no pending picture in this capture slot.
+ };
+ 
++struct vdec_raw_layout { int32_t status; uint32_t stride, uv_offset, size; };
+ enum vdec_event_flags { VDEC_EVENT_FRAME = 1, VDEC_EVENT_EOS = 2 };
+ struct vdec_event {
+     uint32_t type;
+diff --git a/dependencies/runtime/codec/va_driver.c b/dependencies/runtime/codec/va_driver.c
+--- a/dependencies/runtime/codec/va_driver.c
++++ b/dependencies/runtime/codec/va_driver.c
+@@ -10,6 +10,8 @@
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <fcntl.h>
++#include <stdio.h>
++#include <sys/stat.h>
+ 
+ #include "va_h264.h"
+ #include "bitstream.h"
+@@ -36,7 +38,9 @@ struct surface {
+     int state;
+     unsigned owner, slot;
+     int64_t token;
++    int raw_fd;
+     struct asl_nv12_surface allocation;
++    struct asl_nv12_surface raw_allocation;
+ };
+ enum { ASL_HEVC_PARAMETER_BUFFER = 0x41534c01 };
+ unsigned vaASLHEVCParameterBufferV1(void) { return ASL_HEVC_PARAMETER_BUFFER; }
+@@ -180,12 +184,13 @@ static VAStatus create_surfaces(VADriverContextP ctx, unsigned format, unsigned
+                 }
+                 return VA_STATUS_ERROR_ALLOCATION_FAILED;
+             }
+-            drv->surfaces[i]=(struct surface){.width=w,.height=h,.format=format,.state=SURFACE_IDLE,.allocation=allocation};
++            drv->surfaces[i]=(struct surface){.width=w,.height=h,.format=format,.state=SURFACE_IDLE,.raw_fd=-1,.allocation=allocation};
+             ids[n++]=i;
+         }
+     if (n==count) return VA_STATUS_SUCCESS;
+     while(n) {
+         struct surface *s=&drv->surfaces[ids[--n]];
++        if (s->raw_fd>=0) close(s->raw_fd);
+         close(s->allocation.fd);
+         s->state=SURFACE_FREE;
+     }
+@@ -212,6 +217,7 @@ static VAStatus destroy_surfaces(VADriverContextP ctx, VASurfaceID *ids, int cou
+             if (asl_decoder_unbind_surface(c->decoder,s->slot)<0) return VA_STATUS_ERROR_OPERATION_FAILED;
+             c->surfaces[s->slot]=0;
+         }
++        if (s->raw_fd>=0) close(s->raw_fd);
+         close(s->allocation.fd);
+         s->state=SURFACE_FREE;
+     }
+@@ -332,6 +338,7 @@ static VAStatus destroy_context(VADriverContextP ctx, VAContextID id) {
+     for (unsigned i=0;i<VDEC_MAX_SURFACES;i++) {
+         if (!c->surfaces[i]) continue;
+         struct surface *s=&drv->surfaces[c->surfaces[i]-1];
++        if (s->raw_fd>=0) {close(s->raw_fd);s->raw_fd=-1;s->state=SURFACE_FAILED;}
+         s->owner=0;
+         if (s->state == SURFACE_PENDING) s->state = SURFACE_FAILED;
+     }
+@@ -445,6 +452,12 @@ static VAStatus begin(VADriverContextP ctx,VAContextID id,VASurfaceID target) {
+         s->owner=id+1;
+         c->surfaces[slot]=target+1;
+     }
++    if (s->raw_fd>=0) {
++        if (asl_decoder_release_raw(c->decoder,s->slot)<0) return VA_STATUS_ERROR_OPERATION_FAILED;
++        fprintf(stderr,"ASL RAW release slot=%u token=%lld\n",s->slot,(long long)s->token);
++        close(s->raw_fd);
++        s->raw_fd=-1;
++    }
+     c->target=target; c->have_picture=0; c->hevc_parameters=0; c->slice_count=0;
+     asl_h264_reset(&c->unit);
+     return VA_STATUS_SUCCESS;
+@@ -546,7 +559,14 @@ static int receive_frame(struct driver *drv,struct context *c) {
+         return result ? result : ((frame.flags & VDEC_EVENT_EOS) ? -1 : 1);
+     for (unsigned i=0;i<VDEC_MAX_SURFACES;i++) {
+         if (tokens[i] && tokens[i]==frame.pts_us) {
+-            drv->surfaces[c->surfaces[i]-1].state=SURFACE_READY;
++            struct surface *s=&drv->surfaces[c->surfaces[i]-1];
++            if (frame.raw) {
++                s->raw_allocation=s->allocation;
++                s->raw_fd=asl_decoder_get_raw(c->decoder,i,&s->raw_allocation);
++                if (s->raw_fd<0) return -1;
++                fprintf(stderr,"ASL RAW lease slot=%u token=%lld\n",i,(long long)s->token);
++            }
++            s->state=SURFACE_READY;
+             return 0;
+         }
+     }
+@@ -622,7 +642,12 @@ static VAStatus export_surface(VADriverContextP ctx,VASurfaceID id,uint32_t type
+     if (id>=MAX_SURFACES || !drv->surfaces[id].state) return VA_STATUS_ERROR_INVALID_SURFACE;
+     struct surface *s=&drv->surfaces[id];
+     if (s->state==SURFACE_FAILED) return VA_STATUS_ERROR_DECODING_ERROR;
+-    return asl_va_export_surface_format(&s->allocation,pixel_format(s->format),type,flags,desc);
++    if (s->format==VA_RT_FORMAT_YUV420_10 && s->state==SURFACE_PENDING) {
++        VAStatus status=sync2(ctx,id,UINT64_C(2000000000));
++        if (status) return status;
++    }
++    if (s->format==VA_RT_FORMAT_YUV420_10) fprintf(stderr,"ASL RAW export %d token=%lld\n",s->raw_fd>=0,(long long)s->token);
++    return asl_va_export_surface_format(s->raw_fd>=0 ? &s->raw_allocation : &s->allocation,pixel_format(s->format),type,flags,desc);
+ }
+ static const VAImageFormat nv12_format = {
+     .fourcc = VA_FOURCC_NV12, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12
+@@ -667,7 +692,7 @@ static VAStatus derive_image(VADriverContextP ctx, VASurfaceID surface, VAImage
+     struct driver *drv = ctx->pDriverData;
+     if (surface >= MAX_SURFACES || !drv->surfaces[surface].state) return VA_STATUS_ERROR_INVALID_SURFACE;
+     struct surface *s = &drv->surfaces[surface];
+-    struct asl_nv12_surface *a = &s->allocation;
++    struct asl_nv12_surface *a = s->raw_fd>=0 ? &s->raw_allocation : &s->allocation;
+     VAStatus status = sync_surface(ctx, surface);
+     if (status != VA_STATUS_SUCCESS) return status;
+     for (unsigned i = 0; i < MAX_BUFFERS; ++i) {
+@@ -734,7 +759,7 @@ static VAStatus get_image(VADriverContextP ctx, VASurfaceID surface, int x, int
+         return VA_STATUS_ERROR_INVALID_PARAMETER;
+     VAStatus status = sync_surface(ctx, surface);
+     if (status != VA_STATUS_SUCCESS) return status;
+-    struct asl_nv12_surface *a = &s->allocation;
++    struct asl_nv12_surface *a = s->raw_fd>=0 ? &s->raw_allocation : &s->allocation;
+     uint8_t *src = mmap(NULL, a->size, PROT_READ, MAP_SHARED, a->fd, 0);
+     if (src == MAP_FAILED) return VA_STATUS_ERROR_OPERATION_FAILED;
+     struct dma_buf_sync sync = {.flags=DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+diff --git a/dependencies/runtime/codec/decode_client.c b/dependencies/runtime/codec/decode_client.c
+--- a/dependencies/runtime/codec/decode_client.c
++++ b/dependencies/runtime/codec/decode_client.c
+@@ -205,7 +205,7 @@ int asl_decoder_receive_pending(asl_decoder *decoder, const int64_t *tokens, str
+     memcpy(message.tokens, tokens, sizeof(message.tokens));
+     struct vdec_event event;
+     int result = request(decoder, &message, sizeof(message), &event);
+-    if (result == 0) *frame = (struct asl_decode_frame){event.pts_us, event.flags};
++    if (result == 0) *frame = (struct asl_decode_frame){event.pts_us, event.flags, event.reserved};
+     return result;
+ }
+ 
+@@ -216,3 +216,32 @@ static int control(asl_decoder *decoder, uint32_t type) {
+ 
+ int asl_decoder_drain(asl_decoder *decoder) { return control(decoder, VDEC_DRAIN); }
+ int asl_decoder_flush(asl_decoder *decoder) { return control(decoder, VDEC_FLUSH); }
++
++int asl_decoder_get_raw(asl_decoder *decoder, uint32_t slot, struct asl_nv12_surface *surface) {
++    const struct vdec_receive request = { VDEC_RAW_GET, slot };
++    if (send_message(decoder->socket,&request,sizeof(request),-1)<0) return -1;
++    struct vdec_raw_layout layout={.status=-1};
++    int fd=-1;
++    struct iovec iov={&layout,sizeof(layout)};
++    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
++    struct msghdr msg={.msg_iov=&iov,.msg_iovlen=1,.msg_control=control.bytes,.msg_controllen=sizeof(control.bytes)};
++    ssize_t got;
++    do { got=recvmsg(decoder->socket,&msg,MSG_CMSG_CLOEXEC); } while(got<0 && errno==EINTR);
++    struct cmsghdr *c=CMSG_FIRSTHDR(&msg);
++    if (got>0 && c && c->cmsg_level==SOL_SOCKET && c->cmsg_type==SCM_RIGHTS && c->cmsg_len==CMSG_LEN(sizeof(fd)))
++        memcpy(&fd,CMSG_DATA(c),sizeof(fd));
++    if (got!=sizeof(layout) || layout.status || !layout.stride || (msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC))) {
++        if (fd>=0) close(fd);
++        return -1;
++    }
++    surface->fd=fd;
++    surface->stride=layout.stride;
++    surface->uv_offset=layout.uv_offset;
++    surface->rows=layout.uv_offset/layout.stride;
++    surface->size=layout.size;
++    return fd;
++}
++int asl_decoder_release_raw(asl_decoder *decoder,uint32_t slot) {
++    const struct vdec_receive request={VDEC_RAW_RELEASE,slot};
++    return send_message(decoder->socket,&request,sizeof(request),-1);
++}
+\ No newline at end of file
+diff --git a/dependencies/runtime/codec/decode_client.h b/dependencies/runtime/codec/decode_client.h
+--- a/dependencies/runtime/codec/decode_client.h
++++ b/dependencies/runtime/codec/decode_client.h
+@@ -19,6 +19,7 @@ struct asl_nv12_surface {
+ struct asl_decode_frame {
+     int64_t pts_us;
+     uint32_t flags; // VDEC_EVENT_FRAME and VDEC_EVENT_EOS.
++    uint32_t raw;
+ };
+ 
+ // Operations return 0 on success, 1 when the caller should retry, or -1 with errno.
+@@ -34,6 +35,8 @@ int asl_decoder_submit(asl_decoder *decoder, const void *data, size_t size, int6
+ int asl_decoder_peek(asl_decoder *decoder, struct asl_decode_frame *frame);
+ int asl_decoder_receive(asl_decoder *decoder, uint32_t index, struct asl_decode_frame *frame);
+ int asl_decoder_receive_pending(asl_decoder *decoder, const int64_t *tokens, struct asl_decode_frame *frame);
++int asl_decoder_get_raw(asl_decoder *, uint32_t, struct asl_nv12_surface *);
++int asl_decoder_release_raw(asl_decoder *, uint32_t);
+ int asl_decoder_drain(asl_decoder *decoder);
+ int asl_decoder_flush(asl_decoder *decoder);
+ 

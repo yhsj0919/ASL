@@ -1,0 +1,37 @@
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -869,10 +869,32 @@
+         xdg_toplevel_set_title(xwl_window->xdg_toplevel, title);
+ }
+ 
+-static void
++static Bool
++asl_startup_dialog(struct xwl_window *xwl_window)
++{
++    struct xwl_screen *screen = xwl_window->xwl_screen;
++    if (!screen->rootless || !getenv("ASL_XWAYLAND_ROOTLESS_XDG"))
++        return FALSE;
++    WindowPtr window = xwl_window->toplevel;
++    Atom type = MakeAtom("_NET_WM_WINDOW_TYPE", strlen("_NET_WM_WINDOW_TYPE"), TRUE);
++    Atom dialog = MakeAtom("_NET_WM_WINDOW_TYPE_DIALOG", strlen("_NET_WM_WINDOW_TYPE_DIALOG"), TRUE);
++    PropertyPtr property = NULL;
++    if (dixLookupProperty(&property, window, type, serverClient, DixReadAccess) != Success ||
++        !property || property->type != XA_ATOM || property->format != 32)
++        return FALSE;
++    const CARD32 *types = property->data;
++    for (unsigned i = 0; i < property->size; i++) {
++        if (types[i] == dialog)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static void
+ xwl_window_rootful_set_app_id(struct xwl_window *xwl_window)
+ {
+-    const char *app_id = "org.freedesktop.Xwayland";
++    const char *app_id = asl_startup_dialog(xwl_window) ?
++        "org.asl.Xwayland.dialog" : "org.freedesktop.Xwayland";
+ 
+ #ifdef XWL_HAS_LIBDECOR
+     if (xwl_window->libdecor_frame)

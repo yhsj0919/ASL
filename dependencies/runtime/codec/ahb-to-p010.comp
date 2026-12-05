@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0, binding=0) uniform sampler2D image_yuv;
+layout(set=0, binding=1, std430) buffer Output { uint words[]; } output_buffer;
+layout(push_constant) uniform Size { uint w; uint h; uint stride; uint rows; } size;
+uvec3 raw_at(uint x, uint y) {
+    vec2 uv = (vec2(x, y) + vec2(0.5)) / vec2(textureSize(image_yuv, 0));
+    return uvec3(round(clamp(textureLod(image_yuv, uv, 0).rgb, 0.0, 1.0) * 1023.0)) << 6;
+}
+void main() {
+    uint x = gl_GlobalInvocationID.x * 4, y = gl_GlobalInvocationID.y;
+    if (x >= size.w || y >= size.h) return;
+    uvec3 a = raw_at(x, y), b = raw_at(x + 1, y);
+    uvec3 c = raw_at(x + 2, y), d = raw_at(x + 3, y);
+    uint dst = (y * size.stride + x * 2) / 4;
+    output_buffer.words[dst] = a.g | (b.g << 16);
+    output_buffer.words[dst + 1] = c.g | (d.g << 16);
+    if ((y & 1) == 0) {
+        dst = (size.stride * size.rows + (y / 2) * size.stride + x * 2) / 4;
+        output_buffer.words[dst] = a.b | (a.r << 16);
+        output_buffer.words[dst + 1] = c.b | (c.r << 16);
+    }
+}

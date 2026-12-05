@@ -1,0 +1,104 @@
+--- a/hw/xwayland/xwayland-present.c
++++ b/hw/xwayland/xwayland-present.c
+@@ -728,6 +728,28 @@
+     return fence;
+ }
+ 
++/* Sample the first rejection and powers of two for each reason. */
++static Bool
++xwl_present_trace_reject(WindowPtr window, WindowPtr top, unsigned reason,
++                         const char *name)
++{
++    static int enabled = -1;
++    static unsigned counts[12];
++
++    if (enabled < 0)
++        enabled = getenv("ASL_XWAYLAND_FLIP_TRACE") != NULL;
++    if (enabled) {
++        unsigned count = ++counts[reason];
++        if (count && !(count & (count - 1)))
++            ErrorF("ASL Flip reject %s count=%u xid=%#lx window=%ux%u top=%#lx %ux%u\n",
++                   name, count, (unsigned long)window->drawable.id,
++                   window->drawable.width, window->drawable.height,
++                   (unsigned long)top->drawable.id,
++                   top->drawable.width, top->drawable.height);
++    }
++    return FALSE;
++}
++
+ static Bool
+ xwl_present_check_flip(RRCrtcPtr crtc,
+                        WindowPtr present_window,
+@@ -746,43 +768,43 @@
+         *reason = PRESENT_FLIP_REASON_UNKNOWN;
+ 
+     if (!xwl_window)
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 0, "no-shell-surface");
+ 
+     xwl_present_maybe_set_reason(xwl_window, reason);
+ 
+     if (!crtc)
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 1, "no-crtc");
+ 
+     /* Source pixmap must align with window exactly */
+     if (x_off || y_off)
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 2, "pixmap-offset");
+ 
+     /* Valid area must contain window (for simplicity for now just never flip when one is set). */
+     if (valid)
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 3, "valid-region");
+ 
+     /* Flip pixmap must have same dimensions as window */
+     if (present_window->drawable.width != pixmap->drawable.width ||
+             present_window->drawable.height != pixmap->drawable.height)
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 4, "pixmap-size");
+ 
+     if (!xwl_pixmap_get_wl_buffer(pixmap))
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 5, "no-wayland-buffer");
+ 
+     /* Window must be same region as toplevel window */
+     if ( !RegionEqual(&present_window->winSize, &toplvl_window->winSize) )
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 6, "toplevel-region");
+ 
+     /* Can't flip if window clipped by children */
+     if (!RegionEqual(&present_window->clipList, &present_window->winSize))
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 7, "child-clipping");
+ 
+     /* Can't flip if the window pixmap doesn't match the xwl_window parent
+      * window's, e.g. because a client redirected this window or one of its
+      * parents.
+      */
+     if (screen->GetWindowPixmap(xwl_window->surface_window) != screen->GetWindowPixmap(present_window))
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 8, "redirected-pixmap");
+ 
+     /*
+      * We currently only allow flips of windows, that have the same
+@@ -790,16 +812,16 @@
+      * different sizes subsurfaces are presumably the way forward.
+      */
+     if (!RegionEqual(&xwl_window->toplevel->winSize, &present_window->winSize))
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 9, "shell-region");
+ 
+ #ifdef XWL_HAS_GLAMOR
+     if (!xwl_glamor_supports_implicit_sync(xwl_window->xwl_screen) &&
+         !xwl_window->xwl_screen->explicit_sync)
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 10, "no-sync");
+ 
+     if (xwl_window->xwl_screen->glamor &&
+         !xwl_glamor_check_flip(present_window, pixmap))
+-        return FALSE;
++        return xwl_present_trace_reject(present_window, toplvl_window, 11, "glamor");
+ #endif /* XWL_HAS_GLAMOR */
+ 
+     return TRUE;

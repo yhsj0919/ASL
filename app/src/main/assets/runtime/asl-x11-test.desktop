@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=X11 Window Test
+Name[zh_CN]=X11 窗口测试
+Exec=/usr/bin/xmessage -center -buttons Close:0 -default Close "ASL independent X11 window"
+TryExec=/usr/bin/xmessage
+Terminal=false

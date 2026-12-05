@@ -1,0 +1,230 @@
+#!/bin/bash
+set -eu
+
+component=/opt/asl-x11
+state=$(mktemp -d "$XDG_RUNTIME_DIR/x11.XXXXXX")
+xserver=
+redirect=
+child=
+ibus=
+relauncher=
+cleanup() {
+    for pid in "$child" "$relauncher"; do
+        [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+    done
+    if [ -n "$ibus" ]; then
+        if [ -s "$state/ibus-pid" ]; then
+            kill "$(cat "$state/ibus-pid")" 2>/dev/null || true
+        else
+            kill "$ibus" 2>/dev/null || true
+        fi
+        wait "$ibus" || true
+    fi
+    for pid in "$redirect" "$xserver"; do
+        [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+    done
+    wait || true
+    rm -f "$state/auth" "$state/display" "$state/redirect" "$state/ibus-ready" "$state/ibus-ready.tmp" "$state/ibus-pid"
+    rm -f "$state/fonts/fonts.dir" "$state/fonts/DejaVuSansMono.ttf"
+    rmdir "$state/fonts" "$state"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+export DISPLAY=:${ASL_X11_DISPLAY:?} XAUTHORITY="$state/auth"
+umask 077
+mkdir "$state/fonts"
+ln -s /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf "$state/fonts/DejaVuSansMono.ttf"
+printf '%s\n' '1' 'DejaVuSansMono.ttf -dejavu-sans mono-medium-r-normal--0-0-0-0-m-0-iso10646-1' >"$state/fonts/fonts.dir"
+cookie=$(mcookie)
+{
+    # Xauthority FamilyWild record for the private display.
+    printf '\377\377\000\000\000\002%s\000\022MIT-MAGIC-COOKIE-1\000\020' "$ASL_X11_DISPLAY"
+    for ((i=0; i<32; i+=2)); do printf '%b' "\x${cookie:i:2}"; done
+} >"$XAUTHORITY"
+
+# Android does not provide System V shared memory for X11 clients.
+if [[ "${ASL_GPU_MODE:-AUTO}" == MALIBRIDGE ]]; then
+    export ASL_XWAYLAND_CHILD_FLIP=1
+fi
+ASL_XWAYLAND_LINEAR_DRI3=1 ASL_XWAYLAND_ROOTLESS_XDG=1 \
+    "$component/Xwayland" "$DISPLAY" -rootless -shm -extension MIT-SHM -noreset -nolisten tcp -dpi "${ASL_X11_DPI:?}" \
+    -auth "$XAUTHORITY" -displayfd 3 3>"$state/display" &
+xserver=$!
+for ((i=0; i<100; i++)); do
+    [ ! -s "$state/display" ] || break
+    kill -0 "$xserver" 2>/dev/null || exit 69
+    sleep 0.05
+done
+[ -s "$state/display" ] || { echo "Xwayland did not become ready" >&2; exit 69; }
+"$component/redirect" >"$state/redirect" &
+redirect=$!
+for ((i=0; i<100; i++)); do
+    grep -q '^ASL_REDIRECT_READY$' "$state/redirect" && break
+    kill -0 "$redirect" 2>/dev/null || exit 69
+    sleep 0.05
+done
+grep -q '^ASL_REDIRECT_READY$' "$state/redirect" || { echo "X11 redirect did not become ready" >&2; exit 69; }
+xset +fp "$state/fonts"
+pixels=$(( (12 * ASL_X11_DPI + 36) / 72 ))
+font="-dejavu-sans mono-medium-r-normal--$pixels-*-*-*-m-*-iso10646-1"
+printf 'Xft.dpi: %s\n*font: %s\n*fontSet: %s\n' "$ASL_X11_DPI" "$font" "$font" | xrdb -nocpp -merge
+# Share the same screen density, X resources and toolkit defaults as the ALR session.
+xrandr --dpi "$ASL_X11_DPI" || true
+export QT_FONT_DPI="$ASL_X11_DPI"
+export XCURSOR_SIZE=$(( (24 * ASL_X11_DPI + 48) / 96 ))
+# Publish the same absolute DPI to GTK and Xft, without a second font multiplier.
+gtk_config="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0"
+mkdir -p "$gtk_config"
+settings="$gtk_config/settings.ini"
+if [ ! -f "$settings" ]; then
+    printf '[Settings]\n' > "$settings"
+fi
+sed -i -e '/^gtk-xft-dpi[[:space:]]*=/d' \
+    -e '/^gtk-decoration-layout[[:space:]]*=/d' \
+    -e '/^gtk-application-prefer-dark-theme[[:space:]]*=/d' \
+    -e "/^\[Settings\]$/a gtk-xft-dpi = $((ASL_X11_DPI * 1024))\ngtk-decoration-layout = :minimize,close\ngtk-application-prefer-dark-theme = ${ASL_GTK_PREFER_DARK:-false}" "$settings"
+export GDK_BACKEND="${GDK_BACKEND:-wayland,x11}"
+export GTK_CSD="${GTK_CSD:-1}"
+export GTK_MODULES="/opt/asl-x11/gtk/libasl-gtk-session-theme.so${GTK_MODULES:+:$GTK_MODULES}"
+if grep -qs '/opt/asl-x11/gtk/session.css' "$gtk_config/gtk.css"; then
+    sed -i 's|/opt/asl-x11/gtk/session.css|/opt/asl-x11/gtk/window.css|g' "$gtk_config/gtk.css"
+fi
+if ! grep -qs '/opt/asl-x11/gtk/window.css' "$gtk_config/gtk.css"; then
+    # CSS imports must precede existing user rules.
+    { printf '@import url("file:///opt/asl-x11/gtk/window.css");\n';
+      if [ -f "$gtk_config/gtk.css" ]; then cat "$gtk_config/gtk.css"; fi; } >"$gtk_config/gtk.css.asl"
+    mv -f "$gtk_config/gtk.css.asl" "$gtk_config/gtk.css"
+fi
+if [ "${ASL_WAIT_CAMERA:-}" = 1 ]; then
+    for ((i=0; i<40; i++)); do
+        pw-cli ls Node 2>/dev/null | grep -q 'node.name = "asl_camera"' && break
+        sleep .1
+    done
+fi
+if [ -x /usr/bin/ibus-daemon ] && [ -n "${ASL_IBUS_SOCKET:-}" ]; then
+    dbus-run-session -- /usr/bin/python3 "$XDG_RUNTIME_DIR/x11-ibus.py" "$state/ibus-ready" "$state/ibus-pid" &
+    ibus=$!
+    for ((i=0; i<100; i++)); do
+        [ -s "$state/ibus-ready" ] && break
+        kill -0 "$ibus" 2>/dev/null || break
+        sleep .05
+    done
+    if [ -s "$state/ibus-ready" ]; then
+        export IBUS_ADDRESS="$(head -n1 "$state/ibus-ready")"
+        accessibility_bus="$(sed -n '2p' "$state/ibus-ready")"
+        if [ -n "$accessibility_bus" ]; then
+            export AT_SPI_BUS_ADDRESS="$accessibility_bus" GTK_A11Y=atspi GNOME_ACCESSIBILITY=1
+            unset NO_AT_BRIDGE
+        fi
+        export XMODIFIERS="@im=ibus"
+    fi
+fi
+export GDK_PIXBUF_MODULE_FILE=/opt/asl-x11/gtk/loaders.cache
+if [ -x /usr/libexec/xdg-desktop-portal ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    LD_PRELOAD="$LD_PRELOAD:/opt/asl-x11/gtk/libgdk_pixbuf-2.0.so.0:/opt/asl-x11/libasl-xcb-shm.so" dbus-update-activation-environment LD_PRELOAD DISPLAY XAUTHORITY WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP PIPEWIRE_RUNTIME_DIR PIPEWIRE_REMOTE GDK_PIXBUF_MODULE_FILE ||
+        echo "ASL could not update the desktop portal activation environment" >&2
+fi
+# Select once per Linux application session and reuse for subsequent opens.
+backend=software
+gpu_mode="${ASL_GPU_MODE:-AUTO}"
+case "$gpu_mode" in
+    AUTO)
+        # The Android VA display carrier needs Manet; ordinary sessions prefer Venus.
+        if [[ -n "${ASL_VA_LIBRARIES:-}" ]]; then
+            candidates=(manet venus)
+        else
+            candidates=(venus manet)
+        fi
+        ;;
+    MANET) candidates=(manet) ;;
+    VENUS) candidates=(venus) ;;
+    MALIBRIDGE) candidates=(malibridge) ;;
+    *) candidates=() ;;
+esac
+for candidate in "${candidates[@]}"; do
+    case "$candidate" in
+        manet) icd="${ASL_MANET_ICD:-}"; vn_debug="" ;;
+        malibridge) icd="${ASL_MALIBRIDGE_ICD:-}"; vn_debug="" ;;
+        venus) icd="${ASL_VENUS_ICD:-}"; vn_debug=vtest ;;
+    esac
+    if [[ "$candidate" == malibridge && -n "${VKBRIDGE_SOCKET:-}" ]]; then
+        for ((attempt=0; attempt<30; attempt++)); do
+            [[ -S "$VKBRIDGE_SOCKET" ]] && break
+            sleep 0.1
+        done
+    fi
+    if [[ -n "$icd" ]] &&
+        device=$(VK_DRIVER_FILES="$icd" VN_DEBUG="$vn_debug" timeout 5 python3 "$ASL_GPU_PROBE" 2>/dev/null); then
+        backend="$candidate"
+        export VK_DRIVER_FILES="$icd"
+        if [[ "$candidate" == venus ]]; then
+            export VN_DEBUG=vtest
+        fi
+        break
+    fi
+done
+if [[ "$backend" == software ]]; then
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+else
+    export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+    export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_EGL_VENDOR"
+    export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES:${LD_LIBRARY_PATH:-}"
+fi
+if [[ "$backend" == venus ]]; then
+    # This Xwayland server offers DRI3 pixmaps but has no render-node FD.
+    # Let X11 EGL reach Venus WSI, which can retry a rejected pixmap with CPU presentation.
+    export LIBGL_KOPPER_DRI2="${LIBGL_KOPPER_DRI2:-1}"
+fi
+if [[ "$backend" == manet ]]; then
+    # Preserve undamaged window pixels on the bundled Manet/Zink path.
+    export ZINK_DEBUG="${ZINK_DEBUG:-norp}"
+fi
+unset ASL_MALIBRIDGE_WSI_SYNC
+if [[ "$backend" == malibridge ]]; then
+    export ASL_X11_LINEAR_DRI3=1 ASL_X11_DRI3_FLIP=1
+    if [[ -n "${ASL_MALIBRIDGE_MESA_LIBRARIES:-}" ]]; then
+        export ASL_MALIBRIDGE_WSI_SYNC=1
+        export LD_LIBRARY_PATH="$ASL_MALIBRIDGE_MESA_LIBRARIES:${LD_LIBRARY_PATH:-}"
+    fi
+fi
+printf 'ASL graphics: requested=%s selected=%s device=%s\n' "${ASL_GPU_MODE:-AUTO}" "$backend" "${device:-llvmpipe}"
+# Relaunch requests reuse this session's display and authentication.
+if [[ ( "$backend" == manet || "$backend" == malibridge || "$backend" == venus ) && -n "${ASL_VA_LIBRARIES:-}" ]]; then
+    export LD_LIBRARY_PATH="$ASL_VA_LIBRARIES:${LD_LIBRARY_PATH:-}"
+    export ASL_TEST_VA_MALI_CARRIER=1 ASL_EXPERIMENTAL_HEVC_VA=1
+    # Xwayland has no DRM render node. Use Vulkan WSI for the Zink X11 drawable.
+    export LIBGL_KOPPER_DRI2="${LIBGL_KOPPER_DRI2:-1}"
+    if [[ "$backend" == manet || "$backend" == venus ]]; then
+        export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_VA_EGL_VENDOR"
+    fi
+elif [[ -n "${ASL_VA_LIBRARIES:-}" ]]; then
+    unset DD_VENC_SOCKET LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH
+fi
+# Use Ubuntu's FreeType ABI with its Fontconfig and HarfBuzz.
+freetype="$DDNATV_ROOT/usr/lib/aarch64-linux-gnu/libfreetype.so.6"
+application_preload="$LD_PRELOAD:$ASL_GETTEXT_LIBRARY:/opt/asl-x11/libasl-net-if.so:/opt/asl-x11/gtk/libgdk_pixbuf-2.0.so.0:/opt/asl-x11/libasl-xcb-shm.so"
+if [[ -r "$freetype" ]]; then
+    application_preload="$application_preload:$freetype"
+fi
+exec 3<&0
+(
+    while IFS= read -r -d '' count; do
+        args=()
+        for ((i=0; i<count; i++)); do
+            IFS= read -r -d '' arg || exit
+            args+=("$arg")
+        done
+        env LD_PRELOAD="$application_preload" "${args[@]}" </dev/null &
+    done
+) <&3 &
+relauncher=$!
+exec 3<&-
+LD_PRELOAD="$application_preload" "$@" &
+child=$!
+status=0
+wait "$child" || status=$?
+child=
+exit "$status"

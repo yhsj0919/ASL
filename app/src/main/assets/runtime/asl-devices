@@ -1,0 +1,31 @@
+#!/usr/bin/python3
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+
+parser = argparse.ArgumentParser(description="Android host inventory and motion sensor samples")
+parser.add_argument("sensor", choices=("accelerometer", "gyroscope"), nargs="?")
+parser.add_argument("--count", type=int, choices=range(1, 101), metavar="1–100", default=1)
+args = parser.parse_args()
+if args.sensor is None:
+    print(Path("/run/asl-devices.json").read_text(), end="")
+else:
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(3)
+            connection.connect("\0" + os.environ["ASL_SENSOR_SOCKET"])
+            connection.sendall(f"{args.sensor} {args.count}\n".encode())
+            with connection.makefile(encoding="utf-8") as stream:
+                for _ in range(args.count):
+                    line = stream.readline()
+                    if not line:
+                        sys.exit("ASL sensor session closed")
+                    value = json.loads(line)
+                    if "error" in value:
+                        sys.exit(value["error"])
+                    print(line, end="", flush=True)
+    except (OSError, KeyError) as error:
+        sys.exit(f"ASL sensor session unavailable: {error}")

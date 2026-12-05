@@ -1,0 +1,220 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -266,6 +266,10 @@
+     int min_width, min_height, max_width, max_height;
+     int fullscreen;
+     int toplevel_committed;
++    struct wl_resource *decoration;
++    int decoration_dirty;
++    unsigned decoration_mode;
++    bool x11_server_frame;
+ 
+     char *title;
+     int announced_vulkan;
+@@ -273,6 +277,25 @@
+ };
+ 
+ static struct wl_list g_surfaces;
++static bool g_server_frame_visible;
++extern void droiddeck_on_server_frame(bool visible);
++
++static void update_server_frame(void) {
++    struct surface *s;
++    bool visible = false;
++    wl_list_for_each(s, &g_surfaces, link) {
++        if (s->xdg_toplevel && s->toplevel_committed && !s->parent && !s->fullscreen &&
++            (s->x11_server_frame || s->decoration_mode == 2)) {
++            visible = true;
++            break;
++        }
++    }
++    if (visible != g_server_frame_visible) {
++        g_server_frame_visible = visible;
++        droiddeck_on_server_frame(visible);
++    }
++}
++
+ static struct wl_list g_toplevels;
+ static struct surface *g_desktop;
+ static uint32_t *g_zorder;
+@@ -1510,7 +1533,9 @@
+     if (s->subsurface) wl_resource_set_user_data(s->subsurface, NULL);
+     if (s->xdg_surface) wl_resource_set_user_data(s->xdg_surface, NULL);
+     if (s->xdg_toplevel) wl_resource_set_user_data(s->xdg_toplevel, NULL);
++    if (s->decoration) wl_resource_set_user_data(s->decoration, NULL);
+     wl_list_remove(&s->link);
++    update_server_frame();
+     free(s->title);
+     free(s);
+     schedule_render();
+@@ -1750,6 +1775,10 @@
+ }
+ static void xdg_toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *id) {
+     struct surface *s = wl_resource_get_user_data(r);
++    if (s) {
++        s->x11_server_frame = id && !strcmp(id, "org.asl.Xwayland.server-frame");
++        update_server_frame();
++    }
+     if (s && id && !strcmp(id, "droiddeck-cardboard-vr")) s->keep_on_top = 1;
+     if (s && id && !strcmp(id, "org.asl.Xwayland.dialog")) {
+         s->startup_dialog = 1;
+@@ -1807,6 +1836,11 @@
+     xdg_toplevel_send_configure(s->xdg_toplevel, width > 0 ? width : 0,
+                                 height > 0 ? height : 0, &states);
+     wl_array_release(&states);
++    if (s->decoration && s->decoration_dirty) {
++        wl_resource_post_event(s->decoration, 0, s->decoration_mode);
++        s->decoration_dirty = 0;
++    }
++    update_server_frame();
+     xdg_surface_send_configure(s->xdg_surface, wl_display_next_serial(g_display));
+ }
+ static void xdg_toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r,
+@@ -1849,7 +1883,13 @@
+     struct surface *s = wl_resource_get_user_data(r);
+     if (!s) return;
+     s->xdg_toplevel = NULL;
++    if (s->decoration) {
++        wl_resource_set_user_data(s->decoration, NULL);
++        s->decoration = NULL;
++    }
+     s->toplevel_committed = 0;
++    s->decoration_mode = 0;
++    update_server_frame();
+     unmap_toplevel(s);
+     s->placed = 0;
+     s->hwnd = 0;
+@@ -1867,6 +1907,92 @@
+     s->xdg_toplevel = tl;
+     s->toplevel_committed = 0;
+ }
++/* xdg-decoration-unstable-v1: use system controls only when the client requests them. */
++static const struct wl_message decoration_requests[] = {
++    { "destroy", "", NULL },
++    { "set_mode", "u", NULL },
++    { "unset_mode", "", NULL },
++};
++static const struct wl_message decoration_events[] = { { "configure", "u", NULL } };
++static const struct wl_interface decoration_interface = {
++    "zxdg_toplevel_decoration_v1", 1, 3, decoration_requests, 1, decoration_events,
++};
++static const struct wl_interface *decoration_manager_types[] = {
++    &decoration_interface, &xdg_toplevel_interface,
++};
++static const struct wl_message decoration_manager_requests[] = {
++    { "destroy", "", NULL },
++    { "get_toplevel_decoration", "no", decoration_manager_types },
++};
++static const struct wl_interface decoration_manager_interface = {
++    "zxdg_decoration_manager_v1", 1, 2, decoration_manager_requests, 0, NULL,
++};
++
++static void decoration_destroy(struct wl_client *client, struct wl_resource *resource) {
++    wl_resource_destroy(resource);
++}
++
++static void decoration_resource_destroy(struct wl_resource *resource) {
++    struct surface *s = wl_resource_get_user_data(resource);
++    if (!s) return;
++    s->decoration = NULL;
++    s->decoration_mode = 0;
++    update_server_frame();
++}
++
++static void decoration_set_mode(struct wl_client *client, struct wl_resource *resource, uint32_t mode) {
++    if (mode != 1 && mode != 2) {
++        wl_resource_post_error(resource, 3, "invalid decoration mode");
++        return;
++    }
++    struct surface *s = wl_resource_get_user_data(resource);
++    if (!s || !s->xdg_surface || !s->xdg_toplevel || s->decoration_mode == mode) return;
++    s->decoration_mode = mode;
++    s->decoration_dirty = 1;
++    if (s->toplevel_committed) send_toplevel_configure(s);
++}
++
++static void decoration_unset_mode(struct wl_client *client, struct wl_resource *resource) {
++    decoration_set_mode(client, resource, 1);
++}
++
++static const struct {
++    void (*destroy)(struct wl_client *, struct wl_resource *);
++    void (*set_mode)(struct wl_client *, struct wl_resource *, uint32_t);
++    void (*unset_mode)(struct wl_client *, struct wl_resource *);
++} decoration_impl = { decoration_destroy, decoration_set_mode, decoration_unset_mode };
++
++static void decoration_manager_get(struct wl_client *client, struct wl_resource *manager,
++                                   uint32_t id, struct wl_resource *toplevel) {
++    struct surface *s = wl_resource_get_user_data(toplevel);
++    if (!s || s->decoration) {
++        wl_resource_post_error(manager, 1, "invalid or duplicate toplevel decoration");
++        return;
++    }
++    struct wl_resource *resource = wl_resource_create(client, &decoration_interface, 1, id);
++    if (!resource) {
++        wl_client_post_no_memory(client);
++        return;
++    }
++    wl_resource_set_implementation(resource, &decoration_impl, s, decoration_resource_destroy);
++    s->decoration = resource;
++    decoration_unset_mode(client, resource);
++}
++
++static const struct {
++    void (*destroy)(struct wl_client *, struct wl_resource *);
++    void (*get)(struct wl_client *, struct wl_resource *, uint32_t, struct wl_resource *);
++} decoration_manager_impl = { decoration_destroy, decoration_manager_get };
++
++static void bind_decoration_manager(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
++    struct wl_resource *resource = wl_resource_create(client, &decoration_manager_interface, 1, id);
++    if (!resource) {
++        wl_client_post_no_memory(client);
++        return;
++    }
++    wl_resource_set_implementation(resource, &decoration_manager_impl, NULL, NULL);
++}
++
+ struct popup_position {
+     int32_t width, height, x, y, anchor_width, anchor_height, dx, dy;
+     uint32_t anchor, gravity, adjustment;
+@@ -4728,6 +4854,7 @@
+     wl_global_create(display, &wl_output_interface, 4, NULL, bind_output);
+     wl_global_create(display, &droiddeck_refresh_v1_interface, 1, NULL, bind_refresh);
+     wl_global_create(display, &xdg_wm_base_interface, 1, NULL, bind_xdg_wm_base);
++    wl_global_create(display, &decoration_manager_interface, 1, NULL, bind_decoration_manager);
+     wl_global_create(display, &zwp_linux_dmabuf_v1_interface, 4, NULL, bind_dmabuf);
+     droiddeck_android_wlegl_init(display);
+     wl_global_create(display, &wl_seat_interface, 9, NULL, bind_seat);
+--- a/waylandcomp/src/waylandcomp_jni.c
++++ b/waylandcomp/src/waylandcomp_jni.c
+@@ -74,6 +74,7 @@
+ static jmethodID g_on_refresh_target;
+ static jmethodID g_on_content_rate;
+ static jmethodID g_on_minimize_requested;
++static jmethodID g_on_server_frame;
+ 
+ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+     (void)reserved;
+@@ -101,6 +102,8 @@
+             g_on_content_rate = (*env)->GetStaticMethodID(env, g_compositor_cls, "onContentRate", "(I)V");
+             g_on_minimize_requested = (*env)->GetStaticMethodID(env, g_compositor_cls, "onMinimizeRequested", "()V");
+             if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++            g_on_server_frame = (*env)->GetStaticMethodID(env, g_compositor_cls, "onServerFrame", "(Z)V");
++            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+         }
+     }
+     return JNI_VERSION_1_6;
+@@ -138,6 +141,13 @@
+     JNIEnv *env;
+     if (!g_compositor_cls || !g_on_minimize_requested || !(env = thread_env())) return;
+     (*env)->CallStaticVoidMethod(env, g_compositor_cls, g_on_minimize_requested);
++    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++}
++
++void droiddeck_on_server_frame(bool visible) {
++    JNIEnv *env;
++    if (!g_compositor_cls || !g_on_server_frame || !(env = thread_env())) return;
++    (*env)->CallStaticVoidMethod(env, g_compositor_cls, g_on_server_frame, (jboolean)visible);
+     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+ }
+ 

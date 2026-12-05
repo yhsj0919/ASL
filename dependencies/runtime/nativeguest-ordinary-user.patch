@@ -1,0 +1,208 @@
+--- a/build-gosys.sh
++++ b/build-gosys.sh
+@@ -32,7 +32,7 @@
+ tmp=$(mktemp -d)
+ trap 'rm -rf "$tmp"' EXIT
+ 
+-"${CC[@]}" -std=gnu11 -O2 -Wall -Wextra -Werror \
++"${CC[@]}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-error=unterminated-string-initialization \
+   -ffreestanding -fno-builtin -nostdlib -fPIE -fvisibility=hidden -fno-stack-protector \
+   -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-tree-loop-distribute-patterns \
+   -mcmodel=tiny -mgeneral-regs-only -mno-outline-atomics -ffixed-x18 -ffixed-x28 \
+--- a/ddnatv-hook.c
++++ b/ddnatv-hook.c
+@@ -6,7 +6,9 @@
+ #include <stdint.h>
+ #include <dlfcn.h>
+ #include <unistd.h>
++#define openat2 glibc_header_openat2
+ #include <fcntl.h>
++#undef openat2
+ #include <stdarg.h>
+ #include <spawn.h>
+ #include <sys/stat.h>
+@@ -70,6 +72,11 @@
+ // The hook is one translation unit split into parts by topic, in this order (later parts use
+ // the static functions of earlier ones).
+ #include "hook/syscalls.c"
++
++static int ddnatv_real_identity(void) {
++    const char *mode = getenv("DDNATV_REAL_IDENTITY");
++    return mode && strcmp(mode, "1") == 0;
++}
+ #include "hook/paths.c"
+ #include "hook/hardlinks.c"
+ #include "hook/signals.c"
+--- a/hook/files.c
++++ b/hook/files.c
+@@ -155,6 +155,7 @@
+ // The status file with the app's ids as root's, in a memory file; -2 when `path` is no such file
+ // or is opened for writing.
+ static int open_proc_status(const char *path, int flags) {
++    if (ddnatv_real_identity()) return -2;
+     if ((flags & O_ACCMODE) != O_RDONLY || !is_proc_status_path(path) || !reader_compares_process_ids()) return -2;
+     int fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+     if (fd < 0) return -1;
+--- a/hook/hardlinks.c
++++ b/hook/hardlinks.c
+@@ -446,6 +446,7 @@
+ }
+ 
+ static void present_owner_as_root(uid_t *uid, gid_t *gid) {
++    if (ddnatv_real_identity()) return;
+     if (__atomic_load_n(&g_app_uid, __ATOMIC_RELAXED) == (uid_t)-1) load_app_ids();
+     uid_t app_uid = __atomic_load_n(&g_app_uid, __ATOMIC_RELAXED);
+     gid_t app_gid = __atomic_load_n(&g_app_gid, __ATOMIC_RELAXED);
+--- a/hook/identity.c
++++ b/hook/identity.c
+@@ -6,21 +6,78 @@
+ #ifndef DDNATV_HOST_TEST
+ 
+ // Fakeroot identity hooks for APT and DPKG to operate without superuser restrictions
+-uid_t getuid(void) { return 0; }
+-uid_t geteuid(void) { return 0; }
+-gid_t getgid(void) { return 0; }
+-gid_t getegid(void) { return 0; }
+-
+-int setuid(uid_t uid) { (void)uid; return 0; }
+-int seteuid(uid_t uid) { (void)uid; return 0; }
+-int setgid(gid_t gid) { (void)gid; return 0; }
+-int setegid(gid_t gid) { (void)gid; return 0; }
+-int setreuid(uid_t ruid, uid_t euid) { (void)ruid; (void)euid; return 0; }
+-int setregid(gid_t rgid, gid_t egid) { (void)rgid; (void)egid; return 0; }
+-int setresuid(uid_t ruid, uid_t euid, uid_t suid) { (void)ruid; (void)euid; (void)suid; return 0; }
+-int setresgid(gid_t rgid, gid_t egid, gid_t sgid) { (void)rgid; (void)egid; (void)sgid; return 0; }
++uid_t getuid(void) {
++    return ddnatv_real_identity() ? (uid_t)call_orig_syscall(__NR_getuid, 0, 0, 0, 0, 0, 0) : 0;
++}
++uid_t geteuid(void) {
++    return ddnatv_real_identity() ? (uid_t)call_orig_syscall(__NR_geteuid, 0, 0, 0, 0, 0, 0) : 0;
++}
++gid_t getgid(void) {
++    return ddnatv_real_identity() ? (gid_t)call_orig_syscall(__NR_getgid, 0, 0, 0, 0, 0, 0) : 0;
++}
++gid_t getegid(void) {
++    return ddnatv_real_identity() ? (gid_t)call_orig_syscall(__NR_getegid, 0, 0, 0, 0, 0, 0) : 0;
++}
++
++int setuid(uid_t uid) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(uid_t) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "setuid");
++        return real(uid);
++    }
++    (void)uid; return 0; }
++int seteuid(uid_t uid) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(uid_t) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "seteuid");
++        return real(uid);
++    }
++    (void)uid; return 0; }
++int setgid(gid_t gid) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(gid_t) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "setgid");
++        return real(gid);
++    }
++    (void)gid; return 0; }
++int setegid(gid_t gid) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(gid_t) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "setegid");
++        return real(gid);
++    }
++    (void)gid; return 0; }
++int setreuid(uid_t ruid, uid_t euid) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(uid_t, uid_t) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "setreuid");
++        return real(ruid, euid);
++    }
++    (void)ruid; (void)euid; return 0; }
++int setregid(gid_t rgid, gid_t egid) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(gid_t, gid_t) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "setregid");
++        return real(rgid, egid);
++    }
++    (void)rgid; (void)egid; return 0; }
++int setresuid(uid_t ruid, uid_t euid, uid_t suid) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(uid_t, uid_t, uid_t) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "setresuid");
++        return real(ruid, euid, suid);
++    }
++    (void)ruid; (void)euid; (void)suid; return 0; }
++int setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(gid_t, gid_t, gid_t) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "setresgid");
++        return real(rgid, egid, sgid);
++    }
++    (void)rgid; (void)egid; (void)sgid; return 0; }
+ 
+ int getgroups(int size, gid_t list[]) {
++    if (ddnatv_real_identity()) return (int)call_orig_syscall(__NR_getgroups, size, (long)list, 0, 0, 0, 0);
+     if (size > 0 && list != NULL && syscall(__NR_getresgid, list, list, list) != 0) return -1;
+     return 1;
+ }
+@@ -32,8 +89,20 @@
+     if (size > 0 && (size_t)size * sizeof(gid_t) > listlen) __chk_fail();
+     return getgroups(size, list);
+ }
+-int setgroups(size_t size, const gid_t *list) { (void)size; (void)list; return 0; }
+-int initgroups(const char *user, gid_t group) { (void)user; (void)group; return 0; }
++int setgroups(size_t size, const gid_t *list) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(size_t, const gid_t *) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "setgroups");
++        return real(size, list);
++    }
++    (void)size; (void)list; return 0; }
++int initgroups(const char *user, gid_t group) {
++    if (ddnatv_real_identity()) {
++        static int (*real)(const char *, gid_t) = NULL;
++        if (!real) real = dlsym(RTLD_NEXT, "initgroups");
++        return real(user, group);
++    }
++    (void)user; (void)group; return 0; }
+ 
+ int getgrouplist(const char *user, gid_t group, gid_t *groups, int *ngroups) {
+     (void)user;
+@@ -746,6 +815,7 @@
+ // that allows "localuser:root" compares getpwnam("root") with a peer's credentials, which the hook
+ // reports as 0. Xwayland refused gamescope's own connection when the two disagreed.
+ static struct passwd *present_privsep_user_as_root(struct passwd *pwd) {
++    if (ddnatv_real_identity()) return pwd;
+     if (pwd && pwd->pw_name && strcmp(pwd->pw_name, "sshd") == 0) {
+         pwd->pw_uid = 0;
+         pwd->pw_gid = 0;
+--- a/hook/privileged.c
++++ b/hook/privileged.c
+@@ -820,6 +820,7 @@
+     }
+ #endif
+ 
++    if (!ddnatv_real_identity()) {
+ #if defined(__NR_setresuid)
+     if (number == __NR_setresuid) return 0;
+ #endif
+@@ -913,6 +914,7 @@
+ #if defined(__NR_getgroups)
+     if (number == __NR_getgroups) return (long)getgroups((int)arg1, (gid_t *)arg2);
+ #endif
++    }
+ #if defined(__NR_fchown)
+     if (number == __NR_fchown) return (long)fchown((int)arg1, (uid_t)arg2, (gid_t)arg3);
+ #endif
+--- a/hook/sockets.c
++++ b/hook/sockets.c
+@@ -235,6 +235,7 @@
+ }
+ 
+ static void present_peer_as_root(struct ucred *cred) {
++    if (ddnatv_real_identity()) return;
+     if (cred->uid == (uid_t)call_orig_syscall(DDNATV_NR_REAL_GETUID, 0, 0, 0, 0, 0, 0)) cred->uid = 0;
+     if (cred->gid == (gid_t)call_orig_syscall(DDNATV_NR_REAL_GETGID, 0, 0, 0, 0, 0, 0)) cred->gid = 0;
+ }

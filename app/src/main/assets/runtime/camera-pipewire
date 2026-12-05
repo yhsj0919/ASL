@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+
+for plugin in jpegparse jpegdec videorate pipewiresink; do
+    if ! gst-inspect-1.0 "$plugin" >/dev/null 2>&1; then
+        echo "ASL camera requires gstreamer1.0-tools, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad and gstreamer1.0-pipewire." >&2
+        exit 69
+    fi
+done
+
+python3 /opt/asl-camera/stream.py |
+    gst-launch-1.0 -q fdsrc is-live=true do-timestamp=true ! jpegparse ! jpegdec ! videoconvert ! \
+    videorate ! video/x-raw,format=YUY2,framerate=10/1 ! pipewiresink mode=provide sync=false use-bufferpool=true stream-properties='props,media.class=Video/Source,media.role=Camera,node.name=asl_camera,node.description=Android-Camera'

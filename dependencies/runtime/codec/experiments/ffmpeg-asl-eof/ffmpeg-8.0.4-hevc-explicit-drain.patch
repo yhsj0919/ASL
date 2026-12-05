@@ -1,0 +1,27 @@
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -50,4 +50,8 @@
+ #include "hevcdec.h"
+ #include "hwaccel_internal.h"
++#if CONFIG_HEVC_VAAPI_HWACCEL
++#include "hwaccels.h"
++#include "vaapi_decode.h"
++#endif
+ #include "hwconfig.h"
+ #include "internal.h"
+@@ -3872,2 +3876,9 @@
+     if (ret == AVERROR_EOF) {
++#if CONFIG_HEVC_VAAPI_HWACCEL
++        if (avctx->hwaccel == &ff_hevc_vaapi_hwaccel.p) {
++            ret = ff_vaapi_decode_asl_eof(avctx);
++            if (ret < 0)
++                return ret;
++        }
++#endif
+         ret = ff_hevc_output_frames(s, s->layers_active_decode,
+--- a/libavcodec/vaapi_hevc.c
++++ b/libavcodec/vaapi_hevc.c
+@@ -675,2 +675,3 @@
+     .uninit               = ff_vaapi_decode_uninit,
++    .flush                = ff_vaapi_decode_asl_flush,
+     .frame_params         = ff_vaapi_common_frame_params,

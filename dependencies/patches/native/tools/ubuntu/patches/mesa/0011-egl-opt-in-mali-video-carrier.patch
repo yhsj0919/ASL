@@ -1,0 +1,16 @@
+--- a/src/egl/main/egldevice.c
++++ b/src/egl/main/egldevice.c
+@@ -360,6 +360,13 @@
+    const char *render_node = device ? device->nodes[DRM_NODE_RENDER] : "";
+ #endif
+ 
++   if (dev == &_eglDrmlessAcceleratedDevice && getenv("ASL_TEST_VA_MALI_CARRIER")) {
++      if (name == EGL_EXTENSIONS)
++         return "EGL_EXT_device_drm_render_node";
++      if (name == EGL_DRM_RENDER_NODE_FILE_EXT)
++         return "/dev/mali0";
++   }
++
+    switch (name) {
+    case EGL_EXTENSIONS:
+       return dev->extensions;
