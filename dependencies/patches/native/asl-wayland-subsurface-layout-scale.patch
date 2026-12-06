@@ -1,0 +1,16 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -877,7 +877,11 @@
+ /* Protocol coordinates are logical; the scene and swapchain use pixels. */
+ static int surface_scale(const struct surface *s) {
+     if (!s) return 120;
+-    while (s->parent && !s->preferred_scale) s = s->parent;
++    // A wl_subsurface uses its parent's layout coordinates. Its preferred
++    // buffer density can differ without changing its extent or input region.
++    while (s->parent && (!s->preferred_scale ||
++           (s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "wl_subsurface"))))
++        s = s->parent;
+     return s->preferred_scale ? s->preferred_scale :
+            output_scale(wl_resource_get_client(s->resource)) * 120;
+ }

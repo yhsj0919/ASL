@@ -1,0 +1,32 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -2054,7 +2054,10 @@
+         *st = XDG_TOPLEVEL_STATE_FULLSCREEN;
+     }
+     const int dialog = s->parent || natural_toplevel(s);
+-    if (!dialog && !s->fullscreen && g_output_w > 0 && g_output_h > 0) {
++    const bool portrait_host = s->host_output && s->host_width > 0 &&
++                               s->host_width < s->host_height;
++    const bool reflow = portrait_host && !dialog && !s->fullscreen;
++    if (!dialog && !reflow && !s->fullscreen && g_output_w > 0 && g_output_h > 0) {
+         st = wl_array_add(&states, sizeof(uint32_t));
+         *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
+     }
+@@ -2063,7 +2066,15 @@
+     const int output_h = scale_to_surface(s->host_height ?: g_client_output_h, scale);
+     int width = dialog ? s->dialog_configure_width : output_w;
+     int height = dialog ? s->dialog_configure_height : output_h;
+-    if (g_output_w > 0 && g_output_h > 0 &&
++    if (reflow) {
++        if (s->max_width > 0 && width > s->max_width) width = s->max_width;
++        if (s->max_height > 0 && height > s->max_height) height = s->max_height;
++        if (width < s->min_width) width = s->min_width;
++        if (height < s->min_height) height = s->min_height;
++        droiddeck_log("window", "portrait host toplevel %u: %dx%d logical configure, bounds %dx%d",
++                      s->toplevel_id, width, height, output_w, output_h);
++    }
++    if (output_w > 0 && output_h > 0 &&
+         wl_resource_get_version(s->xdg_toplevel) >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION)
+         xdg_toplevel_send_configure_bounds(s->xdg_toplevel,
+             dialog ? output_w * 4 / 5 : output_w,

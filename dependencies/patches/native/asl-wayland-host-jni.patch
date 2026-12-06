@@ -1,0 +1,83 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -1665,6 +1665,7 @@
+     wl_list_remove(&s->link);
+     update_server_frame();
+     free(s->title);
++    retire_host(s);
+     free(s);
+     schedule_render();
+ }
+@@ -4728,7 +4729,8 @@
+     int mods_changed = update_modifiers(evdev, pressed);
+     struct surface *target = NULL;
+     struct wl_resource *ime = droiddeck_ime_target();
+-    if (ime) target = wl_resource_get_user_data(ime);
++    if (g_input_root) target = g_input_root;
++    else if (ime) target = wl_resource_get_user_data(ime);
+     if (!target && g_key_target && g_key_target->mapped && g_key_target != g_desktop) target = g_key_target;
+     if (!target) target = g_desktop;
+     if (!target) {
+@@ -4871,11 +4873,7 @@
+ static void configure_host(const struct input_msg *m) {
+     struct surface *s = find_host_root(m->host_id);
+     if (s) {
+-        if (s->host_output && m->host_window) {
+-            retire_host(s);
+-        } else if (!m->host_window) {
+-            retire_host(s);
+-        }
++        retire_host(s);
+         if (m->host_window) s->host_output = sc_window_output_create(m->host_window);
+         s->host_width = s->host_output ? m->p1 : 0;
+         s->host_height = s->host_output ? m->p2 : 0;
+diff --git a/waylandcomp/src/waylandcomp_jni.c b/waylandcomp/src/waylandcomp_jni.c
+--- a/waylandcomp/src/waylandcomp_jni.c
++++ b/waylandcomp/src/waylandcomp_jni.c
+@@ -31,6 +31,9 @@
+ extern void droiddeck_wayland_send_key(int evdev, int state);
+ extern void droiddeck_wayland_close_focused_toplevel(void);
+ extern bool droiddeck_wayland_close_toplevel(uint32_t id);
++extern uint32_t *droiddeck_wayland_host_ids(size_t *count);
++extern void droiddeck_wayland_host_window(uint32_t id, ANativeWindow *window, int width, int height);
++extern void droiddeck_wayland_host_input(uint32_t id, int type, int a, int b, int c);
+ extern bool droiddeck_wayland_request_stop(void);
+ extern int  droiddeck_focus_takes_touch(void);
+ extern int  droiddeck_cursor_input_pos(int *x, int *y);
+@@ -406,6 +409,35 @@
+     droiddeck_wayland_close_focused_toplevel();
+ }
+ 
++JNIEXPORT jlongArray JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostIds(JNIEnv *env, jclass clazz) {
++    (void)clazz;
++    size_t count;
++    uint32_t *ids = droiddeck_wayland_host_ids(&count);
++    jlongArray result = (*env)->NewLongArray(env, (jsize)count);
++    for (size_t i = 0; result && i < count; i++) {
++        jlong id = ids[i];
++        (*env)->SetLongArrayRegion(env, result, (jsize)i, 1, &id);
++    }
++    free(ids);
++    return result;
++}
++
++JNIEXPORT void JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostWindow(
++        JNIEnv *env, jclass clazz, jlong id, jobject surface, jint width, jint height) {
++    (void)clazz;
++    ANativeWindow *window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
++    droiddeck_wayland_host_window((uint32_t)id, window, width, height);
++}
++
++JNIEXPORT void JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostInput(
++        JNIEnv *env, jclass clazz, jlong id, jint type, jint a, jint b, jint c) {
++    (void)env; (void)clazz;
++    droiddeck_wayland_host_input((uint32_t)id, type, a, b, c);
++}
++
+ JNIEXPORT jboolean JNICALL
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeCloseToplevel(
+         JNIEnv *env, jclass clazz, jlong id) {

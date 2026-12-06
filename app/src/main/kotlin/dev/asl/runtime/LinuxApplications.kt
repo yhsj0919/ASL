@@ -90,6 +90,8 @@ internal class LinuxApplications(private val root: File) {
             "usr/share/icons/hicolor/48x48/apps/$name.png",
             "usr/share/icons/hicolor/64x64/apps/$name.png",
             "usr/share/pixmaps/$name.png",
+            "usr/share/icons/hicolor/scalable/apps/$name.svg",
+            "usr/share/pixmaps/$name.svg",
         )
         return paths.asSequence().map { File(root, it) }.firstOrNull { it.isFile }
     }

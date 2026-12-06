@@ -1,0 +1,63 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -299,6 +299,8 @@
+ 
+ static struct wl_list g_toplevels;
+ static struct surface *g_desktop;
++static double g_ptr_x, g_ptr_y;
++static int g_ptr_known;
+ static uint32_t *g_zorder;
+ static size_t g_zorder_count;
+ static struct wl_event_source *g_render_idle, *g_frame_timer;
+@@ -2118,20 +2120,35 @@
+     return position;
+ }
+ 
++static void surface_scene_origin(const struct surface *s, int *x, int *y);
++
+ static void configure_popup(struct wl_resource *popup, struct surface *s, struct popup_position *p) {
+-    int parent_x = 0, parent_y = 0;
+-    for (struct surface *parent = s->parent; parent && parent->parent; parent = parent->parent) {
+-        parent_x += parent->sub_x;
+-        parent_y += parent->sub_y;
++    int parent_x, parent_y;
++    surface_scene_origin(s->parent, &parent_x, &parent_y);
++    int anchor_x = p->x, anchor_y = p->y;
++    int owner_w, owner_h;
++    /* Some clients send a point outside the declared window after scaling a
++     * pointer tooltip. Keep normal positioners authoritative and repair only
++     * an out-of-bounds point on a fixed window whose pointer is still inside. */
++    if (p->anchor_width == 1 && p->anchor_height == 1 && g_ptr_known && s->parent &&
++        fixed_content_rect(s->parent, &owner_w, &owner_h) &&
++        (anchor_x < 0 || anchor_y < 0 ||
++         anchor_x >= s->parent->buf_w || anchor_y >= s->parent->buf_h)) {
++        const double pointer_x = g_ptr_x - parent_x;
++        const double pointer_y = g_ptr_y - parent_y;
++        if (pointer_x >= 0 && pointer_y >= 0 && pointer_x < owner_w && pointer_y < owner_h) {
++            anchor_x = (int)pointer_x;
++            anchor_y = (int)pointer_y;
++        }
+     }
+     int width = p->width, height = p->height;
+     int scene_w, scene_h;
+     scene_size(&scene_w, &scene_h);
+-    s->sub_x = constrain_popup_axis(p->x, p->anchor_width, &width,
++    s->sub_x = constrain_popup_axis(anchor_x, p->anchor_width, &width,
+         popup_horizontal(p->anchor), popup_horizontal(p->gravity), p->dx, parent_x,
+         scene_w, p->adjustment, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X,
+         XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X);
+-    s->sub_y = constrain_popup_axis(p->y, p->anchor_height, &height,
++    s->sub_y = constrain_popup_axis(anchor_y, p->anchor_height, &height,
+         popup_vertical(p->anchor), popup_vertical(p->gravity), p->dy, parent_y,
+         scene_h, p->adjustment, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y,
+         XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y);
+@@ -3621,8 +3638,6 @@
+ };
+ static struct wl_list g_relative_pointers;
+ 
+-static double g_ptr_x, g_ptr_y;
+-static int g_ptr_known;
+ static double g_raw_x, g_raw_y;
+ static int g_raw_valid;
+ 

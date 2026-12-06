@@ -1,0 +1,35 @@
+--- a/compositor.c
++++ b/compositor.c
+@@ -857,6 +857,12 @@
+ 
+ /* The bundled Xwayland bridge already uses physical window coordinates and
+  * publishes its X11 DPI independently through RandR and Xft. */
++static int session_scene_scale(struct wl_client *client) {
++    if (!strcmp(client_name(client), "Xwayland")) return 120;
++    const int dpi = atomic_load(&g_session_dpi);
++    return (int)lround((dpi >= 96 ? dpi : 96) * 120.0 / 96.0);
++}
++
+ static int output_scale(struct wl_client *client) {
+     if (!strcmp(client_name(client), "Xwayland")) return 1;
+     int scale = (atomic_load(&g_session_dpi) + 48) / 96;
+@@ -880,7 +886,7 @@
+     if (!s) return 120;
+     while (s->parent && !s->preferred_scale) s = s->parent;
+     return s->preferred_scale ? s->preferred_scale :
+-           output_scale(wl_resource_get_client(s->resource)) * 120;
++           session_scene_scale(wl_resource_get_client(s->resource));
+ }
+ 
+ static int scale_to_scene(int value, int scale) {
+@@ -2038,9 +2044,7 @@
+     wl_resource_set_implementation(resource, &impl, s, fractional_scale_destroyed);
+     const int previous_scale = surface_scale(s);
+     s->fractional_scale = resource;
+-    const int dpi = atomic_load(&g_session_dpi);
+-    s->preferred_scale = !strcmp(client_name(client), "Xwayland") ? 120 :
+-                         (int)lround((dpi >= 96 ? dpi : 96) * 120.0 / 96.0);
++    s->preferred_scale = session_scene_scale(client);
+     wl_resource_post_event(resource, 0, (uint32_t)s->preferred_scale);
+     droiddeck_log("scale", "preferred scale %d/120", s->preferred_scale);
+     // A client may bind fractional-scale after the initial xdg configure.

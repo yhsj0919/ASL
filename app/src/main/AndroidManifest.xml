@@ -16,6 +16,10 @@
         <provider android:name=".audio.AudioOutputProvider" android:authorities="${applicationId}.audio" android:exported="false" />
         <provider android:name=".clipboard.ClipboardSettingsProvider" android:authorities="${applicationId}.clipboard" android:exported="false" />
         <activity android:name=".window.X11WindowActivity" android:process=":x11" android:taskAffinity="dev.asl.x11" android:documentLaunchMode="intoExisting" android:exported="false" android:resizeableActivity="true" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode" />
+        <activity android:name=".window.WaylandToplevelActivity" android:process=":x11"
+            android:taskAffinity="dev.asl.x11" android:documentLaunchMode="intoExisting"
+            android:exported="false" android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode" />
         <activity android:name=".window.TerminalShortcutActivity" android:exported="false"
             android:taskAffinity="dev.asl.terminal"
             android:documentLaunchMode="intoExisting"

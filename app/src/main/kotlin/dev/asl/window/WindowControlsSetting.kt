@@ -11,8 +11,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import java.io.File
+import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.extra.SuperSwitch
+import top.yukonga.miuix.kmp.extra.SuperDropdown
 
 internal object WindowControlsPreference {
     private const val DISABLED = "automatic-close-button-disabled"
@@ -44,6 +46,70 @@ internal fun WindowControlsSetting() {
             onCheckedChange = { next ->
                 WindowControlsPreference.setCloseButtonEnabled(context, next)
                 enabled = WindowControlsPreference.closeButtonEnabled(context)
+            },
+        )
+    }
+}
+
+internal object WindowDpiPreference {
+    private const val BASE_DPI = 96
+    private val dpiRange = BASE_DPI..480
+
+    private fun preferences(context: Context) =
+        context.getSharedPreferences("linux-window", Context.MODE_PRIVATE)
+
+    private fun systemDpi(context: Context): Int =
+        (context.resources.displayMetrics.densityDpi * BASE_DPI + 80) / 160
+
+    fun automaticPercent(context: Context): Int =
+        (systemDpi(context) * 100.0 / BASE_DPI).roundToInt()
+
+    private fun configuredDpi(context: Context): Int? {
+        val prefs = preferences(context)
+        val absolute = prefs.getInt("absolute-scale-percent", 0)
+        if (absolute in 100..500) return (BASE_DPI * absolute / 100.0).roundToInt()
+        val relative = prefs.getInt("scale-percent", 0)
+        return if (relative > 0) {
+            (systemDpi(context) * relative / 100.0).roundToInt().coerceIn(dpiRange)
+        } else {
+            prefs.getInt("dpi", 0).takeIf { it in dpiRange }
+        }
+    }
+
+    fun percent(context: Context): Int? {
+        val absolute = preferences(context).getInt("absolute-scale-percent", 0)
+        return absolute.takeIf { it in 100..500 }
+            ?: configuredDpi(context)?.let { (it * 100.0 / BASE_DPI).roundToInt() }
+    }
+
+    fun effectiveDpi(context: Context): Int = configuredDpi(context) ?: systemDpi(context)
+
+    fun save(context: Context, percent: Int?) {
+        preferences(context).edit().remove("dpi").remove("scale-percent").apply {
+            if (percent == null) remove("absolute-scale-percent")
+            else putInt("absolute-scale-percent", percent)
+        }.apply()
+    }
+}
+
+@Composable
+internal fun WindowDpiSetting() {
+    val context = LocalContext.current
+    var percent by remember { mutableStateOf(WindowDpiPreference.percent(context)) }
+    val presets = (listOf(100, 120, 125, 150, 175, 200, 225, 250, 275, 300, 350, 400, 450, 500) +
+        listOfNotNull(percent)).distinct().sorted()
+    val automatic = WindowDpiPreference.automaticPercent(context)
+    Card(Modifier.fillMaxWidth()) {
+        SuperDropdown(
+            title = "Linux 界面缩放",
+            summary = "重新打开 Linux 窗口后生效",
+            items = listOf("自动 · $automatic%") + presets.map { "$it%" },
+            selectedIndex = percent?.let { presets.indexOf(it) + 1 } ?: 0,
+            showValue = true,
+            onSelectedIndexChange = { index ->
+                val selection = presets.getOrNull(index - 1)
+                WindowDpiPreference.save(context, selection)
+                percent = selection
             },
         )
     }

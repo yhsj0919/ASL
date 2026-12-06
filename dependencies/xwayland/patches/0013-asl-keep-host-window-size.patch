@@ -1,0 +1,22 @@
+--- a/dix/window.c
++++ b/dix/window.c
+@@ -2272,6 +2272,19 @@
+     if (!pParent)
+         return Success;
+ 
++    /* The host owns the size of an independent window once it fills the output. */
++    if (getenv("ASL_XWAYLAND_KEEP_HOST_SIZE") && client != serverClient &&
++        !pParent->parent && pWin->mapped && !pWin->overrideRedirect &&
++        pWin->drawable.width == pParent->drawable.width &&
++        pWin->drawable.height == pParent->drawable.height &&
++        w <= pWin->drawable.width && h <= pWin->drawable.height &&
++        (w < pWin->drawable.width || h < pWin->drawable.height)) {
++        x = beforeX;
++        y = beforeY;
++        w = pWin->drawable.width;
++        h = pWin->drawable.height;
++    }
++
+     /* Figure out if the window should be moved.  Doesn't
+        make the changes to the window if event sent. */
+ 

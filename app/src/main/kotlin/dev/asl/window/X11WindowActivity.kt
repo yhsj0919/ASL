@@ -1,6 +1,7 @@
 package dev.asl.window
 
 import android.app.ActivityManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.os.FileObserver
@@ -65,6 +66,7 @@ import dev.asl.runtime.GraphicsBackend
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
@@ -138,9 +140,16 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
     private val displayNumber get() = 100 + taskId
     private lateinit var renderer: CompositorSession
     private var compositorStarted = false
+    private var waylandHosts: WaylandWindowHosts? = null
+    internal var linuxTaskIcon: Bitmap? = null
+        private set
     private lateinit var clipboard: ClipboardBridge
     private lateinit var runtime: UbuntuRuntime
-    private val graphicsBackend by lazy { GraphicsBackend.read(this) }
+    private val graphicsBackend by lazy {
+        val id = intent.data?.takeIf { it.scheme == "asl" && it.authority == "application" }
+            ?.pathSegments?.singleOrNull()
+        GraphicsBackend.read(this, id)
+    }
     private lateinit var log: File
     private lateinit var command: List<String>
     @Volatile private var process: Process? = null
@@ -217,6 +226,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
                     })
                 }
                 if (icon != null && !isFinishing) {
+                    linuxTaskIcon = icon
                     @Suppress("DEPRECATION")
                     setTaskDescription(ActivityManager.TaskDescription(title, icon))
                 }
@@ -247,8 +257,9 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             }
         }
         inputSurface = X11Surface().apply { holder.addCallback(this@X11WindowActivity) }
-        ibus = X11TextInput(lifecycleScope, inputSurface::onEditableHit) { active ->
+        ibus = X11TextInput(lifecycleScope, inputSurface::onEditableHit, inputSurface::onIbusCursor) { active ->
             ibusTextFocused = active
+            if (!active) inputSurface.clearIbusCursor()
             inputSurface.updateTextFocus(waylandTextFocused || ibusTextFocused)
         }
         renderer.setTextFocusListener { active, x, y, width, height ->
@@ -265,40 +276,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             AslTheme(window, chromeColor) {
                 BackHandler { navigateLinuxBack() }
                 if (showCloseConfirmation) {
-                    Dialog(onDismissRequest = { showCloseConfirmation = false }) {
-                        val focus = remember { FocusRequester() }
-                        val colors = MiuixTheme.colorScheme
-                        LaunchedEffect(focus) {
-                            // Wait for the dialog window to receive focus before selecting its primary action.
-                            delay(150)
-                            focus.requestFocus()
-                        }
-                        Column(
-                            Modifier.widthIn(max = 360.dp).fillMaxWidth()
-                                .background(colors.background, RoundedCornerShape(24.dp))
-                                .padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text("关闭 $title？", style = MiuixTheme.textStyles.title3, color = colors.onSurface)
-                            Text("回到后台会保留当前窗口和应用状态。", color = colors.onSurface)
-                            Spacer(Modifier.height(2.dp))
-                            Box(
-                                Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(colors.primary)
-                                    .focusRequester(focus)
-                                    .clickable(role = Role.Button, onClick = ::moveLinuxToBackground),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text("回到后台", color = colors.onPrimary)
-                            }
-                            Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = {
-                                showCloseConfirmation = false
-                                requestClose()
-                            }) { Text("关闭应用") }
-                        }
-                    }
+                    LinuxWindowCloseDialog(title, { showCloseConfirmation = false }, ::moveLinuxToBackground, ::requestClose)
                 }
                 // Transient navigation bars overlay the fullscreen surface during task transitions.
                 val contentInsets = if (useWindowInsets) {
@@ -314,16 +292,8 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
                             modifier = Modifier.fillMaxWidth().weight(1f))
                     }
                     if (showSystemControls) {
-                        Row(Modifier.align(Alignment.TopEnd)) {
-                            IconButton(onClick = ::moveLinuxToBackground, minWidth = 48.dp, minHeight = 40.dp) {
-                                Icon(MinimizeWindowIcon, contentDescription = "最小化", tint = MiuixTheme.colorScheme.onSurface)
-                            }
-                            if (showFallbackClose) {
-                                IconButton(onClick = { showCloseConfirmation = true }, minWidth = 48.dp, minHeight = 40.dp) {
-                                    Icon(CloseIcon, contentDescription = "关闭", tint = MiuixTheme.colorScheme.onSurface)
-                                }
-                            }
-                        }
+                        LinuxWindowControls(Modifier.align(Alignment.TopEnd), showFallbackClose,
+                            ::moveLinuxToBackground) { showCloseConfirmation = true }
                     }
                 }
             }
@@ -334,14 +304,17 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
+        val dpi = WindowDpiPreference.effectiveDpi(this)
         renderer.nativeResizeOutput(width, height)
         if (!drawing) {
             val directory = runtime.x11RuntimeDirectory(displayNumber)
             if (!compositorStarted) {
+                renderer.nativeSetSessionDpi(dpi)
                 if (graphicsBackend == GraphicsBackend.MALIBRIDGE) renderer.nativeSetZeroCopy(true)
                 renderer.nativeStartWithSurface(holder.surface, directory.path, null, null, applicationInfo.nativeLibraryDir, true)
                 renderer.nativeSetRenderOnCommit(true)
                 compositorStarted = true
+                waylandHosts = WaylandWindowHosts(this, renderer).also { it.start() }
             } else {
                 renderer.nativeSetSurface(holder.surface)
             }
@@ -351,18 +324,15 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         renderer.nativeSetOutputRefreshRate(display?.refreshRate ?: 60f)
         if (launchRequested) return
         launchRequested = true
-        val dpi = (resources.displayMetrics.densityDpi * 96 + 80) / 160
         val dark = linuxDarkMode == true
         lifecycleScope.launch {
             try {
                 val status = withContext(Dispatchers.IO) {
-                    val socket = File(runtime.x11RuntimeDirectory(displayNumber), "wayland-0").toPath()
-                    // The server creates its Unix socket on the compositor thread.
-                    for (i in 0 until 100) {
-                        if (java.nio.file.Files.exists(socket)) break
-                        delay(25)
-                    }
-                    check(java.nio.file.Files.exists(socket)) { "Wayland socket unavailable" }
+                    val socket = File(runtime.x11RuntimeDirectory(displayNumber), "wayland-0")
+                    // An APK update can leave a socket path whose listener has exited.
+                    withTimeoutOrNull(5_000) {
+                        while (!canConnectWayland(socket)) delay(25)
+                    } ?: error("Wayland compositor socket is not accepting connections")
                     val authority = "content://${packageName}.linux-session"
                     // Holding the provider keeps the shared bus owner alive with this window.
                     checkNotNull(contentResolver.acquireContentProviderClient(android.net.Uri.parse(authority))).use { session ->
@@ -392,6 +362,16 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             }
         }
     }
+
+    private fun canConnectWayland(socket: File): Boolean =
+        try {
+            android.net.LocalSocket().use {
+                it.connect(android.net.LocalSocketAddress(socket.path, android.net.LocalSocketAddress.Namespace.FILESYSTEM))
+            }
+            true
+        } catch (_: java.io.IOException) {
+            false
+        }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         drawing = false
@@ -474,6 +454,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
 
     override fun onDestroy() {
         disposed = true
+        waylandHosts?.stop()
         if (::clipboard.isInitialized) clipboard.close()
         if (::openServer.isInitialized) openServer.close()
         relaunches.close()
@@ -545,6 +526,8 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         private var keyboardRequested = false
         private var textFocusDeadline = 0L
         private var textCursor: Rect? = null
+        private var ibusCursor: Rect? = null
+        private val activeCursor get() = if (waylandTextFocused) textCursor else ibusCursor
         private var cursorBeforeClick: Rect? = null
         private var clickSerial = 0
         private var editableHitConfirmed = false
@@ -556,9 +539,22 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             textCursor = cursor
         }
 
+        fun onIbusCursor(cursor: Rect) {
+            ibusCursor = cursor
+            if (!waylandTextFocused && SystemClock.uptimeMillis() <= textFocusDeadline) {
+                removeCallbacks(recheckTextFocus)
+                postDelayed(recheckTextFocus, 30)
+            }
+        }
+
+        fun clearIbusCursor() {
+            ibusCursor = null
+        }
+
         private val recheckTextFocus = Runnable {
-            val cursor = textCursor ?: return@Runnable
-            if (!waylandTextFocused || !hasWindowFocus()) return@Runnable
+            val cursor = activeCursor ?: return@Runnable
+            if (!textFocused || !hasWindowFocus() || SystemClock.uptimeMillis() > textFocusDeadline)
+                return@Runnable
             val slop = resources.displayMetrics.density * 18
             val cursorMoved = cursor != cursorBeforeClick
             val nearLine = clickY in (cursor.top - slop)..(cursor.bottom + slop)
@@ -573,7 +569,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             clickX = x
             clickY = y
             removeCallbacks(recheckTextFocus)
-            if (width > 0 && height > 0 && ibus.hit(clickSerial, x / width, y / height)) return
+            if (width > 0 && height > 0) ibus.hit(clickSerial, x / width, y / height)
             postDelayed(recheckTextFocus, 220)
         }
 
@@ -602,7 +598,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             clickSerial++
             editableHitConfirmed = false
             editableHitRetried = false
-            cursorBeforeClick = textCursor
+            cursorBeforeClick = activeCursor
             textFocusDeadline = SystemClock.uptimeMillis() + 750
         }
         private val showKeyboard = Runnable {

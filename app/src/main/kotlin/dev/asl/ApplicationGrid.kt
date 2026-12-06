@@ -1,6 +1,5 @@
 package dev.asl
 
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -19,6 +18,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
+import dev.asl.runtime.decodeApplicationIcon
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
@@ -31,6 +31,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import top.yukonga.miuix.kmp.extra.SuperSwitch
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.Lifecycle
@@ -191,19 +192,25 @@ private fun LaunchArgumentsDialog(application: LinuxApplication, onDismiss: () -
     var value by rememberSaveable(application.id) {
         mutableStateOf(ApplicationLauncher.launchArguments(context, application.id))
     }
+    var sandboxCompatibility by rememberSaveable(application.id) { mutableStateOf<Boolean?>(null) }
     val valid = splitLaunchArguments(value) != null
     Dialog(onDismissRequest = onDismiss) {
         FileDialogPanel("启动参数", Modifier.fillMaxWidth(), actions = {
             Button(onClick = onDismiss) { Text("取消") }
             Button(enabled = valid, onClick = {
                 ApplicationLauncher.saveLaunchArguments(context, application.id, value.trim())
+                sandboxCompatibility?.let {
+                    ApplicationLauncher.saveSandboxCompatibility(context, application.id, it)
+                }
                 onDismiss()
             }) { Text("保存") }
         }) {
-            if ("--no-sandbox" in application.command.drop(1).takeWhile { it != "--" }) {
-                Text("ASL 内置参数  --no-sandbox（关闭浏览器沙箱）",
-                    style = MiuixTheme.textStyles.body2)
-            }
+            SuperSwitch(
+                title = "沙箱兼容",
+                summary = "为此应用关闭 Chromium 沙箱。保存后重新打开应用生效。",
+                checked = sandboxCompatibility ?: ApplicationLauncher.usesSandboxCompatibility(context, application),
+                onCheckedChange = { sandboxCompatibility = it },
+            )
             ShortcutField(application.name, value, { value = it }, singleLine = false)
             Text(
                 if (valid) "用空格分隔参数，含空格的值请加双引号。留空可清除。下次启动生效。"
@@ -358,10 +365,12 @@ private class ApplicationMenuPosition(private val gap: Int) : PopupPositionProvi
 
 @Composable
 internal fun LinuxApplicationIcon(application: LinuxApplication, modifier: Modifier = Modifier) {
-    val bitmap = remember(application.icon) {
-        application.icon?.let { BitmapFactory.decodeFile(it.path)?.asImageBitmap() }
+    val icon = application.icon
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, icon) {
+        value = withContext(Dispatchers.IO) { icon?.let(::decodeApplicationIcon)?.asImageBitmap() }
     }
-    if (bitmap != null) Image(bitmap, contentDescription = null, modifier = modifier)
+    val image = bitmap
+    if (image != null) Image(image, contentDescription = null, modifier = modifier)
     else Icon(MainDestination.APPLICATIONS.icon, contentDescription = null, modifier = modifier,
         tint = MiuixTheme.colorScheme.primary)
 }

@@ -455,3 +455,15 @@ Venus X11 视频短测与 DRI3 恢复（2026-12-06）。正式包在小米平板
 隔离 Xwayland 探针确认 BadAlloc 是 DRI3 线性布局校验拒绝 1×1、单平面、stride=0 的缓冲。Venus vtest 无匹配 DRI3 设备时走已有 PRIME GPU buffer blit，生成带明确行跨度的线性 DMA-BUF，保留 DRI3 确实拒绝时的 CPU 提交。正式 APK 用 stock Xwayland 成功导入 3408×2190 AR24 linear、stride=13824，日志确认 Xwayland GPU 帧经 Wayland 送入 ASL。该路径有 GPU 转写及最终合成，未验证完全零拷贝。补丁 mesa-26.3.1-x11-dri3-linear-blit.patch 应在 x11-dri3-cpu-retry 补丁之后应用。纯 X11 页面的实测 DPR=6，CSS 视口 568×292，存在界面放大，浏览器控件占用的有效视频区域与 Wayland 有差别。本轮保留 DPI 问题待单独处理，清理了测试启动项和会话。
 
 GTK 会话 DPI（2026-12-06）。旧版 GTK3 X11 读取 Xft 240 DPI 后又乘 GDK_DPI_SCALE=2.5，实测有效 600 DPI，Firefox DPR=6。Wayland 从 96 DPI 乘到 240 DPI。会话取消自身的额外乘数，由共用 GTK3 模块设置绝对 DPI，保留 Xft 对其他 X11 客户端的发布。新版平板实测两路 GTK3 均为 240 DPI，Firefox DPR 均为 2.5。纯 X11 Firefox 自由窗口点击菜单、选新标签页成功，Mousepad 文件菜单正常。ASL 自动选中 Venus，纯 X11 线性 DMA-BUF 导入成功，1080p60 短测约 295 帧未掉帧。Wayland 同片能播放，启动阶段出现 11 帧掉帧。本轮不做长跑。
+
+### QQ 摄像头兼容对照（2026-12-06）
+
+- 平板 QQ 音视频设置识别 ASL 的 PulseAudio 麦克风，检测按钮触发 Android AudioRecord。独立 Wayland 窗口已补上摄像头和麦克风的可见性绑定。
+- 在 QQ 启动命令验证 `--enable-features=WebRtcPipeWireCamera` 已传入。重新进入音视频设置并点预览时仍未检测到摄像头，共享 D-Bus 上未观察到 Camera Portal 请求。临时桌面入口改动已还原。
+- PipeWire 发布 `asl_camera` 为 Video/Source。隔离解包 Ubuntu 同版本 `pipewire-v4l2 1.6.2-1ubuntu1.3`，用 FFmpeg 以 V4L2 打开 `/dev/video0`，实读 20 帧 YUY2（640×480 @ 10 fps），另一次 25 帧得到 18 种帧哈希。系统没有真实 `/dev/video0`。兼容库拦截 open/openat，尚需验证依赖扫描 /dev 或 udev 的客户端如何发现设备，再决定是否接入。QQ 预览仍待通过。
+
+- QQ 音视频 SDK 含 /sys/class/video4linux 和 /dev/video%d 枚举路径。隔离探针能在 Ubuntu 内补出 video0 目录项。QQ 同时预载发行版 libpw-v4l2 时，两种预载顺序均在启动阶段退出 139，尚未进入摄像头设置。已恢复桌面入口并确认常规 QQ 进程正常启动。后续应先定位预载符号冲突，再验证按设备路径和采集 FD 限定兼容范围。
+
+- 延迟以 RTLD_LOCAL 加载 libpw-v4l2 的独立探针通过 VIDIOC_QUERYCAP（Android-Camera）。将绑定限定到摄像头 FD 后，FFmpeg 收到 12 帧 YUY2。QQ 对照分别追加仅接管摄像头的库、仅含目录枚举的库、无构造函数和拦截符号的空库，均在进入设置前退出 139。该轮故障早于摄像头打开，不能归因于 V4L2 采集。恢复原会话脚本后，同一正式入口重新启动 QQ，主进程持续存在。兼容探针仅留隔离目录，未集成。
+
+- 将探针合并进已预载的 XCB 兼容库并保持原加载顺序，QQ 能启动并进入音视频设置，规避了追加预载库的退出 139。平板访问 /sys/class/video4linux 返回 EACCES。探针处理该返回值后，独立程序能列出 video0；另用 ASL 文件映射公开该目录，独立程序能读取 video0/name。两轮 QQ 真机预览仍未枚举到摄像头，日志未见探针接获 open("/dev/video0")。正式运行时库与启动脚本已恢复，探针留在平板隔离目录。下一次定位应从 QQ 真正执行枚举的进程和实际设备查询入手。

@@ -1,0 +1,102 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -384,6 +384,8 @@
+ static int64_t g_resize_deadline_ns;
+ static int64_t g_resize_output_deadline_ns;
+ static int g_configured_w, g_configured_h;
++static int g_client_output_w, g_client_output_h;
++static struct wl_event_source *g_output_configure_timer;
+ struct pending_release {
+     struct wl_resource *buffer;
+     struct wl_listener destroy;
+@@ -1967,8 +1969,8 @@
+         *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
+     }
+     const int scale = surface_scale(s);
+-    const int output_w = scale_to_surface(g_output_w, scale);
+-    const int output_h = scale_to_surface(g_output_h, scale);
++    const int output_w = scale_to_surface(g_client_output_w, scale);
++    const int output_h = scale_to_surface(g_client_output_h, scale);
+     int width = dialog ? s->dialog_configure_width : output_w;
+     int height = dialog ? s->dialog_configure_height : output_h;
+     if (g_output_w > 0 && g_output_h > 0 &&
+@@ -2419,7 +2421,8 @@
+ 
+ static void output_send_mode(struct wl_resource *r, int mhz) {
+     wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+-                        g_output_w > 0 ? g_output_w : 1920, g_output_h > 0 ? g_output_h : 1080,
++                        g_client_output_w > 0 ? g_client_output_w : 1920,
++                        g_client_output_h > 0 ? g_client_output_h : 1080,
+                         mhz);
+ }
+ 
+@@ -4660,8 +4663,39 @@
+     g_output_announced_refresh_mhz = mhz;
+ }
+ 
++static int publish_client_output(void *data) {
++    const int w = g_output_w, h = g_output_h;
++    if (w <= 0 || h <= 0 || (w == g_client_output_w && h == g_client_output_h)) return 0;
++    g_client_output_w = w;
++    g_client_output_h = h;
++    output_notify_mode();
++    struct surface *s;
++    wl_list_for_each(s, &g_surfaces, link)
++        if (s->xdg_toplevel && s->toplevel_committed) send_toplevel_configure(s);
++    droiddeck_log("display", "published client output %dx%d", w, h);
++    wl_display_flush_clients(g_display);
++    return 0;
++}
++
++static void update_client_output(void) {
++    /* Freeform transitions can expose a short-lived surface in the opposite
++     * orientation. Present it normally, but retain the last client geometry
++     * unless that orientation persists or Android reports the final size. */
++    if (g_client_output_w > 0 && g_client_output_h > 0 &&
++        (g_client_output_w >= g_client_output_h) != (g_output_w >= g_output_h)) {
++        if (!g_output_configure_timer)
++            g_output_configure_timer = wl_event_loop_add_timer(wl_display_get_event_loop(g_display),
++                                                              publish_client_output, NULL);
++        if (g_output_configure_timer) {
++            wl_event_source_timer_update(g_output_configure_timer, 650);
++            return;
++        }
++    }
++    if (g_output_configure_timer) wl_event_source_timer_update(g_output_configure_timer, 0);
++    publish_client_output(NULL);
++}
++
+ static void output_resized(void) {
+-    struct surface *s;
+     if (g_configured_w != g_output_w || g_configured_h != g_output_h) {
+         if (g_scene_w > 0 && g_scene_h > 0) {
+             const int64_t now = now_ns();
+@@ -4671,9 +4705,7 @@
+         g_configured_w = g_output_w;
+         g_configured_h = g_output_h;
+     }
+-    output_notify_mode();
+-    wl_list_for_each(s, &g_surfaces, link)
+-        if (s->xdg_toplevel && s->toplevel_committed) send_toplevel_configure(s);
++    update_client_output();
+     droiddeck_log("display", "output resized to %dx%d", g_output_w, g_output_h);
+     wl_display_flush_clients(g_display);
+     schedule_render();
+@@ -5065,6 +5097,8 @@
+     wl_list_init(&g_surfaces);
+     wl_list_init(&g_toplevels);
+     wl_list_init(&g_outputs);
++    g_client_output_w = g_output_w;
++    g_client_output_h = g_output_h;
+     wl_list_init(&g_refresh_clients);
+     wl_list_init(&g_constraints);
+     wl_list_init(&g_relative_pointers);
+@@ -5162,6 +5196,7 @@
+         if (g_input_pipe[i] >= 0) close(g_input_pipe[i]);
+         g_input_pipe[i] = -1;
+     }
++    g_output_configure_timer = NULL;
+     wl_display_destroy(display);
+     g_display = NULL;
+     g_render_idle = g_frame_timer = g_fallback_timer = g_stats_timer = g_release_source = NULL;

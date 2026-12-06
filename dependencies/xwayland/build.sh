@@ -9,7 +9,7 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 cp -a "$root/xwayland-24.1.10" "$stage/source"
 
-for patch in 0001-* 0003-* 0004-* 0005-* 0006-* 0007-* 0008-* 0009-* 0010-* 0011-* 0012-*; do
+for patch in 0001-* 0003-* 0004-* 0005-* 0006-* 0007-* 0008-* 0009-* 0010-* 0011-* 0012-* 0013-*; do
     # The globs expand against the dedicated patch directory.
     for file in "$root"/patches/$patch; do
         patch -d "$stage/source" -p1 < "$file"

@@ -1,0 +1,124 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -210,6 +210,8 @@
+     struct sc_window_output *host_output;
+     int host_width, host_height;
+     bool host_presented;
++    bool host_detached;
++    ANativeWindow *host_window;
+     struct wl_resource *resource;
+     struct wl_list link;
+ 
+@@ -325,6 +327,7 @@
+     *retired = (struct retired_host){g_retired_hosts, s->host_output};
+     g_retired_hosts = retired;
+     s->host_output = NULL;
++    s->host_window = NULL;
+     s->host_presented = false;
+ }
+ 
+@@ -3078,7 +3081,7 @@
+ }
+ 
+ static bool independent_root(const struct surface *s) {
+-    return s->xdg_toplevel && !s->parent && !natural_toplevel(s) && s->has_content;
++    return !g_desktop && s->xdg_toplevel && !s->parent && !natural_toplevel(s) && s->has_content;
+ }
+ 
+ static void present_hosts(void) {
+@@ -3091,7 +3094,7 @@
+         if (!independent_root(s)) continue;
+         count++;
+         if (s->toplevel_id == g_primary_id) primary_exists = true;
+-        if (!s->host_output && (!replacement || s->toplevel_id < replacement))
++        if (!s->host_detached && (!replacement || s->toplevel_id < replacement))
+             replacement = s->toplevel_id;
+     }
+     if (!primary_exists) g_primary_id = replacement;
+@@ -3100,6 +3103,7 @@
+     wl_list_for_each(s, &g_toplevels, toplevel_link) {
+         if (!independent_root(s) || s->toplevel_id == g_primary_id) {
+             retire_host(s);
++            s->host_detached = false;
+             continue;
+         }
+         if (ids) ids[written++] = s->toplevel_id;
+@@ -3111,7 +3115,7 @@
+         add_tree(&host_draws, s, 0, 0, 0);
+         int result = sc_window_output_present(s->host_output, host_draws.d, host_draws.n,
+                                               s->host_width, s->host_height);
+-        if (!result) s->host_presented = true;
++        if (!result) s->host_presented = s->host_detached = true;
+         else if (result > 0) schedule_render();
+     }
+     pthread_mutex_lock(&g_hosts_lock);
+@@ -3178,7 +3182,7 @@
+     }
+     if (g_desktop && !g_hide_shell) add_tree(&dl, g_desktop, 0, 0, 0);
+     wl_list_for_each(s, &g_toplevels, toplevel_link) {
+-        if (s->parent || s->host_presented || (g_desktop && !s->placed)) continue;
++        if (s->parent || s->host_detached || (g_desktop && !s->placed)) continue;
+         int sw, sh;
+         surface_size(s, &sw, &sh);
+         if (natural_toplevel(s) || (!g_desktop && (!s->placed || s->centered) && sw < w && sh < h)) {
+@@ -3707,7 +3711,7 @@
+ static struct surface *toplevel_at(double x, double y) {
+     struct surface *s;
+     wl_list_for_each_reverse(s, &g_toplevels, toplevel_link) {
+-        if (s->parent || (g_input_root ? s != g_input_root : s->host_presented)) continue;
++        if (s->parent || (g_input_root ? s != g_input_root : s->host_detached)) continue;
+         int w, h, sx = s->placed ? s->x : 0, sy = s->placed ? s->y : 0;
+         surface_size(s, &w, &h);
+         struct surface *popup = popup_at(s, sx, sy, x, y);
+@@ -4242,6 +4246,16 @@
+ static void pointer_input(double x, double y, int relative, uint32_t button, int pressed) {
+     struct surface *target;
+     struct constraint *k = g_active_constraint;
++    if (g_input_root && k) {
++        struct surface *root = k->surface;
++        while (root->parent) root = root->parent;
++        if (root != g_input_root) k = NULL;
++    }
++    if (g_input_root && g_grab) {
++        struct surface *root = g_grab;
++        while (root->parent) root = root->parent;
++        if (root != g_input_root) g_grab = NULL;
++    }
+     double dx, dy;
+ 
+     if (relative) {
+@@ -4873,11 +4887,18 @@
+ static void configure_host(const struct input_msg *m) {
+     struct surface *s = find_host_root(m->host_id);
+     if (s) {
+-        retire_host(s);
+-        if (m->host_window) s->host_output = sc_window_output_create(m->host_window);
+-        s->host_width = s->host_output ? m->p1 : 0;
+-        s->host_height = s->host_output ? m->p2 : 0;
+-        send_toplevel_configure(s);
++        if (s->host_window != m->host_window) {
++            retire_host(s);
++            if (m->host_window) {
++                s->host_output = sc_window_output_create(m->host_window);
++                if (s->host_output) s->host_window = m->host_window;
++            }
++        }
++        if (s->host_output && (s->host_width != m->p1 || s->host_height != m->p2)) {
++            s->host_width = m->p1;
++            s->host_height = m->p2;
++            send_toplevel_configure(s);
++        }
+         schedule_render();
+     }
+     if (m->host_window) ANativeWindow_release(m->host_window);
+@@ -4917,7 +4938,8 @@
+                 continue;
+             }
+             if (m.type == 0) {
+-                pointer_event((double)m.p2 * g_input_root->host_width / INPUT_SPACE_W,
++                if (m.p1 == 2) pointer_button(BTN_LEFT, 0);
++                else pointer_event((double)m.p2 * g_input_root->host_width / INPUT_SPACE_W,
+                               (double)m.p3 * g_input_root->host_height / INPUT_SPACE_H,
+                               m.p1 == 1 ? 0 : BTN_LEFT, m.p1 == 0);
+                 g_input_root = NULL;

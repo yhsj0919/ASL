@@ -1,0 +1,16 @@
+--- a/hook/exec_probe.c
++++ b/hook/exec_probe.c
+@@ -18,3 +18,13 @@
+         }
+     }
++    /* Android exposes the same guest root through two path spellings. */
++    const char *configured_root = getenv("DDNATV_ROOT");
++    if (path && path[0] == '/' && configured_root && g_ddnatv_root_len) {
++        size_t len = strlen(configured_root);
++        if (len && is_path_prefix(path, configured_root, len) &&
++            !is_path_prefix(path, g_ddnatv_root, g_ddnatv_root_len)) {
++            int n = snprintf(buffer, bufsize, "%s%s", g_ddnatv_root, path + len);
++            if (n >= 0 && (size_t)n < bufsize) return buffer;
++        }
++    }
+     if (!path || path[0] == '\0' || path[0] == '/') return path;

@@ -1,0 +1,90 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -377,6 +377,7 @@
+ 
+ volatile int g_output_w, g_output_h;
+ static int64_t g_resize_deadline_ns;
++static int64_t g_resize_output_deadline_ns;
+ static int g_configured_w, g_configured_h;
+ struct pending_release {
+     struct wl_resource *buffer;
+@@ -2955,7 +2956,15 @@
+     g_hdr_unimported = NULL;
+     wl_list_for_each(s, &g_surfaces, link) s->drawn = 0;
+     scene_size(&w, &h);
+-    vkp_set_resize_fill(!g_desktop && has_resizable_root());
++    const bool resizable_root = has_resizable_root();
++    if (!g_desktop && !resizable_root && g_scene_w > 0 && g_scene_h > 0 &&
++        now_ns() < g_resize_output_deadline_ns && !vkp_resize_ready(g_configured_w, g_configured_h)) {
++        /* Keep fixed windows in the last scene geometry while the producer
++         * catches up, so they are not fitted into the old extent a second time. */
++        w = g_scene_w;
++        h = g_scene_h;
++    }
++    vkp_set_resize_fill(!g_desktop && resizable_root);
+     if (w != g_scene_w || h != g_scene_h) {
+         if (g_desktop) droiddeck_log("desktop", "size %dx%d", w, h);
+         else droiddeck_log("desktop", "no desktop: showing %dx%d (largest window)", w, h);
+@@ -3182,6 +3191,13 @@
+     }
+     free(dl.d);
+     wl_display_flush_clients(g_display);
++    /* Android's producer can report the previous extent until a buffer is
++     * presented. Finish the resize even when the client stays idle afterwards. */
++    if (g_resize_output_deadline_ns > now_ns()) {
++        const int ready = vkp_resize_ready(g_configured_w, g_configured_h);
++        if (ready == 1) g_resize_output_deadline_ns = 0;
++        else if (vkp_has_window()) schedule_render();
++    }
+     if (rendered && copy) g_perf.copy_scenes++;
+     g_perf.scenes++;
+     const int64_t scene_ns = now_ns() - t_scene;
+@@ -4548,8 +4564,11 @@
+ static void output_resized(void) {
+     struct surface *s;
+     if (g_configured_w != g_output_w || g_configured_h != g_output_h) {
+-        if (g_scene_w > 0 && g_scene_h > 0)
+-            g_resize_deadline_ns = now_ns() + 50000000LL;
++        if (g_scene_w > 0 && g_scene_h > 0) {
++            const int64_t now = now_ns();
++            g_resize_deadline_ns = now + 50000000LL;
++            g_resize_output_deadline_ns = now + 250000000LL;
++        }
+         g_configured_w = g_output_w;
+         g_configured_h = g_output_h;
+     }
+diff --git a/waylandcomp/src/vk_present.c b/waylandcomp/src/vk_present.c
+--- a/waylandcomp/src/vk_present.c
++++ b/waylandcomp/src/vk_present.c
+@@ -2079,8 +2079,7 @@
+ 
+ int vkp_resize_ready(int width, int height) {
+     vkp_apply_window_request();
+-    if (!g_window || ANativeWindow_getWidth(g_window) != width ||
+-        ANativeWindow_getHeight(g_window) != height) return 0;
++    if (!g_window) return 0;
+     if (!g_swapchain) return 1;
+     if (g_extent.width == (uint32_t)width && g_extent.height == (uint32_t)height) return 1;
+ 
+@@ -2088,11 +2087,17 @@
+     VkSurfaceCapabilitiesKHR caps;
+     if (g_vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(g_pd, g_surface, &caps) != VK_SUCCESS)
+         return 0;
+-    if (caps.currentExtent.width != UINT32_MAX &&
+-        (caps.currentExtent.width != (uint32_t)width || caps.currentExtent.height != (uint32_t)height))
++    if (caps.currentExtent.width == UINT32_MAX) {
++        if (ANativeWindow_getWidth(g_window) != width || ANativeWindow_getHeight(g_window) != height)
++            return 0;
++    } else if (caps.currentExtent.width != (uint32_t)width ||
++               caps.currentExtent.height != (uint32_t)height) {
+         return 0;
++    }
++    droiddeck_log("gpu", "layout resize: rebuilding swapchain %ux%u -> %dx%d",
++                  g_extent.width, g_extent.height, width, height);
+     destroy_swapchain();
+-    return 1;
++    return 2; /* recreate on the next frame */
+ }
+ 
+ int vkp_base_black(int scene_w, int scene_h) {

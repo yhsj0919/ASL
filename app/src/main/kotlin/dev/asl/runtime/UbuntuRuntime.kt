@@ -364,7 +364,7 @@ class UbuntuRuntime(private val context: Context) {
         val dark = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
             Configuration.UI_MODE_NIGHT_YES
         installWindowStyle(gtk, linuxWindowChromeColor(dark))
-        for (name in listOf("libasl-gettext.so", "libasl-xcb-shm.so", "libasl-net-if.so", "open-target.py", "gpu-probe.py")) {
+        for (name in listOf("libasl-gettext.so", "libasl-xcb-shm.so", "libasl-net-if.so", "libasl-hostname.so", "libasl-sysv-sem.so", "open-target.py", "gpu-probe.py")) {
             installX11Asset(name, File(component, name))
         }
         installX11Asset("x11-session", File(component, "session"))
@@ -414,6 +414,12 @@ class UbuntuRuntime(private val context: Context) {
                     it.environment()["DDNATV_REAL_IDENTITY"] = "1"
                     it.environment()["LD_PRELOAD"] = graphicalHook.path
                     it.environment()["LOGNAME"] = "asl"
+                    val hostname = android.os.Build.MODEL
+                        .replace(Regex("[^A-Za-z0-9-]+"), "-").trim('-').take(63).trimEnd('-')
+                    if (hostname.isNotEmpty()) {
+                        it.environment()["ASL_GUEST_HOSTNAME"] = hostname
+                        it.environment()["HOSTNAME"] = hostname
+                    }
                     it.environment()["ASL_GPU_PROBE"] = "/opt/asl-x11/gpu-probe.py"
                     it.environment()["ASL_OPEN_SOCKET"] = openSocket
                     it.environment()["ASL_IBUS_SOCKET"] = ibusSocket

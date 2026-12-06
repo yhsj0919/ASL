@@ -28,6 +28,14 @@ clang --target=aarch64-linux-gnu -fPIC -O2 -shared -nostdlib -fuse-ld=lld \
 
 2026-12-01 小米平板用 GDK_BACKEND=x11 启动 Mousepad，点击编辑区自动显示小米输入法，正文两行均写入中文。「另存为」中文文件名输入和退格通过，未保存文件。自由窗口调整至 2040×1470 后，用临时长文档确认触控从第 1 行滚到第 34 行附近，注入两个触点轻点后在触点附近显示右键菜单。测试后恢复设备原显示模式。
 
+### X11 软键盘与 AT-SPI 命中验收（2026-12-06）
+
+- QQ 登录页启动时密码框已建立 IBus 输入连接。再次点击同一个输入框没有新焦点事件，ASL 需要通过 AT-SPI 命中确认触点落在可编辑控件上。
+- 空白处误弹来自 AT-SPI 返回的深层输入框跳过了网页文档节点。原生窗口边界使用逻辑像素，网页控件边界使用设备像素，直接使用原坐标会误命中。通用修复在 `x11-ibus.py` 中逐层检查直接子节点，在网页文档边界换算坐标，并确认触点落在实际可编辑控件范围内。
+- 在小米平板上撤掉启动参数后，已确认图形会话总线的 `org.a11y.Status.IsEnabled` 为 true，另测 `ScreenReaderEnabled`，两种设置下 QQ 密码框均未触发键盘。实验设置已撤回。保留平板现有的 QQ 启动参数 `--force-renderer-accessibility`，通过 ASL 通用启动参数配置生效。
+- 覆盖安装后从 QQ 正式图标打开，点密码框能弹键盘，收起后点空白处不误弹。Firefox 地址栏和 Mousepad 编辑区均能弹键盘。全程未输入密码或登录。
+- 首次初始化和 APK 覆盖更新共用部署路径。每次创建独立 Linux 图形会话时，`UbuntuRuntime.openX11` 都会把当前 APK 内的 `assets/runtime/x11-ibus.py` 原子写入该会话目录，再启动输入桥。已有环境在重新打开窗口后加载新脚本。
+
 图形会话使用 libddnatv-graphical.so，通过 nativeguest-ordinary-user.patch 从上述基线构建。DDNATV_REAL_IDENTITY=1 使用 Android 分配的非零 UID/GID，停止对应用文件、进程和 Unix 套接字凭据的 root 转译。ASL 在 Ubuntu passwd/group 注册对应的 asl 账户。APT 和运行时安装继续使用原 hook。普通用户模式与 Android 应用本身的权限边界一致。
 
 ### MediaCodec 协议
@@ -55,3 +63,17 @@ Guest 端在 Ubuntu ARM64 的 `codec/` 用 `make` 构建 VA 驱动。
 APK 同时打包两端产物，更新 VDEC 协议时一起构建。
 
 图形会话预加载的 libasl-net-if.so 源码为 network-interfaces.c。系统 if_nameindex 与 getifaddrs 遇到 Android 的访问拒绝时，通过 SIOCGIFCONF 和接口查询 ioctl 枚举可见的 IPv4 接口、索引、地址和标志。正常 netlink 结果优先，受限回退不推测 IPv6 地址。ARM64 构建命令为 cc -shared -fPIC -Wall -Wextra -Wl,-z,max-page-size=16384 network-interfaces.c -o libasl-net-if.so -ldl。
+
+## SysV IPC experiment
+
+The tablet trace showed that ftok used an unmapped /tmp path. Calling public stat fixed key lookup. The next call, semget, triggered Android seccomp. sysv-sem-experiment.c uses guest-private files and does not invoke the blocked syscalls. Build with cc -shared -fPIC -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 sysv-sem-experiment.c -o libasl-sysv-sem.so.
+
+A tablet probe passed cross-process wait and release, IPC_NOWAIT, and SEM_UNDO after child exit. The WPS login panel still did not finish loading. The follow-up instrumented run confirmed successful SysV semaphore operations followed by matching Mojo bind/connect pairs and a CEF request for https://account.wps.cn/wps365pluslogin. The Android debug APK now stages libasl-sysv-sem.so and loads it through the shared graphical application launcher. It implements only a subset of semctl and does not implement semtimedop. The official WPS launcher initially stalled while the client repeatedly received ECONNREFUSED on a stale guest Unix control socket from earlier tests. With the obsolete socket removed after verifying that it had no listener, a cold launch through the original WPS icon rendered the WPS 365 sign-in form. All ten TCP ports 4700–4709 still refused connections while the form was visible. Firefox also rendered the same sign-in entry on the tablet. No credentials were entered and no automatic socket cleanup was added.
+
+Graphical applications now get one private TMPDIR per session, shared by relaunches and child processes. The session removes it only when empty. Existing shared socket paths and non-empty temporary directories are left intact. Tablet verification with the WPS dock entry rendered the sign-in form with TMPDIR /tmp/asl.l5XovL, then rendered it again from a new TMPDIR /tmp/asl.CCDCnn after SIGKILL of the WPS client and browser host. Two follow-up tablet cycles used the ASL Close application action after dismissing the login dialog. The WPS main process, cloud helper and CEF host exited within the 3–4 second check window in both cycles. The original WPS launcher rendered the sign-in form after each cold start. Closing the login dialog alone kept the application alive.
+
+The graphical hook applies nativeguest-exec-root-alias.patch after nativeguest-ordinary-user.patch. Executables passed via the configured Android root alias are normalized to the kernel root spelling before exec/spawn classification. On the tablet the original WeChat launcher reached WeChatAppEx execution and no longer emitted the old execvp ENOENT. The launched helper subsequently terminated with SIGTRAP, which remains under investigation.
+
+An isolated, user-selected executable test injected one argument at execvp for an exact child path. The original WeChat icon was then tested using a temporary user desktop-entry override. WeChatAppEx received --no-sandbox and remained alive along with its renderer subprocesses. This was a device QA override, not a shared runtime default. The login screen was reached, and in-chat menu geometry and input were not validated because the account was left signed out.
+
+WeChat login Wayland readback: the client declares geometry 700x950 with buffer scale 1. A sampled wl_shm buffer had visible content in the upper-left 280x380 and alpha zero in the sampled right and bottom regions. A touch in the transparent right area was delivered as a Wayland pointer click at approximately (565,256). Disabling Qt high-DPI scaling in the isolated comparison centered a 280x380 card but did not deliver the desired size. No global crop or scaling rule was deployed.

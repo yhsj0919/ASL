@@ -2,7 +2,7 @@
 
 独立的 Linux ARM64 构建项目。xwayland-24.1.10 保存本地源码和原发布包的 COPYING，source.sha256 记录提取用发布包的 SHA-256。补丁来自相邻的 ASL-Native 验证项目。
 
-在安装了 Meson、Ninja、C 编译器和 Xwayland 构建依赖的 Linux ARM64 环境执行 `bash build.sh`。它在独立临时目录顺序应用 0001、0003、0004、0005、0006、0007、0008、0009、0010、0011、0012，保留源码基线。0002 为历史对照。产物为 build/Xwayland 和 build/redirect，也可传入自定义输出目录。Windows 下通过 Linux 构建环境执行脚本。
+在安装了 Meson、Ninja、C 编译器和 Xwayland 构建依赖的 Linux ARM64 环境执行 `bash build.sh`。它在独立临时目录顺序应用 0001、0003、0004、0005、0006、0007、0008、0009、0010、0011、0012、0013，保留源码基线。0002 为历史对照。产物为 build/Xwayland 和 build/redirect，也可传入自定义输出目录。Windows 下通过 Linux 构建环境执行脚本。
 
 安装到 Linux 运行时的 /opt/asl-x11/ 后，由 ASL 的独立窗口会话启动。当前启动脚本参考 E:/ASL-Native/tools/linuxfs/overlay/usr/local/bin/droiddeck-asl-x11-session。
 
@@ -33,3 +33,5 @@ prebuilt/arm64/opt/asl-x11 取自 ASL-Native 平板验证运行时。Xwayland 24
 0011 按 X11 的 _MOTIF_WM_HINTS 和 _GTK_FRAME_EXTENTS，在窗口建立时把系统装饰需求传给 ASL 合成器。自绘、对话框和 override-redirect 浮层维持原行为。
 
 补丁 0012 读取 ICCCM 的 WM_NORMAL_HINTS。明确声明相同最小和最大尺寸的 X11 顶层窗口复用既有启动对话框路径，保留客户窗口尺寸。小米平板通过正式 APK 验证：带 KDE override 和 NORMAL 类型的 640×420 探针窗口保留原始尺寸，通过 Android 的关闭应用入口收到 WM_DELETE_WINDOW。微信登录后的各个弹窗待验证。
+
+补丁 0013 由独立窗口启动脚本启用。已铺满输出的 X11 顶层窗口收到客户端缩小请求时保留当前尺寸，合成器发起的尺寸变更照常处理。小米平板用 WPS 自绘还原按钮验证：修复前从 3408×2190 缩为 3308×2090，修复后保持 3408×2190。

@@ -1,0 +1,111 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -311,6 +311,7 @@
+ static struct surface *g_input_root;
+ static pthread_mutex_t g_hosts_lock = PTHREAD_MUTEX_INITIALIZER;
+ static uint32_t *g_host_ids;
++static char **g_host_titles;
+ static size_t g_host_count;
+ 
+ struct retired_host {
+@@ -342,6 +343,27 @@
+         *link = retired->next;
+         free(retired);
+     }
++}
++
++static void clear_host_snapshot(void) {
++    for (size_t i = 0; i < g_host_count; i++) free(g_host_titles[i]);
++    free(g_host_titles);
++    free(g_host_ids);
++    g_host_titles = NULL;
++    g_host_ids = NULL;
++    g_host_count = 0;
++}
++
++char *droiddeck_wayland_host_title(uint32_t id) {
++    char *title = NULL;
++    pthread_mutex_lock(&g_hosts_lock);
++    for (size_t i = 0; i < g_host_count; i++) {
++        if (g_host_ids[i] != id) continue;
++        if (g_host_titles[i]) title = strdup(g_host_titles[i]);
++        break;
++    }
++    pthread_mutex_unlock(&g_hosts_lock);
++    return title;
+ }
+ 
+ uint32_t *droiddeck_wayland_host_ids(size_t *count) {
+@@ -3099,6 +3121,7 @@
+     }
+     if (!primary_exists) g_primary_id = replacement;
+     uint32_t *ids = count ? malloc(count * sizeof(*ids)) : NULL;
++    char **titles = count ? calloc(count, sizeof(*titles)) : NULL;
+     size_t written = 0;
+     wl_list_for_each(s, &g_toplevels, toplevel_link) {
+         if (!independent_root(s) || s->toplevel_id == g_primary_id) {
+@@ -3106,7 +3129,10 @@
+             s->host_detached = false;
+             continue;
+         }
+-        if (ids) ids[written++] = s->toplevel_id;
++        if (ids && titles) {
++            ids[written] = s->toplevel_id;
++            titles[written++] = s->title ? strdup(s->title) : NULL;
++        }
+         if (!s->host_output) continue;
+         struct draw_list host_draws = {0};
+         s->x = s->y = 0;
+@@ -3119,8 +3145,9 @@
+         else if (result > 0) schedule_render();
+     }
+     pthread_mutex_lock(&g_hosts_lock);
+-    free(g_host_ids);
++    clear_host_snapshot();
+     g_host_ids = ids;
++    g_host_titles = titles;
+     g_host_count = written;
+     pthread_mutex_unlock(&g_hosts_lock);
+ }
+@@ -5381,9 +5408,7 @@
+     wl_list_for_each(host_surface, &g_surfaces, link) retire_host(host_surface);
+     collect_hosts();
+     pthread_mutex_lock(&g_hosts_lock);
+-    free(g_host_ids);
+-    g_host_ids = NULL;
+-    g_host_count = 0;
++    clear_host_snapshot();
+     pthread_mutex_unlock(&g_hosts_lock);
+     wl_display_destroy_clients(display);
+     stream_forget_all();
+diff --git a/waylandcomp/src/waylandcomp_jni.c b/waylandcomp/src/waylandcomp_jni.c
+--- a/waylandcomp/src/waylandcomp_jni.c
++++ b/waylandcomp/src/waylandcomp_jni.c
+@@ -32,6 +32,7 @@
+ extern void droiddeck_wayland_close_focused_toplevel(void);
+ extern bool droiddeck_wayland_close_toplevel(uint32_t id);
+ extern uint32_t *droiddeck_wayland_host_ids(size_t *count);
++extern char *droiddeck_wayland_host_title(uint32_t id);
+ extern void droiddeck_wayland_host_window(uint32_t id, ANativeWindow *window, int width, int height);
+ extern void droiddeck_wayland_host_input(uint32_t id, int type, int a, int b, int c);
+ extern bool droiddeck_wayland_request_stop(void);
+@@ -409,6 +410,18 @@
+     droiddeck_wayland_close_focused_toplevel();
+ }
+ 
++JNIEXPORT jbyteArray JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostTitle(JNIEnv *env, jclass clazz, jlong id) {
++    (void)clazz;
++    char *title = droiddeck_wayland_host_title((uint32_t)id);
++    if (!title) return NULL;
++    jsize length = (jsize)strlen(title);
++    jbyteArray result = (*env)->NewByteArray(env, length);
++    if (result) (*env)->SetByteArrayRegion(env, result, 0, length, (const jbyte *)title);
++    free(title);
++    return result;
++}
++
+ JNIEXPORT jlongArray JNICALL
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostIds(JNIEnv *env, jclass clazz) {
+     (void)clazz;

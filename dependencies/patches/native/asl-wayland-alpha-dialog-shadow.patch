@@ -1,0 +1,23 @@
+diff --git a/waylandcomp/src/blend_pass.c b/waylandcomp/src/blend_pass.c
+--- a/waylandcomp/src/blend_pass.c
++++ b/waylandcomp/src/blend_pass.c
+@@ -279,7 +279,7 @@
+     const int dialog = (style & VKP_BLEND_DIALOG) != 0;
+     const int client_alpha = (style & VKP_BLEND_ALPHA) != 0;
+     const int floating = (style & (VKP_BLEND_MENU | VKP_BLEND_DIALOG)) != 0;
+-    const int cast_shadow = floating && (!client_alpha || !dialog);
++    const int cast_shadow = floating;
+     const float radius = dialog ? 16.0f : 12.0f;
+     const float blur = dialog ? 13.0f : 9.0f;
+     const int margin = cast_shadow ? (int)(blur * 3.5f) : 0;
+@@ -321,7 +321,9 @@
+         shadow.dst[2] = 2.0f * x1 / dst_w - 1.0f;
+         shadow.dst[3] = 2.0f * y1 / dst_h - 1.0f;
+         shadow.effects[0] = radius;
+-        shadow.effects[2] = dialog ? 0.22f : 0.16f;
++        // The shader suppresses the shadow where the client already supplies
++        // transparent padding or edges. Keep alpha dialogs slightly softer.
++        shadow.effects[2] = dialog && !client_alpha ? 0.22f : 0.16f;
+         shadow.effects[3] = client_alpha;
+         g_vk.CmdPushConstants(cmd, g_pl, stages, 0, sizeof(shadow), &shadow);
+         g_vk.CmdDraw(cmd, 4, 1, 0, 0);

@@ -10,6 +10,7 @@ public final class WaylandCompositor {
     public static native void nativeStartWithSurface(Surface surface, String runtime, String driver, String library, String nativeLibDir, boolean fallback);
     public static native void nativeSetSurface(Surface surface);
     public static native void nativeResizeOutput(int width, int height);
+    public static native void nativeSetSessionDpi(int dpi);
     public static native void nativeSetOutputRefreshRate(float hz);
     public static native void nativeSetRenderOnCommit(boolean enabled);
     public static native void nativeSetZeroCopy(boolean enabled);
@@ -19,6 +20,13 @@ public final class WaylandCompositor {
     public static native void nativeSendSceneInput(int type, int first, int second);
     public static native void nativeSendKey(int key, int pressed);
     public static native void nativeCloseFocusedToplevel();
+
+    public static native long[] nativeHostIds();
+    public static native boolean nativeHostNeedsControls(long id);
+    public static native byte[] nativeHostTitle(long id);
+    public static native void nativeHostWindow(long id, Surface surface, int width, int height);
+    public static native void nativeHostInput(long id, int type, int a, int b, int c);
+    public static native boolean nativeCloseToplevel(long id);
 
     public static native boolean nativeRequestStop();
 

@@ -1,0 +1,85 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -209,6 +209,8 @@
+     uint32_t toplevel_id;
+     struct sc_window_output *host_output;
+     int host_width, host_height;
++    double host_draw_scale;
++    int host_draw_x, host_draw_y;
+     bool host_presented;
+     bool host_detached;
+     ANativeWindow *host_window;
+@@ -3139,10 +3141,39 @@
+         s->placed = 1;
+         place_dialogs(s);
+         add_tree(&host_draws, s, 0, 0, 0);
++        int content_w, content_h;
++        surface_size(s, &content_w, &content_h);
++        double fit = 1.0;
++        int x = 0, y = 0;
++        /* A portrait surface can retain its own geometry in a landscape host.
++         * Position the complete surface tree in that geometry, including popups. */
++        if (!s->fullscreen && content_w > 0 && content_h > content_w &&
++            s->host_width > s->host_height) {
++            fit = fmin(1.0, fmin((double)s->host_width / content_w,
++                                 (double)s->host_height / content_h));
++            x = (s->host_width - (int)lround(content_w * fit)) / 2;
++            y = (s->host_height - (int)lround(content_h * fit)) / 2;
++            for (int i = 0; i < host_draws.n; i++) {
++                struct vkp_draw *d = &host_draws.d[i];
++                const int right = (int)lround((d->dx + d->dw) * fit);
++                const int bottom = (int)lround((d->dy + d->dh) * fit);
++                const int left = (int)lround(d->dx * fit);
++                const int top = (int)lround(d->dy * fit);
++                d->dx = x + left;
++                d->dy = y + top;
++                d->dw = right - left;
++                d->dh = bottom - top;
++            }
++        }
+         int result = sc_window_output_present(s->host_output, host_draws.d, host_draws.n,
+                                               s->host_width, s->host_height);
+         free(host_draws.d);
+-        if (!result) s->host_presented = s->host_detached = true;
++        if (!result) {
++            s->host_draw_scale = fit;
++            s->host_draw_x = x;
++            s->host_draw_y = y;
++            s->host_presented = s->host_detached = true;
++        }
+         else if (result > 0) schedule_render();
+     }
+     pthread_mutex_lock(&g_hosts_lock);
+@@ -4972,9 +5003,14 @@
+             }
+             if (m.type == 0) {
+                 if (m.p1 == 2) pointer_button(BTN_LEFT, 0);
+-                else pointer_event((double)m.p2 * g_input_root->host_width / INPUT_SPACE_W,
+-                              (double)m.p3 * g_input_root->host_height / INPUT_SPACE_H,
+-                              m.p1 == 1 ? 0 : BTN_LEFT, m.p1 == 0);
++                else {
++                    const struct surface *root = g_input_root;
++                    double x = (double)m.p2 * root->host_width / INPUT_SPACE_W;
++                    double y = (double)m.p3 * root->host_height / INPUT_SPACE_H;
++                    x = (x - root->host_draw_x) / root->host_draw_scale;
++                    y = (y - root->host_draw_y) / root->host_draw_scale;
++                    pointer_event(x, y, m.p1 == 1 ? 0 : BTN_LEFT, m.p1 == 0);
++                }
+                 g_input_root = NULL;
+                 continue;
+             }
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -3105,7 +3105,9 @@
+ }
+ 
+ static bool independent_root(const struct surface *s) {
+-    return !g_desktop && s->xdg_toplevel && !s->parent && !natural_toplevel(s) && s->has_content;
++    if (g_desktop || !s->xdg_toplevel || s->parent || !s->has_content || s->startup_dialog)
++        return false;
++    return !natural_toplevel(s) || s->min_height > s->min_width;
+ }
+ 
+ static void present_hosts(void) {

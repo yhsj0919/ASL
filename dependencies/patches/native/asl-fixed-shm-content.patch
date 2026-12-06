@@ -1,0 +1,192 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+index 139c398..a093d23 100644
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -227,6 +227,7 @@ struct surface {
+     const void *last_dmabuf;
+     int buf_w, buf_h, has_content;
+     int buf_alpha;
++    int fixed_content_w, fixed_content_h;
+     int opaque[4], pending_opaque[4], pending_opaque_set;
+     struct damage_list damage_buf, pending_damage_buf, damage_local, pending_damage_local;
+     int src_set, dst_set;
+@@ -760,6 +761,50 @@ static void surface_size(const struct surface *s, int *w, int *h) {
+     else { *w = s->buf_w; *h = s->buf_h; }
+ }
+ 
++/* Only recover fixed standalone SHM windows with proportionate transparent
++ * padding. The declared window size stays in session pixels. */
++static int fixed_shm_candidate(const struct surface *s) {
++    return !g_desktop && s->role == ROLE_TOPLEVEL && !s->parent && !s->fullscreen &&
++           !s->src_set && !s->dst_set && wl_list_empty(&s->children) &&
++           s->max_width > 0 && s->max_height > 0 &&
++           s->min_width == s->max_width && s->min_height == s->max_height;
++}
++
++static int fixed_content_rect(const struct surface *s, int *w, int *h) {
++    if (!s->has_content || !s->fixed_content_w || !s->buf_alpha || !fixed_shm_candidate(s))
++        return 0;
++    *w = s->buf_w;
++    *h = s->buf_h;
++    if (g_output_w > 0 && *w > g_output_w) {
++        *h = (int)((int64_t)*h * g_output_w / *w);
++        *w = g_output_w;
++    }
++    if (g_output_h > 0 && *h > g_output_h) {
++        *w = (int)((int64_t)*w * g_output_h / *h);
++        *h = g_output_h;
++    }
++    return *w > 0 && *h > 0;
++}
++
++static void scan_fixed_content(struct surface *s, const uint8_t *data, int stride, int w, int h) {
++    int right = 0, bottom = 0, left = w, top = h;
++    for (int y = 0; y < h; y++) {
++        const uint8_t *row = data + (size_t)y * stride;
++        for (int x = 0; x < w; x++) {
++            if (!row[(size_t)x * 4 + 3]) continue;
++            if (x < left) left = x;
++            if (x + 1 > right) right = x + 1;
++            if (y < top) top = y;
++            bottom = y + 1;
++        }
++    }
++    if (left || top || right < 32 || bottom < 32 || right > w / 2 || bottom > h / 2)
++        return;
++    if (llabs((int64_t)right * h - (int64_t)bottom * w) > w + h) return;
++    s->fixed_content_w = right;
++    s->fixed_content_h = bottom;
++}
++
+ static void describe(const struct surface *s, char *out, size_t size) {
+     const struct surface *w = s;
+     while (w->parent) w = w->parent;
+@@ -951,7 +996,12 @@ static void take_shm(struct surface *s, struct wl_shm_buffer *shm, struct wl_res
+     if (!s->shm_img) s->shm_img = vkp_image_create_shm(w, h);
+     if (s->shm_img) {
+         wl_shm_buffer_begin_access(shm);
+-        vkp_image_upload_shm(s->shm_img, wl_shm_buffer_get_data(shm), stride);
++        const uint8_t *pixels = wl_shm_buffer_get_data(shm);
++        s->fixed_content_w = s->fixed_content_h = 0;
++        if (fixed_shm_candidate(s) && w == s->max_width && h == s->max_height &&
++            (int64_t)w * h <= 4000000 && wl_shm_buffer_get_format(shm) == WL_SHM_FORMAT_ARGB8888)
++            scan_fixed_content(s, pixels, stride, w, h);
++        vkp_image_upload_shm(s->shm_img, pixels, stride);
+         wl_shm_buffer_end_access(shm);
+     }
+     send_buffer_release(buffer);
+@@ -1009,6 +1059,7 @@ static void take_pixel(struct surface *s, const uint8_t bgra[4], struct wl_resou
+ }
+ 
+ static void take_dmabuf(struct surface *s, struct dmabuf_buffer *b, struct wl_resource *buffer) {
++    s->fixed_content_w = s->fixed_content_h = 0;
+     const int repeat = s->dmabuf == buffer && s->dmabuf_buf == b;
+     if (!repeat) {
+         if (!s->dmabuf && s->last_dmabuf == buffer) g_pace.reattaches++;
+@@ -2391,6 +2442,10 @@ static void add_surface(struct draw_list *dl, struct surface *s, int ox, int oy)
+     }
+     if (s->src_set) { sx = s->src[0]; sy = s->src[1]; sw = s->src[2]; sh = s->src[3]; }
+     surface_size(s, &dw, &dh);
++    if (fixed_content_rect(s, &dw, &dh)) {
++        sw = s->fixed_content_w;
++        sh = s->fixed_content_h;
++    }
+     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+     if (dl->n == dl->cap) {
+         int cap = dl->cap ? dl->cap * 2 : 32;
+@@ -2912,6 +2967,7 @@ static void render_scene(void) {
+         if (s->parent || (g_desktop && !s->placed)) continue;
+         int sw, sh;
+         surface_size(s, &sw, &sh);
++        fixed_content_rect(s, &sw, &sh);
+         if (natural_toplevel(s) || (!g_desktop && (!s->placed || s->centered) && sw < w && sh < h)) {
+             s->x = w > sw ? (w - sw) / 2 : 0;
+             s->y = h > sh ? (h - sh) / 2 : 0;
+@@ -3433,6 +3489,7 @@ static struct surface *toplevel_at(double x, double y) {
+         if (s->parent) continue;
+         int w, h, sx = s->placed ? s->x : 0, sy = s->placed ? s->y : 0;
+         surface_size(s, &w, &h);
++        fixed_content_rect(s, &w, &h);
+         struct surface *popup = popup_at(s, sx, sy, x, y);
+         if (popup) return popup;
+         if (x >= sx && y >= sy && x < sx + w && y < sy + h) return s;
+@@ -3454,6 +3511,20 @@ static void surface_scene_origin(const struct surface *s, int *x, int *y) {
+     }
+ }
+ 
++static void surface_input_position(const struct surface *s, double x, double y,
++                                   wl_fixed_t *fx, wl_fixed_t *fy) {
++    int tx, ty, w, h;
++    surface_scene_origin(s, &tx, &ty);
++    x -= tx;
++    y -= ty;
++    if (fixed_content_rect(s, &w, &h)) {
++        x *= (double)s->buf_w / w;
++        y *= (double)s->buf_h / h;
++    }
++    *fx = wl_fixed_from_double(x);
++    *fy = wl_fixed_from_double(y);
++}
++
+ static void pointer_focus(struct wl_resource *target, wl_fixed_t fx, wl_fixed_t fy) {
+     struct wl_client *client = wl_resource_get_client(target);
+     for (int i = 0; i < g_nptrs; i++) {
+@@ -3996,9 +4067,8 @@ static void pointer_input(double x, double y, int relative, uint32_t button, int
+     struct wl_client *client = wl_resource_get_client(target->resource);
+     struct seat_pointer *sp;
+     if (!pointer_for(client)) return;
+-    int tx, ty;
+-    surface_scene_origin(target, &tx, &ty);
+-    wl_fixed_t fx = wl_fixed_from_double(g_ptr_x - tx), fy = wl_fixed_from_double(g_ptr_y - ty);
++    wl_fixed_t fx, fy;
++    surface_input_position(target, g_ptr_x, g_ptr_y, &fx, &fy);
+     uint32_t t = now_ms();
+ 
+     pointer_focus(target->resource, fx, fy);
+@@ -4141,6 +4211,8 @@ static struct surface *touch_target_at(double x, double y) {
+     struct surface *target = toplevel_at(x, y);
+     if (target) return target;
+     if (g_desktop) return g_desktop;
++    int w, h;
++    if (g_key_target && fixed_content_rect(g_key_target, &w, &h)) return NULL;
+     return g_grab ? g_grab : g_key_target;
+ }
+ 
+@@ -4234,9 +4306,8 @@ static void touch_down(int id, double x, double y) {
+         wl_display_flush_clients(g_display);
+         return;
+     }
+-    int tx, ty;
+-    surface_scene_origin(target, &tx, &ty);
+-    wl_fixed_t fx = wl_fixed_from_double(x - tx), fy = wl_fixed_from_double(y - ty);
++    wl_fixed_t fx, fy;
++    surface_input_position(target, x, y, &fx, &fy);
+     int sent = 0;
+     for_each_touch_of(client, st) {
+         st->focus = target->resource;
+@@ -4260,9 +4331,8 @@ static void touch_motion(int id, double x, double y) {
+         return;
+     }
+     struct wl_client *client = wl_resource_get_client(target->resource);
+-    int tx, ty;
+-    surface_scene_origin(target, &tx, &ty);
+-    wl_fixed_t fx = wl_fixed_from_double(x - tx), fy = wl_fixed_from_double(y - ty);
++    wl_fixed_t fx, fy;
++    surface_input_position(target, x, y, &fx, &fy);
+     struct seat_touch *st;
+     for_each_touch_of(client, st)
+         if (st->focus == target->resource)
+@@ -4376,10 +4446,10 @@ static void axis_event(int vertical120, int horizontal120, int finger) {
+     struct wl_client *client = wl_resource_get_client(target->resource);
+     struct seat_pointer *sp;
+     if (!pointer_for(client)) return;
+-    int tx, ty;
+-    surface_scene_origin(target, &tx, &ty);
++    wl_fixed_t fx, fy;
++    surface_input_position(target, g_ptr_x, g_ptr_y, &fx, &fy);
+     uint32_t t = now_ms();
+-    pointer_focus(target->resource, wl_fixed_from_double(g_ptr_x - tx), wl_fixed_from_double(g_ptr_y - ty));
++    pointer_focus(target->resource, fx, fy);
+     for_each_pointer_of(client, sp) {
+         int version = wl_resource_get_version(sp->ptr);
+         if (!finger) {

@@ -1,0 +1,52 @@
+--- a/compositor.c
++++ b/compositor.c
+@@ -2666,7 +2666,10 @@
+     }
+     int logical_w, logical_h;
+     surface_logical_size(s, &logical_w, &logical_h);
+-    int blend = surface_translucent(s, logical_w, logical_h) ? VKP_BLEND_ALPHA : 0;
++    const int popup = s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "xdg_popup");
++    const int floating = (s->parent || natural_toplevel(s)) && (s->role == ROLE_TOPLEVEL || popup);
++    int blend = (((floating || s->parent) && s->buf_alpha) || surface_translucent(s, logical_w, logical_h))
++        ? VKP_BLEND_ALPHA : 0;
+     if (s->parent || natural_toplevel(s)) {
+         if (s->role == ROLE_TOPLEVEL) blend |= VKP_BLEND_DIALOG;
+         else if (s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "xdg_popup"))
+@@ -5223,6 +5226,11 @@
+     surface_scene_origin(s, x, y);
+ }
+ 
++int droiddeck_surface_scene_scale(struct wl_resource *surface) {
++    struct surface *s = surface ? wl_resource_get_user_data(surface) : NULL;
++    return s ? surface_scale(s) : 120;
++}
++
+ void droiddeck_inject_key(uint32_t evdev, int pressed) { key_event(evdev, pressed); }
+ 
+ 
+--- a/droiddeck_ext.h
++++ b/droiddeck_ext.h
+@@ -13,6 +13,7 @@
+ const char *droiddeck_client_name(struct wl_client *client);
+ struct wl_display *droiddeck_get_display(void);
+ struct wl_resource *droiddeck_ime_target(void);
++int droiddeck_surface_scene_scale(struct wl_resource *surface);
+ void droiddeck_surface_scene_origin(struct wl_resource *surface, int *x, int *y);
+ void droiddeck_inject_key(uint32_t evdev, int pressed);
+ 
+--- a/wl_text_input.c
++++ b/wl_text_input.c
+@@ -50,8 +50,11 @@
+     if (ti) {
+         int ox = 0, oy = 0;
+         droiddeck_surface_scene_origin(ti->entered, &ox, &oy);
+-        rect[0] = ti->rect[0] + ox; rect[1] = ti->rect[1] + oy;
+-        rect[2] = ti->rect[2]; rect[3] = ti->rect[3];
++        const int scale = droiddeck_surface_scene_scale(ti->entered);
++        rect[0] = (int)((int64_t)ti->rect[0] * scale / 120) + ox;
++        rect[1] = (int)((int64_t)ti->rect[1] * scale / 120) + oy;
++        rect[2] = (int)((int64_t)ti->rect[2] * scale / 120);
++        rect[3] = (int)((int64_t)ti->rect[3] * scale / 120);
+     }
+     if (enabled == g_told_enabled && ti == g_told_ti && !memcmp(rect, g_told_rect, sizeof(rect))) return;
+     if (enabled && (!g_told_enabled || ti != g_told_ti))

@@ -29,8 +29,10 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 internal fun HomeScreen(runtime: UbuntuRuntime) {
     var destination by rememberSaveable { mutableStateOf(MainDestination.DASHBOARD) }
     var settings by rememberSaveable { mutableStateOf(false) }
-    var defaults by rememberSaveable { mutableStateOf(false) }
-    fun closeSettingsPage() { if (defaults) defaults = false else settings = false }
+    var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.MAIN) }
+    fun closeSettingsPage() {
+        if (settingsPage != SettingsPage.MAIN) settingsPage = SettingsPage.MAIN else settings = false
+    }
     val context = LocalContext.current
     var createTerminalShortcut by rememberSaveable { mutableStateOf(false) }
     var shortcutsVersion by remember { mutableIntStateOf(0) }
@@ -66,7 +68,7 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
         topBar = {
             SmallTopAppBar(
                 color = pageColor,
-                title = if (defaults) "默认应用" else if (settings) "设置" else destination.label,
+                title = if (settings) settingsPage.title else destination.label,
                 navigationIcon = {
                     if (settings) IconButton(
                         onClick = ::closeSettingsPage,
@@ -103,17 +105,25 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
             }
         },
     ) { padding ->
-        val settingsScroll = key(defaults) { rememberScrollState() }
+        val mainSettingsScroll = rememberScrollState()
+        val defaultsScroll = rememberScrollState()
+        val settingsScroll = if (settingsPage == SettingsPage.DEFAULTS) defaultsScroll else mainSettingsScroll
         val content = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()
         if (!settings && destination == MainDestination.TERMINAL) {
             terminal?.let { session -> AndroidView(factory = { session.view }, modifier = content) }
+        } else if (settings && (settingsPage == SettingsPage.RENDERING || settingsPage == SettingsPage.SANDBOX)) {
+            Box(content, contentAlignment = Alignment.TopCenter) {
+                val page = Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(20.dp)
+                if (settingsPage == SettingsPage.RENDERING) ApplicationRenderingSettings(runtime, page)
+                else ApplicationSandboxSettings(runtime, page)
+            }
         } else if (settings) {
             Box(content, contentAlignment = Alignment.TopCenter) {
                 Column(
                     Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(settingsScroll).padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    if (defaults) {
+                    if (settingsPage == SettingsPage.DEFAULTS) {
                         DefaultApplicationSettings(runtime)
                     } else {
                         SettingsGroup("设备互通") {
@@ -128,13 +138,28 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                             dev.asl.devices.UsbStorageSetting()
                         }
                         SettingsGroup("开发调试") { dev.asl.devices.HostDevelopmentSetting() }
-                        SettingsGroup("图形渲染") { dev.asl.GraphicsBackendSetting() }
-                        SettingsGroup("窗口") { dev.asl.window.WindowControlsSetting() }
+                        SettingsGroup("图形渲染") {
+                            GraphicsBackendSetting()
+                            Card(Modifier.fillMaxWidth()) {
+                                AssociationRow(SettingsPage.RENDERING.title, "›") {
+                                    settingsPage = SettingsPage.RENDERING
+                                }
+                            }
+                            Card(Modifier.fillMaxWidth()) {
+                                AssociationRow(SettingsPage.SANDBOX.title, "›") {
+                                    settingsPage = SettingsPage.SANDBOX
+                                }
+                            }
+                        }
+                        SettingsGroup("窗口") {
+                            dev.asl.window.WindowControlsSetting()
+                            dev.asl.window.WindowDpiSetting()
+                        }
                         SettingsGroup("触屏操作") { dev.asl.window.TouchModeSetting() }
                         SettingsGroup("应用") {
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 Column {
-                                    AssociationRow("默认应用", "›") { defaults = true }
+                                    AssociationRow("默认应用", "›") { settingsPage = SettingsPage.DEFAULTS }
 
                                 }
                             }
@@ -160,4 +185,12 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
             }
         }
     }
+}
+
+
+private enum class SettingsPage(val title: String) {
+    MAIN("设置"),
+    DEFAULTS("默认应用"),
+    RENDERING("按应用选择渲染方式"),
+    SANDBOX("沙箱兼容"),
 }

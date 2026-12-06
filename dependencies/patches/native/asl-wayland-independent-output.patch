@@ -1,0 +1,272 @@
+diff --git a/waylandcomp/src/vk_present.c b/waylandcomp/src/vk_present.c
+--- a/waylandcomp/src/vk_present.c
++++ b/waylandcomp/src/vk_present.c
+@@ -2780,34 +2780,38 @@
+ } g_pass;
+ 
+ static int pass_begin_impl(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+-                           const struct vkp_hdr_frame *hf, int generate, int *rw, int *rh);
++                           const struct vkp_hdr_frame *hf, int generate, int detached, int *rw, int *rh);
+ 
+ int vkp_pass_begin(int scene_w, int scene_h, const struct vkp_draw *draws, int n, int *rw, int *rh) {
+-    return pass_begin_impl(scene_w, scene_h, draws, n, NULL, 0, rw, rh);
++    return pass_begin_impl(scene_w, scene_h, draws, n, NULL, 0, 0, rw, rh);
++}
++
++int vkp_pass_begin_detached(int width, int height, const struct vkp_draw *draws, int count) {
++    return pass_begin_impl(width, height, draws, count, NULL, 0, 1, NULL, NULL);
+ }
+ 
+ int vkp_pass_begin_generate(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+                             const struct vkp_hdr_frame *hf, int *rw, int *rh) {
+-    if (pass_begin_impl(scene_w, scene_h, draws, n, hf, 1, rw, rh) != 0) return -1;
++    if (pass_begin_impl(scene_w, scene_h, draws, n, hf, 1, 0, rw, rh) != 0) return -1;
+     return g_pass.ngen;
+ }
+ 
+ int vkp_pass_begin_hdr(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+                        const struct vkp_hdr_frame *hf, int *rw, int *rh) {
+     if (!hf) return -1;
+-    return pass_begin_impl(scene_w, scene_h, draws, n, hf, 0, rw, rh);
++    return pass_begin_impl(scene_w, scene_h, draws, n, hf, 0, 0, rw, rh);
+ }
+ 
+ static int pass_begin_impl(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+-                           const struct vkp_hdr_frame *hf, int generate, int *rw, int *rh) {
++                           const struct vkp_hdr_frame *hf, int generate, int detached, int *rw, int *rh) {
+     if (g_pass.active) vkp_pass_abort();
+     g_pass.ngen = 0;
+-    if (vkp_update_map(scene_w, scene_h) != 0) return -1;
++    if (detached ? g_dev_state != 1 : vkp_update_map(scene_w, scene_h) != 0) return -1;
+     int input_w = scene_w, input_h = scene_h;
+     int pass_n = n, overlay_start = n;
+     struct vkp_draw source_draw;
+     const struct vkp_draw *pass_draws = draws;
+-    const int source_end = !hf && vkp_effects_upscaling()
++    const int source_end = !detached && !hf && vkp_effects_upscaling()
+                                ? effects_source_draw(scene_w, scene_h, draws, n, &source_draw) : 0;
+     if (source_end) {
+         input_w = source_draw.dw;
+@@ -2817,7 +2821,7 @@
+         pass_draws = &source_draw;
+         pass_n = 1;
+         overlay_start = source_end;
+-    } else if (!hf && vkp_effects_upscaling()) {
++    } else if (!detached && !hf && vkp_effects_upscaling()) {
+         effects_source_note(scene_w, scene_h, draws, n, input_w, input_h,
+                             (int)(scene_w * g_map.kx + 0.5f), (int)(scene_h * g_map.ky + 0.5f));
+     }
+@@ -2916,7 +2920,7 @@
+     int mapped_w = (int)(scene_w * g_map.kx + 0.5f), mapped_h = (int)(scene_h * g_map.ky + 0.5f);
+     if (generate && !vkp_effects_sharpening()) { mapped_w = scene_w; mapped_h = scene_h; }
+     g_pass.rw = input_w; g_pass.rh = input_h;
+-    g_pass.result = vkp_effects_run(cmd, scene_img, input_w, input_h, mapped_w, mapped_h,
++    g_pass.result = detached ? scene_img : vkp_effects_run(cmd, scene_img, input_w, input_h, mapped_w, mapped_h,
+                                     &g_pass.rw, &g_pass.rh);
+     effects_overlay_draws(cmd, g_pass.result, g_pass.rw, g_pass.rh, scene_w, scene_h,
+                           draws ? draws + overlay_start : NULL, n - overlay_start);
+diff --git a/waylandcomp/src/vk_present.h b/waylandcomp/src/vk_present.h
+--- a/waylandcomp/src/vk_present.h
++++ b/waylandcomp/src/vk_present.h
+@@ -122,6 +122,7 @@
+ ANativeWindow *vkp_window(void);
+ void vkp_signal_first_frame(void);
+ 
++int vkp_pass_begin_detached(int width, int height, const struct vkp_draw *draws, int count);
+ int vkp_pass_begin(int scene_w, int scene_h, const struct vkp_draw *draws, int n, int *rw, int *rh);
+ int vkp_pass_copy_to(struct vkp_image *dst, int wait_fd);
+ int vkp_pass_begin_generate(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+diff --git a/waylandcomp/src/sc_layer.c b/waylandcomp/src/sc_layer.c
+--- a/waylandcomp/src/sc_layer.c
++++ b/waylandcomp/src/sc_layer.c
+@@ -154,6 +154,7 @@
+     const char *name;
+     int32_t z;
+     int pool_n;
++    unsigned pending_callbacks;
+     struct slot slots[POOL_MAX];
+     ASurfaceControl *sc;
+     ANativeWindow *win;
+@@ -182,6 +183,10 @@
+     float hr_applied;
+ };
+ 
++struct sc_window_output {
++    struct layer layer;
++    ANativeWindow *window;
++};
+ static struct layer g_layers[SC_LAYER_COUNT];
+ static void apply_frame_rate(ASurfaceTransaction *tx, struct layer *l);
+ static void coverage_text(const struct layer *l, char *out, size_t n);
+@@ -220,7 +225,7 @@
+ 
+ struct complete_ctx {
+     ASurfaceControl *sc;
+-    int layer;
++    struct layer *layer;
+     int prev_slot;
+     void *prev_token;
+     int retire;
+@@ -286,13 +291,14 @@
+ static void on_complete(void *context, ASurfaceTransactionStats *stats) {
+     struct complete_ctx *ctx = context;
+     pthread_mutex_lock(&g_lock);
+-    if (ctx->layer >= 0 && ctx->layer < SC_LAYER_COUNT && ctx->prev_slot >= 0 && ctx->prev_slot < POOL_MAX) {
+-        struct slot *s = &g_layers[ctx->layer].slots[ctx->prev_slot];
++    if (ctx->prev_slot >= 0 && ctx->prev_slot < POOL_MAX) {
++        struct slot *s = &ctx->layer->slots[ctx->prev_slot];
+         int fd = (stats && ctx->sc) ? api.prevReleaseFence(stats, ctx->sc) : -1;
+         if (s->release_fd >= 0) close(s->release_fd);
+         s->release_fd = fd;
+         s->busy = 0;
+     }
++    ctx->layer->pending_callbacks--;
+     if (g_pending_cb > 0) g_pending_cb--;
+     pthread_mutex_unlock(&g_lock);
+     if (ctx->prev_token) {
+@@ -307,9 +313,10 @@
+                            int prev_slot, void *prev_token, int retire) {
+     struct complete_ctx *ctx = calloc(1, sizeof(*ctx));
+     if (!ctx) return -1;
+-    ctx->sc = sc; ctx->layer = (int)(l - g_layers); ctx->prev_slot = prev_slot;
++    ctx->sc = sc; ctx->layer = l; ctx->prev_slot = prev_slot;
+     ctx->prev_token = prev_token; ctx->retire = retire;
+     pthread_mutex_lock(&g_lock);
++    l->pending_callbacks++;
+     g_pending_cb++;
+     pthread_mutex_unlock(&g_lock);
+     api.setOnComplete(tx, ctx, on_complete);
+@@ -655,9 +662,8 @@
+     }
+ }
+ 
+-static int ensure_sc(struct layer *l) {
++static int ensure_window_sc(struct layer *l, ANativeWindow *win) {
+     if (load_api() != 0) return -1;
+-    ANativeWindow *win = vkp_window();
+     if (!win) return -1;
+     if (l->sc && l->win != win) retire_sc(l);
+     if (!l->sc) {
+@@ -676,6 +682,8 @@
+     }
+     return 0;
+ }
++
++static int ensure_sc(struct layer *l) { return ensure_window_sc(l, vkp_window()); }
+ 
+ static int layer_geometry(int w, int h, int scene_w, int scene_h, const struct vkp_draw *draw, int r[8]) {
+     if (vkp_update_map(scene_w, scene_h) != 0) return -1;
+@@ -861,6 +869,64 @@
+     if (!l->shown) { l->shown = 1; droiddeck_log("layer", "%s: layer shown", l->name); }
+     g_stat_layer_frames++;
+     return 0;
++}
++
++struct sc_window_output *sc_window_output_create(ANativeWindow *window) {
++    if (!window) return NULL;
++    struct sc_window_output *output = calloc(1, sizeof(*output));
++    if (!output) return NULL;
++    ANativeWindow_acquire(window);
++    output->window = window;
++    output->layer = (struct layer){
++        .name = "asl_wayland_window", .z = 1, .pool_n = 3, .cur_slot = -1,
++        .ds_applied = -1, .fps_applied = -1.0f, .hr_applied = -1.0f,
++    };
++    for (int i = 0; i < POOL_MAX; i++) output->layer.slots[i].release_fd = -1;
++    return output;
++}
++
++int sc_window_output_present(struct sc_window_output *output, const struct vkp_draw *draws,
++                             int count, int width, int height) {
++    struct layer *layer = &output->layer;
++    if (!draws || count <= 0 || width <= 0 || height <= 0 ||
++        ensure_window_sc(layer, output->window) != 0) return -1;
++    int wait_fd;
++    int slot = take_free_slot(layer, width, height, AHB_RGBA8, &wait_fd);
++    if (slot < 0) return 1;
++    if (vkp_pass_begin_detached(width, height, draws, count) != 0) {
++        if (wait_fd >= 0) layer->slots[slot].release_fd = wait_fd;
++        return -1;
++    }
++    if (vkp_pass_copy_to(layer->slots[slot].img, wait_fd) != 0) return -1;
++    const int rect[8] = {0, 0, width, height, 0, 0, width, height};
++    return present_slot(layer, slot, rect, NULL, 0);
++}
++
++void sc_window_output_retire(struct sc_window_output *output) {
++    retire_sc(&output->layer);
++}
++
++bool sc_window_output_collect(struct sc_window_output *output) {
++    struct layer *layer = &output->layer;
++    pthread_mutex_lock(&g_lock);
++    const unsigned pending = layer->pending_callbacks;
++    pthread_mutex_unlock(&g_lock);
++    if (layer->sc || pending) return false;
++    for (int i = 0; i < layer->pool_n; i++) {
++        struct slot *slot = &layer->slots[i];
++        if (slot->release_fd < 0) continue;
++        struct pollfd fence = {.fd = slot->release_fd, .events = POLLIN};
++        if (poll(&fence, 1, 0) <= 0) return false;
++    }
++    for (int i = 0; i < layer->pool_n; i++) {
++        struct slot *slot = &layer->slots[i];
++        if (slot->release_fd >= 0) close(slot->release_fd);
++        if (slot->img) vkp_image_destroy(slot->img);
++        if (slot->ahb) AHardwareBuffer_release(slot->ahb);
++    }
++    ANativeWindow_release(output->window);
++    free(output);
++    return true;
+ }
+ 
+ static unsigned g_pool_drops;
+diff --git a/waylandcomp/src/sc_layer.h b/waylandcomp/src/sc_layer.h
+--- a/waylandcomp/src/sc_layer.h
++++ b/waylandcomp/src/sc_layer.h
+@@ -1,8 +1,18 @@
+ #ifndef SC_LAYER_H
+ #define SC_LAYER_H
+ #include <stddef.h>
++#include <stdbool.h>
++#include <android/native_window.h>
+ #include <stdint.h>
+ #include <android/hardware_buffer.h>
++
++struct sc_window_output;
++struct vkp_draw;
++struct sc_window_output *sc_window_output_create(ANativeWindow *window);
++int sc_window_output_present(struct sc_window_output *output, const struct vkp_draw *draws,
++                             int count, int width, int height);
++void sc_window_output_retire(struct sc_window_output *output);
++bool sc_window_output_collect(struct sc_window_output *output);
+ 
+ struct vkp_image;
+ struct vkp_draw;
+diff --git a/waylandcomp/src/waylandcomp_jni.c b/waylandcomp/src/waylandcomp_jni.c
+--- a/waylandcomp/src/waylandcomp_jni.c
++++ b/waylandcomp/src/waylandcomp_jni.c
+@@ -30,6 +30,7 @@
+ extern int droiddeck_hud_frame_times(float *out, int len, int64_t *total);
+ extern void droiddeck_wayland_send_key(int evdev, int state);
+ extern void droiddeck_wayland_close_focused_toplevel(void);
++extern bool droiddeck_wayland_close_toplevel(uint32_t id);
+ extern bool droiddeck_wayland_request_stop(void);
+ extern int  droiddeck_focus_takes_touch(void);
+ extern int  droiddeck_cursor_input_pos(int *x, int *y);
+@@ -406,6 +407,15 @@
+ }
+ 
+ JNIEXPORT jboolean JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeCloseToplevel(
++        JNIEnv *env, jclass clazz, jlong id) {
++    (void)env;
++    (void)clazz;
++    return id > 0 && id <= UINT32_MAX && droiddeck_wayland_close_toplevel((uint32_t)id)
++        ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jboolean JNICALL
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeRequestStop(
+         JNIEnv *env, jclass clazz) {
+     (void)env;

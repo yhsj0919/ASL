@@ -1,0 +1,17 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -3063,7 +3063,12 @@
+         w = g_scene_w;
+         h = g_scene_h;
+     }
+-    vkp_set_resize_fill(!g_desktop && resizable_root);
++    /* While a client is still drawing at the preceding aspect ratio, use
++     * the usual fit mapping for both drawing and input. Filling that frame
++     * would distort the window, even though the Wayland scale is correct. */
++    const int64_t ratio_delta = (int64_t)w * g_output_h - (int64_t)h * g_output_w;
++    const int same_aspect = llabs(ratio_delta) <= (int64_t)g_output_w + g_output_h;
++    vkp_set_resize_fill(!g_desktop && resizable_root && same_aspect);
+     if (w != g_scene_w || h != g_scene_h) {
+         if (g_desktop) droiddeck_log("desktop", "size %dx%d", w, h);
+         else droiddeck_log("desktop", "no desktop: showing %dx%d (largest window)", w, h);

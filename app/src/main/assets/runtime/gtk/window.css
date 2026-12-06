@@ -34,18 +34,18 @@ window.csd .titlebar:backdrop {
     background-color: @asl_caption_bg;
     background-image: none;
     box-shadow: none;
-    min-height: 76px;
-    padding: 4px 8px;
+    min-height: 42px;
+    padding: 0 6px;
 }
 
 window.csd .titlebar .title {
-    font-size: 1.22em;
+    font-size: 1em;
     font-weight: 600;
 }
 
 window.csd .titlebar button.titlebutton {
-    min-width: 64px;
-    min-height: 64px;
+    min-width: 44px;
+    min-height: 40px;
     margin: 0 3px;
     padding: 0;
     border-radius: 14px;
@@ -62,7 +62,7 @@ window.csd .titlebar button.titlebutton:active {
 }
 
 window.csd .titlebar button.titlebutton image {
-    -gtk-icon-transform: scale(2.6);
+    -gtk-icon-transform: scale(1.4);
 }
 
 menubar > menuitem {

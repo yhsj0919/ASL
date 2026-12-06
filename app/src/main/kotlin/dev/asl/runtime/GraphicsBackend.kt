@@ -14,7 +14,19 @@ internal enum class GraphicsBackend(val label: String, val description: String) 
     SOFTWARE("软件渲染", "使用 Mesa 软件渲染");
 
     companion object {
-        fun read(context: Context): GraphicsBackend {
+        private fun softwareMarker(context: Context, id: String): File =
+            File(context.filesDir, "software-rendering-" + android.net.Uri.encode(id))
+
+        fun usesSoftware(context: Context, id: String): Boolean =
+            softwareMarker(context, id).isFile
+
+        fun setSoftware(context: Context, id: String, enabled: Boolean) {
+            val file = softwareMarker(context, id)
+            if (enabled) file.createNewFile() else file.delete()
+        }
+
+        fun read(context: Context, applicationId: String? = null): GraphicsBackend {
+            if (applicationId != null && usesSoftware(context, applicationId)) return SOFTWARE
             val value = File(context.filesDir, "graphics-backend").takeIf { it.isFile }?.readText()?.trim()
             return entries.firstOrNull { it.name == value } ?: AUTO
         }

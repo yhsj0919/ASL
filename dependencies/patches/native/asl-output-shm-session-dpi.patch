@@ -1,0 +1,143 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -374,6 +374,7 @@
+ volatile int g_no_render_node;
+ 
+ static atomic_int g_output_refresh_mhz = 60000;
++static atomic_int g_session_dpi = 96;
+ static atomic_int g_output_refresh_pending;
+ static int g_output_announced_refresh_mhz = 60000;
+ 
+@@ -766,10 +767,9 @@
+ 
+ /* Only recover fixed standalone SHM windows with proportionate transparent
+  * padding. The declared window size stays in session pixels. */
+-static int fixed_shm_candidate(const struct surface *s) {
++static int independent_shm_candidate(const struct surface *s) {
+     if (g_desktop || s->role != ROLE_TOPLEVEL || s->parent || s->fullscreen ||
+-        s->src_set || s->dst_set || s->max_width <= 0 || s->max_height <= 0 ||
+-        s->min_width != s->max_width || s->min_height != s->max_height)
++        s->src_set || s->dst_set)
+         return 0;
+ 
+     /* xdg_popup has independent geometry in the parent's declared coordinate
+@@ -783,10 +783,23 @@
+     return 1;
+ }
+ 
++static int fixed_shm_candidate(const struct surface *s) {
++    return independent_shm_candidate(s) && s->max_width > 0 && s->max_height > 0 &&
++           s->min_width == s->max_width && s->min_height == s->max_height;
++}
++
++static int session_shm_candidate(const struct surface *s) {
++    return atomic_load(&g_session_dpi) >= 192 && independent_shm_candidate(s);
++}
++
++static int padded_root_candidate(const struct surface *s) {
++    return fixed_shm_candidate(s) || session_shm_candidate(s);
++}
++
+ static const struct surface *padded_popup_parent(const struct surface *s) {
+     const struct surface *parent = s->parent;
+     if (!parent || !parent->has_content || !parent->buf_alpha || !parent->fixed_content_w ||
+-        !fixed_shm_candidate(parent) || s->src_set || s->dst_set || !s->subsurface ||
++        !padded_root_candidate(parent) || s->src_set || s->dst_set || !s->subsurface ||
+         strcmp(wl_resource_get_class(s->subsurface), "xdg_popup") != 0)
+         return NULL;
+     return parent;
+@@ -795,7 +808,7 @@
+ static int fixed_content_rect(const struct surface *s, int *w, int *h) {
+     if (!s->has_content || !s->fixed_content_w || !s->buf_alpha) return 0;
+     const int popup = padded_popup_parent(s) != NULL;
+-    if (!popup && !fixed_shm_candidate(s)) return 0;
++    if (!popup && !padded_root_candidate(s)) return 0;
+     *w = s->buf_w;
+     *h = s->buf_h;
+     if (popup) return *w > 0 && *h > 0;
+@@ -808,6 +821,15 @@
+         *h = g_output_h;
+     }
+     return *w > 0 && *h > 0;
++}
++
++/* Ordinary full-window buffers return here before the alpha scan. */
++static int session_shm_may_have_padding(const struct surface *s, const uint8_t *pixels,
++                                       int stride, int w, int h) {
++    if (!session_shm_candidate(s) || (int64_t)w * h > 16000000) return 0;
++    const size_t x = (size_t)(w * 3 / 4) * 4 + 3;
++    return !pixels[(size_t)(h / 4) * stride + x] &&
++           !pixels[(size_t)(h * 3 / 4) * stride + (size_t)(w / 4) * 4 + 3];
+ }
+ 
+ static void scan_fixed_content(struct surface *s, const uint8_t *data, int stride, int w, int h) {
+@@ -831,9 +853,14 @@
+             llabs((int64_t)right * parent->buf_w - (int64_t)w * parent->fixed_content_w) > parent->buf_w ||
+             llabs((int64_t)bottom * parent->buf_h - (int64_t)h * parent->fixed_content_h) > parent->buf_h)
+             return;
+-    } else if (right < 32 || bottom < 32 ||
+-               llabs((int64_t)right * h - (int64_t)bottom * w) > w + h) {
+-        return;
++    } else {
++        if (right < 32 || bottom < 32 ||
++            llabs((int64_t)right * h - (int64_t)bottom * w) > w + h) return;
++        if (!fixed_shm_candidate(s)) {
++            const int dpi = atomic_load(&g_session_dpi);
++            if (llabs((int64_t)right * dpi - (int64_t)w * 96) > dpi ||
++                llabs((int64_t)bottom * dpi - (int64_t)h * 96) > dpi) return;
++        }
+     }
+     s->fixed_content_w = right;
+     s->fixed_content_h = bottom;
+@@ -1032,10 +1059,11 @@
+         wl_shm_buffer_begin_access(shm);
+         const uint8_t *pixels = wl_shm_buffer_get_data(shm);
+         s->fixed_content_w = s->fixed_content_h = 0;
+-        if ((int64_t)w * h <= 4000000 &&
+-            wl_shm_buffer_get_format(shm) == WL_SHM_FORMAT_ARGB8888 &&
+-            ((fixed_shm_candidate(s) && w == s->max_width && h == s->max_height) ||
+-             padded_popup_parent(s)))
++        if (wl_shm_buffer_get_format(shm) == WL_SHM_FORMAT_ARGB8888 &&
++            (((int64_t)w * h <= 4000000 &&
++              ((fixed_shm_candidate(s) && w == s->max_width && h == s->max_height) ||
++               padded_popup_parent(s))) ||
++             session_shm_may_have_padding(s, pixels, stride, w, h)))
+             scan_fixed_content(s, pixels, stride, w, h);
+         vkp_image_upload_shm(s->shm_img, pixels, stride);
+         wl_shm_buffer_end_access(shm);
+@@ -4770,6 +4798,10 @@
+     (void)n;
+ }
+ 
++void droiddeck_wayland_set_session_dpi(int dpi) {
++    atomic_store(&g_session_dpi, dpi > 0 ? dpi : 96);
++}
++
+ void droiddeck_wayland_set_output_refresh_rate(int mhz) {
+     if (mhz <= 0) mhz = 60000;
+     if (atomic_exchange(&g_output_refresh_mhz, mhz) == mhz || g_input_pipe[1] < 0) return;
+diff --git a/waylandcomp/src/waylandcomp_jni.c b/waylandcomp/src/waylandcomp_jni.c
+--- a/waylandcomp/src/waylandcomp_jni.c
++++ b/waylandcomp/src/waylandcomp_jni.c
+@@ -42,6 +42,7 @@
+ extern unsigned droiddeck_stream_frames(void);
+ extern void droiddeck_wayland_output_resized(void);
+ extern void droiddeck_wayland_set_output_refresh_rate(int mhz);
++extern void droiddeck_wayland_set_session_dpi(int dpi);
+ extern void droiddeck_wayland_set_panel_rates(const int *rates, int count);
+ extern volatile int g_fps_limit;
+ extern volatile int g_release_unpaced;
+@@ -504,6 +505,12 @@
+ }
+ 
+ JNIEXPORT void JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeSetSessionDpi(JNIEnv *env, jclass clazz, jint dpi) {
++    (void)env; (void)clazz;
++    droiddeck_wayland_set_session_dpi(dpi);
++}
++
++JNIEXPORT void JNICALL
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeSetOutputRefreshRate(JNIEnv *env, jclass clazz, jfloat hz) {
+     droiddeck_wayland_set_output_refresh_rate(hz > 1.0f ? (int)(hz * 1000.0f + 0.5f) : 0);
+ }

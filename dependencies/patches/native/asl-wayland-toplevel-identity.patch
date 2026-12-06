@@ -1,0 +1,70 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -206,6 +206,7 @@
+ struct damage_list { int32_t r[DAMAGE_RECTS][4]; int n; };
+ 
+ struct surface {
++    uint32_t toplevel_id;
+     struct wl_resource *resource;
+     struct wl_list link;
+ 
+@@ -300,6 +301,7 @@
+ }
+ 
+ static struct wl_list g_toplevels;
++static uint32_t g_next_toplevel_id;
+ static struct surface *g_desktop;
+ static double g_ptr_x, g_ptr_y;
+ static int g_ptr_known;
+@@ -721,7 +723,7 @@
+ static unsigned g_vsync_reads;
+ static int g_input_pipe[2] = {-1, -1};
+ struct input_msg { int type; int p1; int p2; int p3; int p4; };
+-enum { INPUT_STOP = 23 };
++enum { INPUT_STOP = 23, INPUT_CLOSE_TOPLEVEL };
+ 
+ struct surface;
+ static void constraints_surface_gone(struct surface *s);
+@@ -2050,6 +2052,8 @@
+     if (!s) return;
+     s->role = ROLE_TOPLEVEL;
+     s->xdg_toplevel = tl;
++    if (++g_next_toplevel_id == 0) ++g_next_toplevel_id;
++    s->toplevel_id = g_next_toplevel_id;
+     s->toplevel_committed = 0;
+ }
+ /* xdg-decoration-unstable-v1: use system controls only when the client requests them. */
+@@ -4730,6 +4734,24 @@
+         if (request_toplevel_close(s)) return;
+ }
+ 
++static void close_toplevel_by_id(uint32_t id) {
++    struct surface *s;
++    wl_list_for_each(s, &g_toplevels, toplevel_link) {
++        if (s->toplevel_id != id || s->parent) continue;
++        request_toplevel_close(s);
++        return;
++    }
++}
++
++bool droiddeck_wayland_close_toplevel(uint32_t id) {
++    if (!id || g_input_pipe[1] < 0) return false;
++    const struct input_msg message = { .type = INPUT_CLOSE_TOPLEVEL, .p1 = (int)id };
++    ssize_t size;
++    do { size = write(g_input_pipe[1], &message, sizeof(message)); }
++    while (size < 0 && errno == EINTR);
++    return size == sizeof(message);
++}
++
+ void droiddeck_wayland_close_focused_toplevel(void) {
+     if (g_input_pipe[1] < 0) return;
+     struct input_msg m = { 14, 0, 0, 0, 0 };
+@@ -4772,6 +4794,7 @@
+         case 20: stream_take(); break;
+         case 21: if (!m.p1) stream_forget_all(); schedule_render(); break;
+         case 22: schedule_render(); break;
++        case INPUT_CLOSE_TOPLEVEL: close_toplevel_by_id((uint32_t)m.p1); break;
+         case INPUT_STOP:
+             wl_display_terminate(g_display);
+             return 0;

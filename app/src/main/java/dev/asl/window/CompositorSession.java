@@ -62,10 +62,10 @@ public final class CompositorSession implements AutoCloseable {
         }
     }
 
-    private synchronized void call(Method method, Object... values) {
-        if (closed) return;
+    private synchronized Object call(Method method, Object... values) {
+        if (closed) return null;
         try {
-            method.invoke(null, values);
+            return method.invoke(null, values);
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(method.getName(), e);
         }
@@ -81,6 +81,10 @@ public final class CompositorSession implements AutoCloseable {
 
     public void nativeResizeOutput(int width, int height) {
         call(method("nativeResizeOutput", int.class, int.class), width, height);
+    }
+
+    public void nativeSetSessionDpi(int dpi) {
+        call(method("nativeSetSessionDpi", int.class), dpi);
     }
 
     public void nativeSetOutputRefreshRate(float hz) {
@@ -120,6 +124,34 @@ public final class CompositorSession implements AutoCloseable {
 
     public void nativeSendKey(int key, int pressed) {
         call(method("nativeSendKey", int.class, int.class), key, pressed);
+    }
+
+    public boolean nativeHostNeedsControls(long id) {
+        return Boolean.TRUE.equals(call(method("nativeHostNeedsControls", long.class), id));
+    }
+
+    public String nativeHostTitle(long id) {
+        byte[] value = (byte[]) call(method("nativeHostTitle", long.class), id);
+        return value != null ? new String(value, java.nio.charset.StandardCharsets.UTF_8) : "";
+    }
+
+    public long[] nativeHostIds() {
+        long[] ids = (long[]) call(method("nativeHostIds"));
+        return ids != null ? ids : new long[0];
+    }
+
+    public void nativeHostWindow(long id, android.view.Surface surface, int width, int height) {
+        call(method("nativeHostWindow", long.class, android.view.Surface.class, int.class, int.class),
+                id, surface, width, height);
+    }
+
+    public void nativeHostInput(long id, int type, int a, int b, int c) {
+        call(method("nativeHostInput", long.class, int.class, int.class, int.class, int.class),
+                id, type, a, b, c);
+    }
+
+    public boolean nativeCloseToplevel(long id) {
+        return Boolean.TRUE.equals(call(method("nativeCloseToplevel", long.class), id));
     }
 
     public void nativeCloseFocusedToplevel() {

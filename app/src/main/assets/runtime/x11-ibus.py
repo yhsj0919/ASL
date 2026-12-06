@@ -65,6 +65,10 @@ try:
             if focused is self:
                 focus(None)
 
+        def do_set_cursor_location(self, x, y, width, height):
+            if focused is self and height > 0:
+                bridge.sendall(f"cursor {x} {y} {width} {height}\n".encode("ascii"))
+
         def do_process_key_event(self, keyval, keycode, state):
             return False
 
@@ -118,15 +122,24 @@ try:
         if extent.width <= 0 or extent.height <= 0:
             return "unknown"
         x, y = int(fx * extent.width), int(fy * extent.height)
-        def hit(node, depth):
+        def hit(node, depth, x, y):
+            if node.get_role() == Atspi.Role.DOCUMENT_WEB:
+                bounds = node.get_extents(coords)
+                # Embedded web documents can expose device pixels under a
+                # native frame whose bounds are in toolkit logical pixels.
+                if bounds.width > extent.width and bounds.height > extent.height:
+                    sx = bounds.width / extent.width
+                    sy = bounds.height / extent.height
+                    if abs(sx - sy) < 0.05:
+                        x = int(x * sx)
+                        y = int(y * sy)
             states = node.get_state_set()
-            if states.contains(Atspi.StateType.EDITABLE):
-                return True
+            if states.contains(Atspi.StateType.EDITABLE) and node.get_role() != Atspi.Role.DOCUMENT_WEB:
+                return node.contains(x, y, coords)
             if depth >= 32:
                 return False
-            child = node.get_accessible_at_point(x, y, coords)
-            if child and child != node and hit(child, depth + 1):
-                return True
+            # Walk direct children so coordinate changes at web document
+            # boundaries are applied before testing a descendant.
             # GTK notebook page accessibles can have empty tab bounds while
             # their visible content occupies the rest of the window.
             for index in range(node.get_child_count()):
@@ -137,11 +150,11 @@ try:
                 if page and not child.get_state_set().contains(Atspi.StateType.SELECTED):
                     continue
                 if page or child.contains(x, y, coords):
-                    if hit(child, depth + 1):
+                    if hit(child, depth + 1, x, y):
                         return True
             return False
 
-        return "yes" if hit(window, 0) else "no"
+        return "yes" if hit(window, 0, x, y) else "no"
 
     def receive(fd, condition):
         global pending

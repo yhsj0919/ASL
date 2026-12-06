@@ -1,0 +1,47 @@
+diff --git a/dependencies/runtime/gtk-session-theme.c b/dependencies/runtime/gtk-session-theme.c
+--- a/dependencies/runtime/gtk-session-theme.c
++++ b/dependencies/runtime/gtk-session-theme.c
+@@ -1,6 +1,7 @@
+ /* GTK3 module for the ASL desktop appearance settings. */
+ #include <gtk/gtk.h>
+ #include <gmodule.h>
++#include <gdk/gdkx.h>
+ 
+ static const char scheme_path[] = "/opt/asl-x11/gtk/color-scheme";
+ 
+@@ -49,7 +50,7 @@
+ {
+     GdkScreen *screen = gdk_display_get_default_screen(display);
+     const char *session_dpi = g_getenv("ASL_X11_DPI");
+-    if (session_dpi) {
++    if (session_dpi && (!g_getenv("ASL_WAYLAND_PROTOCOL_DPI") || GDK_IS_X11_DISPLAY(display))) {
+         char *end;
+         gint64 dpi = g_ascii_strtoll(session_dpi, &end, 10);
+         if (*end == '\0' && dpi > 0 && dpi <= G_MAXINT / 1024)
+@@ -70,3 +71,4 @@
+     g_object_set_data_full(G_OBJECT(screen), "asl-color-scheme", monitor, g_object_unref);
+     apply_color_scheme(screen);
+ }
++
+diff --git a/app/src/main/assets/runtime/x11-session b/app/src/main/assets/runtime/x11-session
+--- a/app/src/main/assets/runtime/x11-session
++++ b/app/src/main/assets/runtime/x11-session
+@@ -74,7 +74,8 @@
+ printf 'Xft.dpi: %s\n*font: %s\n*fontSet: %s\n' "$ASL_X11_DPI" "$font" "$font" | xrdb -nocpp -merge
+ # Share the same screen density, X resources and toolkit defaults as the ALR session.
+ xrandr --dpi "$ASL_X11_DPI" || true
+-export QT_FONT_DPI="$ASL_X11_DPI"
++export ASL_WAYLAND_PROTOCOL_DPI=1
++unset QT_FONT_DPI QT_SCALE_FACTOR
+ export XCURSOR_SIZE=$(( (24 * ASL_X11_DPI + 48) / 96 ))
+ # Publish the same absolute DPI to GTK and Xft, without a second font multiplier.
+ gtk_config="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0"
+@@ -86,7 +87,7 @@
+ sed -i -e '/^gtk-xft-dpi[[:space:]]*=/d' \
+     -e '/^gtk-decoration-layout[[:space:]]*=/d' \
+     -e '/^gtk-application-prefer-dark-theme[[:space:]]*=/d' \
+-    -e "/^\[Settings\]$/a gtk-xft-dpi = $((ASL_X11_DPI * 1024))\ngtk-decoration-layout = :minimize,close\ngtk-application-prefer-dark-theme = ${ASL_GTK_PREFER_DARK:-false}" "$settings"
++    -e "/^\[Settings\]$/a gtk-decoration-layout = :minimize,close\ngtk-application-prefer-dark-theme = ${ASL_GTK_PREFER_DARK:-false}" "$settings"
+ export GDK_BACKEND="${GDK_BACKEND:-wayland,x11}"
+ export GTK_CSD="${GTK_CSD:-1}"
+ export GTK_MODULES="/opt/asl-x11/gtk/libasl-gtk-session-theme.so${GTK_MODULES:+:$GTK_MODULES}"

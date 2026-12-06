@@ -7,7 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
-import android.graphics.BitmapFactory
+import dev.asl.runtime.decodeApplicationIcon
 import android.graphics.drawable.Icon
 import android.os.Bundle
 import android.net.Uri
@@ -34,6 +34,25 @@ internal object ApplicationLauncher {
         launchPreferences(context).edit().apply {
             if (value.isBlank()) remove(applicationId) else putString(applicationId, value)
         }.apply()
+    }
+
+    private const val noSandboxArgument = "--no-sandbox"
+
+    private fun sandboxPreference(context: Context, applicationId: String): Boolean? {
+        val prefs = context.getSharedPreferences("application-sandbox-compatibility", Context.MODE_PRIVATE)
+        return if (prefs.contains(applicationId)) prefs.getBoolean(applicationId, false) else null
+    }
+
+    fun usesSandboxCompatibility(context: Context, application: LinuxApplication): Boolean =
+        sandboxPreference(context, application.id) ?: (
+            noSandboxArgument in application.command.drop(1).takeWhile { it != "--" } ||
+                noSandboxArgument in splitLaunchArguments(launchArguments(context, application.id))
+                    .orEmpty().takeWhile { it != "--" }
+        )
+
+    fun saveSandboxCompatibility(context: Context, applicationId: String, enabled: Boolean) {
+        context.getSharedPreferences("application-sandbox-compatibility", Context.MODE_PRIVATE)
+            .edit().putBoolean(applicationId, enabled).apply()
     }
 
     fun open(context: Context, application: LinuxApplication, file: String? = null, newWindow: Boolean = false) {
@@ -65,9 +84,17 @@ internal object ApplicationLauncher {
     }
 
     fun pin(context: Context, application: LinuxApplication) {
-        val icon = application.icon?.let { BitmapFactory.decodeFile(it.path) }?.let(Icon::createWithBitmap)
-            ?: Icon.createWithResource(context, android.R.drawable.ic_menu_view)
-        pinShortcut(context, application.id, application.name, icon, windowIntent(context, application.id))
+        val icon = application.icon?.let(::decodeApplicationIcon)?.let(Icon::createWithBitmap)
+        val link = windowIntent(context, application.id)
+        val manager = context.getSystemService(ShortcutManager::class.java)
+        if (icon != null && manager.pinnedShortcuts.any { it.id == application.id }) {
+            val shortcut = ShortcutInfo.Builder(context, application.id).setIcon(icon).setIntent(link).build()
+            val updated = manager.updateShortcuts(listOf(shortcut))
+            Toast.makeText(context, if (updated) "已更新桌面图标" else "无法更新桌面图标", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pinShortcut(context, application.id, application.name,
+            icon ?: Icon.createWithResource(context, android.R.drawable.ic_menu_view), link)
     }
 
     private fun applicationTaskUri(id: String): Uri =
@@ -85,7 +112,12 @@ internal object ApplicationLauncher {
     ): List<String> {
         val arguments = splitLaunchArguments(launchArguments(context, application.id)).orEmpty()
         val separator = command.indexOf("--").takeIf { it >= 0 } ?: command.size
-        return command.take(separator) + arguments + command.drop(separator) + listOfNotNull(file)
+        val launch = command.take(separator) + arguments + command.drop(separator) + listOfNotNull(file)
+        val compatibility = sandboxPreference(context, application.id) ?: return launch
+        val optionEnd = launch.indexOf("--").takeIf { it >= 0 } ?: launch.size - if (file == null) 0 else 1
+        val options = launch.subList(1, optionEnd).filterNot { it == noSandboxArgument }
+        return launch.take(1) + listOfNotNull(noSandboxArgument.takeIf { compatibility }) +
+            options + launch.drop(optionEnd)
     }
 
     fun updatePinnedApplicationTargets(context: Context) {

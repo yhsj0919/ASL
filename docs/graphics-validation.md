@@ -2902,3 +2902,9 @@ MaliBridge 和 Venus 的 VLC 首次共用测试入口时未启动播放器，
 关闭视频硬解兼容开关。截图与日志位于本机临时目录
 `asl-basic-matrix`。
 
+
+## 2026-12-06 QQ Venus/X11 首页黑块
+
+- GPU 路径复现，软件渲染对照首页及「更多功能」显示和关闭正常。
+- Mesa Venus WSI 等待提交栅栏后、发出 X11 Present 前，pixmap e0018d、serial 4 的线性 DMA-BUF 已有 332202 个黑色像素；同一 pixmap 的 DMA-BUF 和 X11 RGB 读回无差异，Android 可见同处黑块。
+- 线性 blit 前的源图像尚未取得有效样本。恢复正式 Venus，暂缓定位。按应用渲染设置可作为临时规避，软件渲染与视频硬解是独立选项。

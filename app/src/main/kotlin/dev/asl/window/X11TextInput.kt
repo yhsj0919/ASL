@@ -14,6 +14,7 @@ import kotlinx.coroutines.withContext
 internal class X11TextInput(
     scope: CoroutineScope,
     onHit: (Int, String) -> Unit,
+    onCursor: (android.graphics.Rect) -> Unit,
     onFocus: (Boolean) -> Unit,
 ) : Closeable {
     val socketName = "asl-ibus-${UUID.randomUUID()}"
@@ -41,6 +42,14 @@ internal class X11TextInput(
                             if (line.startsWith("hit ")) {
                                 val (_, serial, result) = line.split(' ')
                                 withContext(Dispatchers.Main) { onHit(serial.toInt(), result) }
+                            } else if (line.startsWith("cursor ")) {
+                                val parts = line.split(' ').drop(1).mapNotNull(String::toIntOrNull)
+                                if (parts.size == 4) {
+                                    val (x, y, width, height) = parts
+                                    withContext(Dispatchers.Main) {
+                                        onCursor(android.graphics.Rect(x, y, x + width, y + height))
+                                    }
+                                }
                             } else if (line == "focus" || line == "blur") {
                                 withContext(Dispatchers.Main) { onFocus(line == "focus") }
                             }

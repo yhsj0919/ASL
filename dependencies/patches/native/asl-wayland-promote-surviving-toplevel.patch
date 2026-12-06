@@ -1,0 +1,11 @@
+--- a/compositor.c
++++ b/compositor.c
+@@ -3176,7 +3176,7 @@
+         if (!independent_root(s)) continue;
+         count++;
+         if (s->toplevel_id == g_primary_id) primary_exists = true;
+-        if (!s->host_detached && (!replacement || s->toplevel_id < replacement))
++        if (!replacement || s->toplevel_id < replacement)
+             replacement = s->toplevel_id;
+     }
+     if (!primary_exists) g_primary_id = replacement;

@@ -1,0 +1,45 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -211,6 +211,7 @@
+     int host_width, host_height;
+     double host_draw_scale;
+     int host_draw_x, host_draw_y;
++    int host_draw_width, host_draw_height;
+     bool host_presented;
+     bool host_detached;
+     ANativeWindow *host_window;
+@@ -3160,10 +3161,9 @@
+         surface_size(s, &content_w, &content_h);
+         double fit = 1.0;
+         int x = 0, y = 0;
+-        /* A portrait surface can retain its own geometry in a landscape host.
+-         * Position the complete surface tree in that geometry, including popups. */
+-        if (!s->fullscreen && content_w > 0 && content_h > content_w &&
+-            s->host_width > s->host_height) {
++        /* Fit the complete portrait surface tree even in a portrait host:
++         * the original buffer may be taller than a freeform Android window. */
++        if (!s->fullscreen && content_w > 0 && content_h > content_w) {
+             fit = fmin(1.0, fmin((double)s->host_width / content_w,
+                                  (double)s->host_height / content_h));
+             x = (s->host_width - (int)lround(content_w * fit)) / 2;
+@@ -3187,6 +3187,8 @@
+             s->host_draw_scale = fit;
+             s->host_draw_x = x;
+             s->host_draw_y = y;
++            s->host_draw_width = s->host_width;
++            s->host_draw_height = s->host_height;
+             s->host_presented = s->host_detached = true;
+         }
+         else if (result > 0) schedule_render();
+@@ -5021,8 +5023,8 @@
+                 if (m.p1 == 2) pointer_button(BTN_LEFT, 0);
+                 else {
+                     const struct surface *root = g_input_root;
+-                    double x = (double)m.p2 * root->host_width / INPUT_SPACE_W;
+-                    double y = (double)m.p3 * root->host_height / INPUT_SPACE_H;
++                    double x = (double)m.p2 * root->host_draw_width / INPUT_SPACE_W;
++                    double y = (double)m.p3 * root->host_draw_height / INPUT_SPACE_H;
+                     x = (x - root->host_draw_x) / root->host_draw_scale;
+                     y = (y - root->host_draw_y) / root->host_draw_scale;
+                     pointer_event(x, y, m.p1 == 1 ? 0 : BTN_LEFT, m.p1 == 0);

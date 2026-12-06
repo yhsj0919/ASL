@@ -1,0 +1,37 @@
+--- a/compositor.c
++++ b/compositor.c
+@@ -273,6 +273,7 @@
+     int below_parent;
+     int sub_desync;
+     int dialog_configure_width, dialog_configure_height;
++    int initial_geometry_retried;
+     int startup_dialog;
+     int centered;
+     int min_width, min_height, max_width, max_height;
+@@ -1521,6 +1522,8 @@
+     if (buffer) send_buffer_release(buffer);
+ }
+ 
++static int natural_toplevel(const struct surface *s);
++
+ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
+     struct surface *s = wl_resource_get_user_data(r);
+     struct surface *child;
+@@ -1596,6 +1599,17 @@
+         }
+     }
+     pending_releases_apply(s);
++    /* A startup buffer can still use the pre-inset Android window extent.
++     * Reissue the viewport configure once after the first mismatched frame. */
++    if (s->has_content && s->xdg_toplevel && !s->parent && !s->host_output &&
++        !natural_toplevel(s) && !s->initial_geometry_retried) {
++        int w, h;
++        surface_size(s, &w, &h);
++        if (abs(w - g_client_output_w) <= 2 && h > g_client_output_h + 2) {
++            s->initial_geometry_retried = 1;
++            send_toplevel_configure(s);
++        }
++    }
+ 
+     wl_list_for_each(child, &s->children, child_link) {
+         if (child->sub_pending) {

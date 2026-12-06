@@ -1,0 +1,28 @@
+diff --git a/waylandcomp/src/compositor.c b/waylandcomp/src/compositor.c
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -765,10 +765,20 @@
+ /* Only recover fixed standalone SHM windows with proportionate transparent
+  * padding. The declared window size stays in session pixels. */
+ static int fixed_shm_candidate(const struct surface *s) {
+-    return !g_desktop && s->role == ROLE_TOPLEVEL && !s->parent && !s->fullscreen &&
+-           !s->src_set && !s->dst_set && wl_list_empty(&s->children) &&
+-           s->max_width > 0 && s->max_height > 0 &&
+-           s->min_width == s->max_width && s->min_height == s->max_height;
++    if (g_desktop || s->role != ROLE_TOPLEVEL || s->parent || s->fullscreen ||
++        s->src_set || s->dst_set || s->max_width <= 0 || s->max_height <= 0 ||
++        s->min_width != s->max_width || s->min_height != s->max_height)
++        return 0;
++
++    /* xdg_popup has independent geometry in the parent's declared coordinate
++     * space. Its lifetime must not change the parent's texture crop. */
++    const struct surface *child;
++    wl_list_for_each(child, &s->children, child_link) {
++        if (!child->subsurface ||
++            strcmp(wl_resource_get_class(child->subsurface), "xdg_popup") != 0)
++            return 0;
++    }
++    return 1;
+ }
+ 
+ static int fixed_content_rect(const struct surface *s, int *w, int *h) {
