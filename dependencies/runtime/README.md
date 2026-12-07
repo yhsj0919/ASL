@@ -77,3 +77,7 @@ The graphical hook applies nativeguest-exec-root-alias.patch after nativeguest-o
 An isolated, user-selected executable test injected one argument at execvp for an exact child path. The original WeChat icon was then tested using a temporary user desktop-entry override. WeChatAppEx received --no-sandbox and remained alive along with its renderer subprocesses. This was a device QA override, not a shared runtime default. The login screen was reached, and in-chat menu geometry and input were not validated because the account was left signed out.
 
 WeChat login Wayland readback: the client declares geometry 700x950 with buffer scale 1. A sampled wl_shm buffer had visible content in the upper-left 280x380 and alpha zero in the sampled right and bottom regions. A touch in the transparent right area was delivered as a Wayland pointer click at approximately (565,256). Disabling Qt high-DPI scaling in the isolated comparison centered a 280x380 card but did not deliver the desired size. No global crop or scaling rule was deployed.
+
+### V4L2 摄像头兼容
+
+ARM64 的 libasl-camera-v4l2.so 基于 PipeWire 1.6.2 的 pipewire-v4l2/src（MIT），应用槽改动见 pipewire-v4l2-app-slots.patch。配套 camera-v4l2-compat.c 与 xcb-shm-compat.c 编进同一个预载库，供启用摄像头的图形会话打开虚拟 /dev/video0。原版 PipeWire Camera Portal 继续使用同一 ASL 发布源。源码出处 https://github.com/PipeWire/pipewire/tree/1.6.2/pipewire-v4l2/src

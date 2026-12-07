@@ -22,15 +22,21 @@ for ((attempt=0; attempt<50; attempt++)); do
 done
 pw-cli info 0 >/dev/null
 
+latest_serial() {
+    pw-cli ls Node 2>/dev/null | awk -F '"' -v previous="$1" '
+        /^[[:space:]]*id / { serial = 0 }
+        /object.serial = / { serial = $2 + 0 }
+        /node.name = "asl_camera"/ && serial > best && serial > previous { best = serial }
+        END { if (best > 0) print best }
+    '
+}
+
+previous=$(latest_serial 0) || previous=
 bash /opt/asl-camera/pipewire &
 publisher=$!
-# Keep the camera node exported while a client switches from preview to capture.
+# Bind to the new publisher even if an older session has not finished cleanup.
 for ((attempt=0; attempt<50; attempt++)); do
-    serial=$(pw-cli ls Node 2>/dev/null | awk -F '"' '
-        /^[[:space:]]*id / { serial = "" }
-        /object.serial = / { serial = $2 }
-        /node.name = "asl_camera"/ && serial != "" { print serial; exit }
-    ') || serial=
+    serial=$(latest_serial "${previous:-0}") || serial=
     if [ -n "$serial" ]; then
         gst-launch-1.0 -q pipewiresrc target-object="$serial" stream-properties="props,node.name=asl_camera_keepalive" ! \
             video/x-raw,format=YUY2,framerate=10/1 ! fakesink sync=false async=false &
@@ -40,6 +46,7 @@ for ((attempt=0; attempt<50; attempt++)); do
     kill -0 "$publisher" 2>/dev/null || exit 69
     sleep .1
 done
+[ -n "$subscriber" ] || exit 69
 python3 /opt/asl-camera/demand.py "$PIPEWIRE_RUNTIME_DIR/capture-demand" &
 monitor=$!
 wait "$publisher"

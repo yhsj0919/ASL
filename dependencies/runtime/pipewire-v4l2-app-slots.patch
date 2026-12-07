@@ -1,0 +1,559 @@
+diff --git a/pipewire-v4l2/src/pipewire-v4l2.c b/pipewire-v4l2/src/pipewire-v4l2.c
+index 8fc0715..0716675 100644
+--- a/pipewire-v4l2/src/pipewire-v4l2.c
++++ b/pipewire-v4l2/src/pipewire-v4l2.c
+@@ -15,6 +15,7 @@
+ #include <sys/socket.h>
+ #include <pthread.h>
+ #include <limits.h>
++#include <poll.h>
+ #include <linux/videodev2.h>
+ 
+ #include "pipewire-v4l2.h"
+@@ -108,6 +109,12 @@ struct file {
+ 
+ 	struct v4l2_format v4l2_format;
+ 	uint32_t reqbufs;
++    struct v4l2_buffer slots[MAX_BUFFERS];
++    unsigned slots_count;
++    size_t slot_stride;
++    int slots_fd;
++    void *slots_data;
++    bool nonblock;
+ 
+ 	int reqbufs_fd;
+ 	struct buffer buffers[MAX_BUFFERS];
+@@ -261,6 +268,7 @@ static struct file *make_file(void)
+ 
+ 	file->ref = 1;
+ 	file->fd = -1;
++	file->slots_fd = -1;
+ 	file->reqbufs_fd = -1;
+ 	file->priority = V4L2_PRIORITY_DEFAULT;
+ 	spa_list_init(&file->globals);
+@@ -294,7 +302,10 @@ static void free_file(struct file *file)
+ 	if (file->loop)
+ 		pw_thread_loop_destroy(file->loop);
+ 
+-	pw_array_clear(&file->buffer_maps);
++	if (file->slots_data)
++        globals.old_fops.munmap(file->slots_data, file->slot_stride * file->slots_count);
++    if (file->slots_fd >= 0) globals.old_fops.close(file->slots_fd);
++    pw_array_clear(&file->buffer_maps);
+ 	free(file);
+ }
+ 
+@@ -871,9 +882,8 @@ static int v4l2_openat(int dirfd, const char *path, int oflag, mode_t mode)
+ 	}
+ 	pw_thread_loop_unlock(file->loop);
+ 
+-	flags = SPA_FD_CLOEXEC;
+-	if (oflag & O_NONBLOCK)
+-		flags |= SPA_FD_NONBLOCK;
++	file->nonblock = (oflag & O_NONBLOCK) != 0;
++    flags = SPA_FD_CLOEXEC | SPA_FD_NONBLOCK | SPA_FD_EVENT_SEMAPHORE;
+ 
+ 	res = spa_system_eventfd_create(file->l->system, flags);
+ 	if (res < 0)
+@@ -1370,11 +1380,37 @@ static void on_stream_remove_buffer(void *data, struct pw_buffer *b)
+ 	file->n_buffers--;
+ }
+ 
++
+ static void on_stream_process(void *data)
+ {
+-	struct file *file = data;
+-	pw_log_debug("file:%d", file->fd);
+-	spa_system_eventfd_write(file->l->system, file->fd, 1);
++    struct file *file = data;
++    struct pw_buffer *packet;
++    while ((packet = pw_stream_dequeue_buffer(file->stream))) {
++        struct spa_data *plane = &packet->buffer->datas[0];
++        if (file->running && plane->data && plane->chunk &&
++            plane->chunk->offset <= plane->maxsize &&
++            plane->chunk->size <= plane->maxsize - plane->chunk->offset) {
++            for (unsigned i = 0; i < file->slots_count; i++) {
++                struct v4l2_buffer *slot = &file->slots[i];
++                if (!(slot->flags & V4L2_BUF_FLAG_QUEUED) || (slot->flags & V4L2_BUF_FLAG_DONE) ||
++                    plane->chunk->size != slot->length) continue;
++                memcpy((char *)file->slots_data + i * file->slot_stride,
++                       (char *)plane->data + plane->chunk->offset, slot->length);
++                struct timespec ts;
++                clock_gettime(CLOCK_MONOTONIC, &ts);
++                slot->timestamp.tv_sec = ts.tv_sec;
++                slot->timestamp.tv_usec = ts.tv_nsec / 1000;
++                slot->bytesused = slot->length;
++                slot->sequence = file->sequence++;
++                slot->flags |= V4L2_BUF_FLAG_DONE;
++                if (plane->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)
++                    slot->flags |= V4L2_BUF_FLAG_ERROR;
++                spa_system_eventfd_write(file->l->system, file->fd, 1);
++                break;
++            }
++        }
++        pw_stream_queue_buffer(file->stream, packet);
++    }
+ }
+ 
+ static const struct pw_stream_events stream_events = {
+@@ -1771,7 +1807,7 @@ static int connect_stream(struct file *file)
+ 			g->id,
+ 			PW_STREAM_FLAG_DONT_RECONNECT |
+ 			PW_STREAM_FLAG_AUTOCONNECT |
+-			PW_STREAM_FLAG_RT_PROCESS,
++			PW_STREAM_FLAG_MAP_BUFFERS,
+ 			params, 1);
+ 
+ 	pw_thread_loop_get_time (file->loop, &abstime,
+@@ -1942,186 +1978,128 @@ static int vidioc_s_priority(struct file *file, int fd, enum v4l2_priority *arg)
+ 	return 0;
+ }
+ 
+-static int vidioc_reqbufs(struct file *file, int fd, struct v4l2_requestbuffers *arg)
+-{
+-	int res;
+-
+-	pw_log_info("count: %u", arg->count);
+-	pw_log_info("type: %u", arg->type);
+-	pw_log_info("memory: %u", arg->memory);
+-#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
+-	pw_log_info("flags: %08x", arg->flags);
+-#endif
+ 
+-	if (arg->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+-		return -EINVAL;
+-	if (arg->memory != V4L2_MEMORY_MMAP)
+-		return -EINVAL;
+-
+-	pw_thread_loop_lock(file->loop);
+-
+-	if (file->n_buffers > 0 && file->reqbufs_fd != fd) {
+-		pw_log_info("%u fd:%d != %d", file->n_buffers, file->reqbufs_fd, fd);
+-		res = -EBUSY;
+-		goto exit_unlock;
+-	}
+-	if (arg->count == 0) {
+-		if (pw_array_get_len(&file->buffer_maps, struct buffer_map) != 0) {
+-			pw_log_info("fd:%d have maps", fd);
+-			res = -EBUSY;
+-			goto exit_unlock;
+-		}
+-		if (file->running) {
+-			pw_log_info("fd:%d running", fd);
+-			res = -EBUSY;
+-			goto exit_unlock;
+-		}
+-		res = disconnect_stream(file);
+-		file->reqbufs = 0;
+-		file->reqbufs_fd = -1;
+-	} else {
+-		file->reqbufs = arg->count;
+-
+-		if ((res = connect_stream(file)) < 0)
+-			goto exit_unlock;
+-
+-		arg->count = file->n_buffers;
+-		file->reqbufs_fd = fd;
+-	}
+-#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
+-	arg->flags = 0;
+-#endif
+-#ifdef V4L2_BUF_CAP_SUPPORTS_MMAP
+-	arg->capabilities = V4L2_BUF_CAP_SUPPORTS_MMAP;
+-#endif
+-	memset(arg->reserved, 0, sizeof(arg->reserved));
+-
+-	pw_log_info("result count: %u", arg->count);
++static void free_slots(struct file *file)
++{
++    if (file->slots_data)
++        globals.old_fops.munmap(file->slots_data, file->slot_stride * file->slots_count);
++    if (file->slots_fd >= 0) globals.old_fops.close(file->slots_fd);
++    file->slots_fd = -1;
++    file->slots_data = NULL;
++    file->slots_count = 0;
++    file->reqbufs_fd = -1;
++}
+ 
+-exit_unlock:
+-	if (res < 0)
+-		pw_log_info("error : %s", spa_strerror(res));
+-	pw_thread_loop_unlock(file->loop);
+-	return res;
++static int vidioc_reqbufs(struct file *file, int fd, struct v4l2_requestbuffers *arg)
++{
++    if (arg->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || arg->memory != V4L2_MEMORY_MMAP)
++        return -EINVAL;
++    pw_thread_loop_lock(file->loop);
++    int res = 0;
++    if (file->running || pw_array_get_len(&file->buffer_maps, struct buffer_map) ||
++        (file->slots_count && file->reqbufs_fd != fd)) {
++        res = -EBUSY;
++        goto done;
++    }
++    free_slots(file);
++    if (file->stream) disconnect_stream(file);
++    if (arg->count) {
++        unsigned count = SPA_MIN(arg->count, MAX_BUFFERS);
++        file->reqbufs = count;
++        if ((res = connect_stream(file)) < 0) goto done;
++        unsigned size = file->v4l2_format.fmt.pix.sizeimage;
++        size_t page = sysconf(_SC_PAGESIZE);
++        size_t stride = (size + page - 1) & ~(page - 1);
++        if (!size || stride > UINT32_MAX / count) { res = -EINVAL; goto fail; }
++        int mem = memfd_create("v4l2-app-slots", MFD_CLOEXEC);
++        if (mem < 0) { res = -errno; goto fail; }
++        file->slots_fd = mem;
++        if (ftruncate(mem, stride * count) < 0) { res = -errno; goto fail; }
++        void *data = globals.old_fops.mmap(NULL, stride * count, PROT_READ | PROT_WRITE, MAP_SHARED, mem, 0);
++        if (data == MAP_FAILED) { res = -errno; goto fail; }
++        file->slots_data = data;
++        file->slots_count = count;
++        file->slot_stride = stride;
++        file->reqbufs_fd = fd;
++        for (unsigned i = 0; i < count; i++)
++            file->slots[i] = (struct v4l2_buffer) {
++                .index=i, .type=arg->type, .memory=arg->memory, .m.offset=i * stride,
++                .length=size, .field=V4L2_FIELD_NONE, .flags=V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC,
++            };
++        arg->count = count;
++    }
++    arg->capabilities = V4L2_BUF_CAP_SUPPORTS_MMAP;
++    arg->flags = 0;
++    memset(arg->reserved, 0, sizeof(arg->reserved));
++    goto done;
++fail:
++    free_slots(file);
++    disconnect_stream(file);
++done:
++    pw_thread_loop_unlock(file->loop);
++    return res;
+ }
+ 
+ static int vidioc_querybuf(struct file *file, struct v4l2_buffer *arg)
+ {
+-	int res;
+-
+-	if (arg->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+-		return -EINVAL;
+-
+-	pw_thread_loop_lock(file->loop);
+-	if (arg->index >= file->n_buffers) {
+-		res = -EINVAL;
+-		goto exit_unlock;
+-	}
+-	*arg = file->buffers[arg->index].v4l2;
+-
+-	res = 0;
+-
+-exit_unlock:
+-	pw_thread_loop_unlock(file->loop);
+-
+-	return res;
++    pw_thread_loop_lock(file->loop);
++    int res = -EINVAL;
++    if (arg->type == V4L2_BUF_TYPE_VIDEO_CAPTURE && arg->index < file->slots_count) {
++        *arg = file->slots[arg->index];
++        res = 0;
++    }
++    pw_thread_loop_unlock(file->loop);
++    return res;
+ }
+ 
+ static int vidioc_qbuf(struct file *file, struct v4l2_buffer *arg)
+ {
+-	int res = 0;
+-	struct buffer *buf;
+-
+-	if (arg->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+-		return -EINVAL;
+-	if (arg->memory != V4L2_MEMORY_MMAP)
+-		return -EINVAL;
+-
+-	pw_thread_loop_lock(file->loop);
+-	if (arg->index >= file->n_buffers) {
+-		res = -EINVAL;
+-		goto exit;
+-	}
+-	buf = &file->buffers[arg->index];
+-
+-	if (SPA_FLAG_IS_SET(buf->v4l2.flags, V4L2_BUF_FLAG_QUEUED)) {
+-		res = -EINVAL;
+-		goto exit;
+-	}
+-
+-	SPA_FLAG_SET(buf->v4l2.flags, V4L2_BUF_FLAG_QUEUED);
+-	arg->flags = buf->v4l2.flags;
+-
+-	pw_stream_queue_buffer(file->stream, buf->buf);
+-exit:
+-	pw_log_debug("file:%d %d -> %d (%s)", file->fd, arg->index, res, spa_strerror(res));
+-	pw_thread_loop_unlock(file->loop);
+-
+-	return res;
++    pw_thread_loop_lock(file->loop);
++    int res = -EINVAL;
++    if (arg->type == V4L2_BUF_TYPE_VIDEO_CAPTURE && arg->memory == V4L2_MEMORY_MMAP &&
++        arg->index < file->slots_count) {
++        struct v4l2_buffer *slot = &file->slots[arg->index];
++        if ((slot->flags & V4L2_BUF_FLAG_MAPPED) && !(slot->flags & V4L2_BUF_FLAG_QUEUED)) {
++            slot->flags &= ~(V4L2_BUF_FLAG_DONE | V4L2_BUF_FLAG_ERROR);
++            slot->flags |= V4L2_BUF_FLAG_QUEUED;
++            *arg = *slot;
++            res = 0;
++        }
++    }
++    pw_thread_loop_unlock(file->loop);
++    return res;
+ }
++
+ static int vidioc_dqbuf(struct file *file, int fd, struct v4l2_buffer *arg)
+ {
+-	int res = 0;
+-	struct pw_buffer *b;
+-	struct buffer *buf;
+-	uint64_t val;
+-	struct spa_data *d;
+-	struct timespec ts;
+-
+-	if (arg->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+-		return -EINVAL;
+-	if (arg->memory != V4L2_MEMORY_MMAP)
+-		return -EINVAL;
+-
+-	pw_log_debug("file:%d (%d) %d", file->fd, fd,
+-			arg->index);
+-
+-	pw_thread_loop_lock(file->loop);
+-	if (arg->index >= file->n_buffers) {
+-		res = -EINVAL;
+-		goto exit_unlock;
+-	}
+-
+-	while (true) {
+-		if (!file->running) {
+-			res = -EINVAL;
+-			goto exit_unlock;
+-		}
+-
+-		b = pw_stream_dequeue_buffer(file->stream);
+-		if (b != NULL)
+-			break;
+-
+-		pw_thread_loop_unlock(file->loop);
+-		res = spa_system_eventfd_read(file->l->system, fd, &val);
+-		pw_thread_loop_lock(file->loop);
+-		if (res < 0)
+-			goto exit_unlock;
+-	}
+-
+-
+-	buf = b->user_data;
+-	d = &buf->buf->buffer->datas[0];
+-	SPA_FLAG_CLEAR(buf->v4l2.flags, V4L2_BUF_FLAG_QUEUED);
+-
+-	SPA_FLAG_UPDATE(buf->v4l2.flags, V4L2_BUF_FLAG_ERROR,
+-		SPA_FLAG_IS_SET(d->chunk->flags, SPA_CHUNK_FLAG_CORRUPTED));
+-
+-	SPA_FLAG_SET(buf->v4l2.flags, V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC);
+-	clock_gettime(CLOCK_MONOTONIC, &ts);
+-	buf->v4l2.timestamp.tv_sec = ts.tv_sec;
+-	buf->v4l2.timestamp.tv_usec = ts.tv_nsec / 1000;
+-
+-	buf->v4l2.field = V4L2_FIELD_NONE;
+-	buf->v4l2.bytesused = d->chunk->size;
+-	buf->v4l2.sequence = file->sequence++;
+-	*arg = buf->v4l2;
+-
+-exit_unlock:
+-	pw_log_debug("file:%d (%d) %d -> %d (%s)", file->fd, fd,
+-			arg->index, res, spa_strerror(res));
+-	pw_thread_loop_unlock(file->loop);
+-	return res;
++    if (arg->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || arg->memory != V4L2_MEMORY_MMAP)
++        return -EINVAL;
++    while (true) {
++        pw_thread_loop_lock(file->loop);
++        if (!file->running) {
++            pw_thread_loop_unlock(file->loop);
++            return -EINVAL;
++        }
++        struct v4l2_buffer *slot = NULL;
++        for (unsigned i=0; i<file->slots_count; i++) {
++            struct v4l2_buffer *candidate = &file->slots[i];
++            if ((candidate->flags & V4L2_BUF_FLAG_DONE) &&
++                (!slot || candidate->sequence < slot->sequence))
++                slot = candidate;
++        }
++        if (slot) {
++            uint64_t token;
++            spa_system_eventfd_read(file->l->system, fd, &token);
++            slot->flags &= ~(V4L2_BUF_FLAG_QUEUED | V4L2_BUF_FLAG_DONE);
++            *arg = *slot;
++            pw_thread_loop_unlock(file->loop);
++            return 0;
++        }
++        pw_thread_loop_unlock(file->loop);
++        if (file->nonblock) return -EAGAIN;
++        struct pollfd ready = { .fd=fd, .events=POLLIN };
++        if (poll(&ready, 1, -1) < 0) return -errno;
++    }
+ }
+ 
+ static int vidioc_streamon(struct file *file, int *arg)
+@@ -2158,9 +2136,8 @@ static int vidioc_streamoff(struct file *file, int *arg)
+ 		return -EINVAL;
+ 
+ 	pw_thread_loop_lock(file->loop);
+-	for (i = 0; i < file->n_buffers; i++) {
+-		struct buffer *buf = &file->buffers[i];
+-		SPA_FLAG_CLEAR(buf->v4l2.flags, V4L2_BUF_FLAG_QUEUED);
++	for (i = 0; i < file->slots_count; i++) {
++        file->slots[i].flags &= ~(V4L2_BUF_FLAG_QUEUED | V4L2_BUF_FLAG_DONE);
+ 	}
+ 	if (!file->running) {
+ 		res = 0;
+@@ -2169,6 +2146,8 @@ static int vidioc_streamoff(struct file *file, int *arg)
+ 	res = pw_stream_set_active(file->stream, false);
+ 	file->running = false;
+ 	file->sequence = 0;
++    uint64_t token;
++    while (spa_system_eventfd_read(file->l->system, file->fd, &token) == 0) {}
+ 
+ exit_unlock:
+ 	pw_thread_loop_unlock(file->loop);
+@@ -2541,99 +2520,46 @@ done:
+ 	return res;
+ }
+ 
+-static void *v4l2_mmap(void *addr, size_t length, int prot,
+-			int flags, int fd, off64_t offset)
+-{
+-	void *res;
+-	struct file *file;
+-	off64_t id;
+-	struct pw_map_range range;
+-	struct buffer *buf;
+-	struct spa_data *data;
+-	uint32_t fl;
+-
+-	if ((file = find_file(fd, &fl)) == NULL)
+-		return globals.old_fops.mmap(addr, length, prot, flags, fd, offset);
+ 
+-	pw_thread_loop_lock(file->loop);
+-	if (file->size == 0) {
+-		errno = EIO;
+-		res = MAP_FAILED;
+-		goto error_unlock;
+-	}
+-	id = offset / file->size;
+-	if ((id * file->size) != offset || file->size != length) {
+-		errno = EINVAL;
+-		res = MAP_FAILED;
+-		goto error_unlock;
+-	}
+-	buf = &file->buffers[id];
+-	data = &buf->buf->buffer->datas[0];
+-
+-        pw_map_range_init(&range, data->mapoffset, data->maxsize, 1024);
+-
+-	if (!SPA_FLAG_IS_SET(data->flags, SPA_DATA_FLAG_READABLE))
+-		prot &= ~PROT_READ;
+-	if (!SPA_FLAG_IS_SET(data->flags, SPA_DATA_FLAG_WRITABLE))
+-		prot &= ~PROT_WRITE;
+-
+-	if (data->data == NULL)
+-		res = globals.old_fops.mmap(addr, range.size, prot, flags, data->fd, range.offset);
+-	else
+-		res = data->data;
+-
+-	add_file_map(file, res);
+-	add_buffer_map(file, res, id);
+-	SPA_FLAG_SET(buf->v4l2.flags, V4L2_BUF_FLAG_MAPPED);
+-
+-	pw_log_info("file:%d addr:%p length:%zu prot:%d flags:%d fd:%"PRIi64
+-			" offset:%"PRIi64" (%u - %u) -> %p (%s)" ,
+-			file->fd, addr, length, prot, flags, data->fd, offset,
+-			range.offset, range.size,
+-			res, strerror(res == MAP_FAILED ? errno : 0));
+-
+-error_unlock:
+-	pw_thread_loop_unlock(file->loop);
+-	unref_file(file);
+-	return res;
++static void *v4l2_mmap(void *addr, size_t length, int prot, int flags, int fd, off64_t offset)
++{
++    uint32_t flags_lookup;
++    struct file *file = find_file(fd, &flags_lookup);
++    if (!file) return globals.old_fops.mmap(addr, length, prot, flags, fd, offset);
++    pw_thread_loop_lock(file->loop);
++    void *res = MAP_FAILED;
++    if (offset >= 0 && file->slot_stride && offset % file->slot_stride == 0 &&
++        offset / file->slot_stride < file->slots_count) {
++        unsigned index = offset / file->slot_stride;
++        struct v4l2_buffer *slot = &file->slots[index];
++        if (length == slot->length && !(slot->flags & V4L2_BUF_FLAG_MAPPED)) {
++            res = globals.old_fops.mmap(addr, length, prot, flags, file->slots_fd, offset);
++            if (res != MAP_FAILED) {
++                add_file_map(file, res);
++                add_buffer_map(file, res, index);
++                slot->flags |= V4L2_BUF_FLAG_MAPPED;
++            }
++        } else errno = EINVAL;
++    } else errno = EINVAL;
++    pw_thread_loop_unlock(file->loop);
++    unref_file(file);
++    return res;
+ }
+ 
+ static int v4l2_munmap(void *addr, size_t length)
+ {
+-	int res;
+-	struct buffer_map *bmap;
+-	struct buffer *buf;
+-	struct file *file;
+-	struct spa_data *data;
+-
+-	if ((file = remove_file_map(addr)) == NULL)
+-		return globals.old_fops.munmap(addr, length);
+-
+-	pw_thread_loop_lock(file->loop);
+-
+-	bmap = find_buffer_map(file, addr);
+-	if (bmap == NULL) {
+-		res = -EINVAL;
+-		goto exit_unlock;
+-	}
+-	buf = &file->buffers[bmap->id];
+-	data = &buf->buf->buffer->datas[0];
+-
+-	if (data->data == NULL)
+-		res = globals.old_fops.munmap(addr, length);
+-	else
+-		res = 0;
+-
+-	pw_log_info("addr:%p length:%zu -> %d (%s)", addr, length,
+-			res, strerror(res < 0 ? errno : 0));
+-
+-	buf->v4l2.flags &= ~V4L2_BUF_FLAG_MAPPED;
+-	remove_buffer_map(file, bmap);
+-
+-exit_unlock:
+-	pw_thread_loop_unlock(file->loop);
+-
+-	return res;
++    struct file *file = remove_file_map(addr);
++    int res = globals.old_fops.munmap(addr, length);
++    if (file) {
++        pw_thread_loop_lock(file->loop);
++        struct buffer_map *map = find_buffer_map(file, addr);
++        if (map) {
++            file->slots[map->id].flags &= ~(V4L2_BUF_FLAG_MAPPED | V4L2_BUF_FLAG_QUEUED | V4L2_BUF_FLAG_DONE);
++            remove_buffer_map(file, map);
++        }
++        pw_thread_loop_unlock(file->loop);
++    }
++    return res;
+ }
+ 
+ const struct fops fops = {

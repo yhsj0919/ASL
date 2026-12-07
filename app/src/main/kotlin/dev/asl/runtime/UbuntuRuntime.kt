@@ -18,8 +18,8 @@ internal fun linuxWindowChromeColor(dark: Boolean): Int =
     if (dark) 0xff1c1c1e.toInt() else 0xfff2f2f2.toInt()
 
 enum class InstallStep(val title: String, val description: String) {
-    CATALOG("读取发行信息", "从 DroidDeck 获取 Ubuntu ARM64 版本与校验值"),
-    DOWNLOAD("下载 Ubuntu", "保存运行时镜像，重试时复用已完成的下载"),
+    CATALOG("读取镜像信息", "确认 Ubuntu ARM64 版本和 SHA-256 校验值"),
+    DOWNLOAD("下载 Ubuntu 镜像", "保存镜像，重试时复用已完成的下载"),
     VERIFY("校验镜像", "核对 SHA-256"),
     EXTRACT("展开系统文件", "安装到 ASL 私有存储"),
     XWAYLAND("安装图形组件", "安装 Xwayland、窗口样式和图形会话组件"),
@@ -86,7 +86,7 @@ class UbuntuRuntime(private val context: Context) {
             return
         }
         report(InstallStep.CATALOG, null)
-        val release = JSONObject(url("https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/linuxfs-ubuntu.json").bufferedReader().use { it.readText() })
+        val release = JSONObject(context.assets.open("runtime/ubuntu-image.json").bufferedReader().use { it.readText() })
         val checksum = release.getString("sha256")
         require(checksum.matches(Regex("[0-9a-fA-F]{64}"))) { "发行信息中的 SHA-256 无效" }
         val size = release.optLong("size")
@@ -368,10 +368,26 @@ class UbuntuRuntime(private val context: Context) {
             installX11Asset(name, File(component, name))
         }
         installX11Asset("x11-session", File(component, "session"))
+        installVirtualCamera(system)
         installPortalConfiguration(system)
         installX11Asset("libddnatv-graphical.so", File(system, "usr/lib/libddnatv-graphical.so"))
         installWindowControlDefaults(system)
         graphicsMarker(system).writeText(graphicsBuild)
+    }
+
+    private fun installVirtualCamera(system: File) {
+        val camera = File(system, "opt/asl-camera")
+        installX11Asset("libasl-camera-v4l2.so", File(camera, "libasl-camera-v4l2.so"))
+        val device = File(camera, "devices/video0")
+        device.mkdirs()
+        File(device, "name").writeText("Android-Camera\n")
+        File(device, "dev").writeText("81:0\n")
+        val discovery = File(camera, "video4linux")
+        discovery.mkdirs()
+        val entry = File(discovery, "video0").toPath()
+        if (!Files.exists(entry, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            Files.createSymbolicLink(entry, File("../devices/video0").toPath())
+        }
     }
 
     internal fun openX11(
@@ -426,7 +442,17 @@ class UbuntuRuntime(private val context: Context) {
                     it.environment()["ASL_GETTEXT_LIBRARY"] = gettext.path
                     it.environment()["XDG_RUNTIME_DIR"] = "/run/asl-wayland-$display"
                     it.environment()["WAYLAND_DISPLAY"] = "wayland-0"
-                    if (dev.asl.camera.LinuxCamera.enabled(context)) it.environment()["ASL_WAIT_CAMERA"] = "1"
+                    if (dev.asl.camera.LinuxCamera.enabled(context)) {
+                        val environment = it.environment()
+                        environment["ASL_WAIT_CAMERA"] = "1"
+                        if (!File("/dev/video0").exists()) {
+                            val camera = File(root, "opt/asl-camera")
+                            val discovery = File(camera, "video4linux")
+                            environment["DDNATV_BINDS"] =
+                                "${shell.environment.getValue("DDNATV_BINDS")}|${discovery.path}:/sys/class/video4linux"
+                            environment["ASL_CAMERA_V4L2_LIBRARY"] = File(camera, "libasl-camera-v4l2.so").path
+                        }
+                    }
                     it.environment()["ASL_X11_DISPLAY"] = display.toString()
                     it.environment()["ASL_X11_DPI"] = dpi.toString()
                     it.environment()["ASL_GTK_PREFER_DARK"] = if (dark) "true" else "false"
@@ -507,6 +533,10 @@ class UbuntuRuntime(private val context: Context) {
                 Os.rename(pending.path, sources.path)
             }
         }
+        val (indexCode, indexOutput) = packageCommand(
+            listOf("/usr/bin/apt-get", "-o", "APT::Update::Error-Mode=any", "update"), system,
+        )
+        check(indexCode == 0) { "无法更新 Ubuntu 软件包索引\n$indexOutput" }
         val translations = File(system, "etc/dpkg/dpkg.cfg.d/zz-asl-chinese")
         translations.delete()
         val rules = "/usr/share/locale/zh*/LC_MESSAGES/*.mo"

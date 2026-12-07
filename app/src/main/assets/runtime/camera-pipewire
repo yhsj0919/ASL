@@ -8,6 +8,6 @@ for plugin in jpegparse jpegdec videorate pipewiresink; do
     fi
 done
 
-python3 /opt/asl-camera/stream.py |
-    gst-launch-1.0 -q fdsrc is-live=true do-timestamp=true ! jpegparse ! jpegdec ! videoconvert ! \
-    videorate ! video/x-raw,format=YUY2,framerate=10/1 ! pipewiresink mode=provide sync=false use-bufferpool=true stream-properties='props,media.class=Video/Source,media.role=Camera,node.name=asl_camera,node.description=Android-Camera'
+# The session owns the publisher PID. Let its TERM reach GStreamer directly.
+exec gst-launch-1.0 -q fdsrc is-live=true do-timestamp=true ! jpegparse ! jpegdec ! videoconvert ! \
+    videorate ! video/x-raw,format=YUY2,framerate=10/1 ! pipewiresink mode=provide sync=false use-bufferpool=true stream-properties='props,media.class=Video/Source,media.role=Camera,node.name=asl_camera,node.description=Android-Camera' < <(exec python3 /opt/asl-camera/stream.py)
