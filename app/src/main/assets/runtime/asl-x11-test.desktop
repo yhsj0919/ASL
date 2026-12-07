@@ -2,6 +2,6 @@
 Type=Application
 Name=X11 Window Test
 Name[zh_CN]=X11 窗口测试
-Exec=/usr/bin/xmessage -center -buttons Close:0 -default Close "ASL independent X11 window"
-TryExec=/usr/bin/xmessage
+Exec=/usr/bin/env GDK_BACKEND=x11 /usr/bin/python3 /opt/asl-x11/asl-x11-test.py
+TryExec=/usr/bin/python3
 Terminal=false

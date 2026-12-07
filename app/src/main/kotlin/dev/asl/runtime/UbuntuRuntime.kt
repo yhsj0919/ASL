@@ -35,6 +35,7 @@ class UbuntuRuntime(private val context: Context) {
     val installedVersion get() = File(root, ".asl-ready").takeIf { it.isFile }?.readText()?.trim()
     val chineseReady get() = File(root, ".asl-zh-cn").isFile && File(root, "usr/bin/ibus-daemon").canExecute() &&
         File(root, "usr/libexec/at-spi-bus-launcher").canExecute() &&
+        File(root, "usr/bin/glib-compile-schemas").canExecute() &&
         File(root, "usr/lib/aarch64-linux-gnu/girepository-1.0/Atspi-2.0.typelib").isFile &&
         File(root, "etc/dpkg/dpkg.cfg.d/zz-asl-chinese").isFile &&
         File(root, "opt/asl-locale/zh_CN.utf8/LC_CTYPE").isFile
@@ -249,11 +250,8 @@ class UbuntuRuntime(private val context: Context) {
 
     internal fun applications(): List<LinuxApplication> {
         val entry = File(root, "usr/local/share/applications/asl-x11-test.desktop")
-        if (!entry.isFile) {
-            entry.parentFile?.mkdirs()
-            context.assets.open("runtime/asl-x11-test.desktop").use { input ->
-                entry.outputStream().use { input.copyTo(it) }
-            }
+        if (!entry.isFile || entry.useLines { it.any { line -> line.startsWith("Exec=/usr/bin/xmessage ") } }) {
+            installX11Asset("asl-x11-test.desktop", entry)
         }
         return LinuxApplications(root).list()
     }
@@ -271,14 +269,13 @@ class UbuntuRuntime(private val context: Context) {
         val (status, output) = packageCommand(listOf(
             "/usr/bin/bash", "-c", """
                 for ((attempt=0; attempt<30; attempt++)); do
-                    if gdbus call --session --timeout 1 --dest org.freedesktop.DBus \
-                        --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetId \
-                        >/dev/null 2>&1; then
+                    if reply=$(/usr/bin/dbus-send --session --print-reply --reply-timeout=1000 \
+                        --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetId 2>&1); then
                         exit 0
                     fi
                     sleep .1
                 done
-                echo "D-Bus session socket did not become ready" >&2
+                printf '%s\n' "${'$'}reply" >&2
                 exit 1
             """.trimIndent(),
         ))
@@ -368,10 +365,11 @@ class UbuntuRuntime(private val context: Context) {
             installX11Asset(name, File(component, name))
         }
         installX11Asset("x11-session", File(component, "session"))
+        installX11Asset("asl-x11-test.py", File(component, "asl-x11-test.py"))
+        installX11Asset("performance-test.py", File(component, "performance-test.py"))
         installVirtualCamera(system)
         installPortalConfiguration(system)
         installX11Asset("libddnatv-graphical.so", File(system, "usr/lib/libddnatv-graphical.so"))
-        installWindowControlDefaults(system)
         graphicsMarker(system).writeText(graphicsBuild)
     }
 
@@ -401,6 +399,7 @@ class UbuntuRuntime(private val context: Context) {
         dark: Boolean,
     ): Process {
         if (!graphicsReady(root)) installWindowComponents(root)
+        installWindowControlDefaults(root)
         linkChineseLanguagePack()
         val machineId = File(root, "etc/machine-id")
         if (!(machineId.takeIf { it.isFile }?.readText()?.trim().orEmpty()).matches(Regex("[0-9a-f]{32}"))) {
@@ -545,7 +544,7 @@ class UbuntuRuntime(private val context: Context) {
         val commands = listOf(
             listOf("/usr/bin/apt-get", "-o", "DPkg::Options::=--path-include=$rules", "--no-remove", "--no-install-recommends", "-y", "install",
                 "locales", "fontconfig", "fonts-wqy-microhei", "language-pack-zh-hans", "language-pack-gnome-zh-hans",
-                "ibus", "ibus-gtk3", "gir1.2-ibus-1.0", "at-spi2-core", "gir1.2-atspi-2.0", "python3-gi"),
+                "ibus", "ibus-gtk3", "gir1.2-ibus-1.0", "at-spi2-core", "gir1.2-atspi-2.0", "gir1.2-gtk-3.0", "python3-gi", "libglib2.0-bin"),
             listOf("/usr/bin/sed", "-i", "s/^# *zh_CN.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/", "/etc/locale.gen"),
             listOf("/usr/sbin/locale-gen", "zh_CN.UTF-8"),
             // The native runtime sets LOCPATH, so glibc loads locale directories instead of the archive.

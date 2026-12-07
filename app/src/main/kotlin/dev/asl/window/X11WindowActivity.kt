@@ -148,7 +148,9 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
     private val graphicsBackend by lazy {
         val id = intent.data?.takeIf { it.scheme == "asl" && it.authority == "application" }
             ?.pathSegments?.singleOrNull()
-        GraphicsBackend.read(this, id)
+        val requested = intent.data?.takeIf { it.scheme == "asl" && it.authority == "performance" }
+            ?.lastPathSegment
+        GraphicsBackend.entries.firstOrNull { it.name == requested } ?: GraphicsBackend.read(this, id)
     }
     private lateinit var log: File
     private lateinit var command: List<String>

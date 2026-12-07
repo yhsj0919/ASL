@@ -52,6 +52,7 @@ class OfflineInstallActivity : ComponentActivity() {
                 var candidate by remember { mutableStateOf<Package?>(null) }
                 var busy by remember { mutableStateOf(false) }
                 var result by remember { mutableStateOf<String?>(null) }
+                var missingDependencies by remember { mutableStateOf<List<String>>(emptyList()) }
                 val scope = rememberCoroutineScope()
                 BackHandler(enabled = busy) {}
                 val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { chosen ->
@@ -62,6 +63,7 @@ class OfflineInstallActivity : ComponentActivity() {
                     busy = true
                     result = null
                     candidate = null
+                    missingDependencies = emptyList()
                     try {
                         candidate = withContext(Dispatchers.IO) { inspect(source) }
                     } catch (cancelled: CancellationException) {
@@ -85,30 +87,19 @@ class OfflineInstallActivity : ComponentActivity() {
                                 busy = true
                                 scope.launch {
                                     try {
+                                        val allowedDownloads = missingDependencies
+                                        val dependencies = withContext(Dispatchers.IO) { downloadsFor(pkg) }
+                                        if (dependencies.isNotEmpty() && dependencies != allowedDownloads) {
+                                            missingDependencies = dependencies
+                                            result = null
+                                            return@launch
+                                        }
                                         val output = withContext(Dispatchers.IO) {
-                                            val methods = File(pkg.file, "apt-methods").apply { mkdirs() }
-                                            for (name in listOf("copy", "file", "store")) {
-                                                val link = File(methods, name).toPath()
-                                                if (!java.nio.file.Files.isSymbolicLink(link)) {
-                                                    java.nio.file.Files.createSymbolicLink(
-                                                        link, java.nio.file.Path.of("../../../usr/lib/apt/methods/$name"),
-                                                    )
-                                                }
-                                            }
-                                            val install = runtime.packageCommand(listOf(
-                                                "/usr/bin/apt-get", "-o", "Dir::Bin::Methods=/.asl-packages/${pkg.file.name}/apt-methods",
-                                                "--no-remove", "-y", "install", pkg.guestPath,
-                                            ))
-                                            if (install.first != 0) install else {
-                                                val status = runtime.packageCommand(listOf(
-                                                    "/usr/bin/dpkg-query", "-W", "-f=\${Status} \${Version}", "--", pkg.name,
-                                                ))
-                                                if (status.first == 0 && status.second == "install ok installed ${pkg.version}") install
-                                                else 1 to (install.second + "\n" + status.second)
-                                            }
+                                            install(pkg, allowDownloads = dependencies.isNotEmpty())
                                         }
                                         if (output.first == 0) {
                                             candidate = null
+                                            missingDependencies = emptyList()
                                             selected = null
                                             pkg.file.deleteRecursively()
                                             result = if (updating) "已更新 ${pkg.name} 至 ${pkg.version}" else "已安装 ${pkg.name} ${pkg.version}"
@@ -121,7 +112,11 @@ class OfflineInstallActivity : ComponentActivity() {
                                         busy = false
                                     }
                                 }
-                            }) { Text(if (updating) "确认更新" else "确认安装") }
+                            }) { Text(when {
+                                missingDependencies.isNotEmpty() -> "联网补齐并安装"
+                                updating -> "确认更新"
+                                else -> "确认安装"
+                            }) }
                         }
                     },
                 ) {
@@ -151,11 +146,54 @@ class OfflineInstallActivity : ComponentActivity() {
                             else -> "使用 Ubuntu 已有的依赖和软件包缓存。"
                         })
                     }
+                    if (missingDependencies.isNotEmpty()) {
+                        Text("缺少依赖：${missingDependencies.joinToString("、")}。可从 Ubuntu 已配置的软件源下载后继续。")
+                    }
                     result?.let { Text(it) }
 
                 }
             }
         }
+    }
+
+    private fun aptInstall(pkg: Package, vararg options: String) =
+        listOf("/usr/bin/apt-get", *options, "--no-remove", "--no-install-recommends", "-y", "install", pkg.guestPath)
+
+    private fun downloadsFor(pkg: Package): List<String> {
+        val (code, output) = runtime.packageCommand(aptInstall(pkg, "--print-uris"))
+        check(code == 0) { "无法解析软件包依赖\n$output" }
+        return output.lineSequence().mapNotNull { line ->
+            // APT reports the URI and archive filename for each package it still needs.
+            if (!line.startsWith("'")) return@mapNotNull null
+            val end = line.indexOf('\'', 1)
+            if (end < 0) return@mapNotNull null
+            val scheme = line.substring(1, end).substringBefore(':')
+            if (scheme in setOf("file", "copy", "store")) return@mapNotNull null
+            line.substring(end + 1).trimStart().substringBefore(' ').substringBefore('_').ifBlank { null }
+        }.distinct().sorted().toList()
+    }
+
+    private fun install(pkg: Package, allowDownloads: Boolean): Pair<Int, String> {
+        val command = if (allowDownloads) aptInstall(pkg) else {
+            // APT still needs the file transport to import the selected local archive.
+            val methods = File(pkg.file, "apt-methods").apply { mkdirs() }
+            for (name in listOf("copy", "file", "store")) {
+                val link = File(methods, name).toPath()
+                if (!java.nio.file.Files.isSymbolicLink(link)) {
+                    java.nio.file.Files.createSymbolicLink(
+                        link, File("../../../usr/lib/apt/methods/$name").toPath(),
+                    )
+                }
+            }
+            aptInstall(pkg, "-o", "Dir::Bin::Methods=/.asl-packages/${pkg.file.name}/apt-methods")
+        }
+        val install = runtime.packageCommand(command)
+        if (install.first != 0) return install
+        val status = runtime.packageCommand(listOf(
+            "/usr/bin/dpkg-query", "-W", "-f=\${Status} \${Version}", "--", pkg.name,
+        ))
+        return if (status.first == 0 && status.second == "install ok installed ${pkg.version}") install
+            else 1 to (install.second + "\n" + status.second)
     }
 
     private fun inspect(uri: Uri): Package {

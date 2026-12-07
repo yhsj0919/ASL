@@ -29,6 +29,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 internal fun HomeScreen(runtime: UbuntuRuntime) {
     var destination by rememberSaveable { mutableStateOf(MainDestination.DASHBOARD) }
     var settings by rememberSaveable { mutableStateOf(false) }
+    var performance by rememberSaveable { mutableStateOf(false) }
     var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.MAIN) }
     fun closeSettingsPage() {
         if (settingsPage != SettingsPage.MAIN) settingsPage = SettingsPage.MAIN else settings = false
@@ -54,8 +55,12 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
     val terminal = remember(shell, context) { shell?.let { UbuntuTerminal(context, it) } }
     DisposableEffect(terminal) { onDispose { terminal?.close() } }
 
-    BackHandler(settings || (destination != MainDestination.DASHBOARD && !keyboardVisible)) {
-        if (settings) closeSettingsPage() else destination = MainDestination.DASHBOARD
+    BackHandler(settings || performance || (destination != MainDestination.DASHBOARD && !keyboardVisible)) {
+        when {
+            performance -> performance = false
+            settings -> closeSettingsPage()
+            else -> destination = MainDestination.DASHBOARD
+        }
     }
     val colors = MiuixTheme.colorScheme
     val pageColor = when {
@@ -68,10 +73,14 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
         topBar = {
             SmallTopAppBar(
                 color = pageColor,
-                title = if (settings) settingsPage.title else destination.label,
+                title = when {
+                    performance -> "性能测试"
+                    settings -> settingsPage.title
+                    else -> destination.label
+                },
                 navigationIcon = {
-                    if (settings) IconButton(
-                        onClick = ::closeSettingsPage,
+                    if (settings || performance) IconButton(
+                        onClick = { if (performance) performance = false else closeSettingsPage() },
                         modifier = Modifier.padding(start = 12.dp),
                         minWidth = 48.dp,
                         minHeight = 48.dp,
@@ -80,7 +89,7 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                     }
                 },
                 actions = {
-                    if (!settings && destination == MainDestination.APPLICATIONS) {
+                    if (!settings && !performance && destination == MainDestination.APPLICATIONS) {
                         IconButton(onClick = { createTerminalShortcut = true }) {
                             Icon(AddShortcutIcon, contentDescription = "创建命令快捷方式")
                         }
@@ -88,14 +97,14 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                             context.startActivity(android.content.Intent(context, OfflineInstallActivity::class.java))
                         }) { Icon(InstallPackageIcon, contentDescription = "离线安装") }
                     }
-                    if (!settings) IconButton(onClick = { settings = true }) {
+                    if (!settings && !performance) IconButton(onClick = { settings = true }) {
                         Icon(SettingsIcon, contentDescription = "设置")
                     }
                 },
             )
         },
         bottomBar = {
-            if (!settings && !keyboardVisible) NavigationBar(color = MiuixTheme.colorScheme.surface) {
+            if (!settings && !performance && !keyboardVisible) NavigationBar(color = MiuixTheme.colorScheme.surface) {
                 MainDestination.entries.forEach { item ->
                     NavigationBarItem(
                         selected = item == destination, onClick = { destination = item },
@@ -109,7 +118,9 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
         val defaultsScroll = rememberScrollState()
         val settingsScroll = if (settingsPage == SettingsPage.DEFAULTS) defaultsScroll else mainSettingsScroll
         val content = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()
-        if (!settings && destination == MainDestination.TERMINAL) {
+        if (performance) {
+            PerformanceTestPage(content)
+        } else if (!settings && destination == MainDestination.TERMINAL) {
             terminal?.let { session -> AndroidView(factory = { session.view }, modifier = content) }
         } else if (settings && (settingsPage == SettingsPage.RENDERING || settingsPage == SettingsPage.SANDBOX)) {
             Box(content, contentAlignment = Alignment.TopCenter) {
@@ -179,8 +190,13 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                         Text("Ubuntu", style = MiuixTheme.textStyles.title2)
                         Text("运行时已就绪")
                         Button(onClick = { destination = MainDestination.TERMINAL }) { Text("打开终端") }
+                        Card(Modifier.fillMaxWidth()) {
+                            AssociationRow("性能测试", "›") { performance = true }
+                        }
                     }
-                    else -> ApplicationGrid(runtime, shortcutsVersion)
+                    else -> {
+                        ApplicationGrid(runtime, shortcutsVersion)
+                    }
                 }
             }
         }

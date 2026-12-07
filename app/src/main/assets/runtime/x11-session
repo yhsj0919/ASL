@@ -193,6 +193,7 @@ if [[ "$backend" == malibridge ]]; then
         export LD_LIBRARY_PATH="$ASL_MALIBRIDGE_MESA_LIBRARIES:${LD_LIBRARY_PATH:-}"
     fi
 fi
+export ASL_SELECTED_GPU_BACKEND="$backend"
 printf 'ASL graphics: requested=%s selected=%s device=%s\n' "${ASL_GPU_MODE:-AUTO}" "$backend" "${device:-llvmpipe}"
 # Relaunch requests reuse this session's display and authentication.
 if [[ ( "$backend" == manet || "$backend" == malibridge || "$backend" == venus ) && -n "${ASL_VA_LIBRARIES:-}" ]]; then
