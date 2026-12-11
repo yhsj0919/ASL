@@ -12,8 +12,8 @@ android {
         applicationId 'dev.asl'
         minSdk 35
         targetSdk 35
-        versionCode 3
-        versionName '0.1.2'
+        versionCode 4
+        versionName '0.1.3'
         ndk { abiFilters 'arm64-v8a' }
     }
 
@@ -42,3 +42,34 @@ dependencies {
 }
 
 
+
+def compositorInputs = rootProject.file("dependencies/native/compositor-build.json")
+def compositorLibrary = file("src/main/jniLibs/arm64-v8a/libdroiddeckwayland.so")
+def compositorPatches = [
+    "asl-native-verified-baseline.patch",
+    "asl-dmabuf-gpu-acquire.patch",
+].collect { rootProject.file("dependencies/patches/native/$it") }
+def verifyOrdinaryCompositor = tasks.register("verifyOrdinaryCompositor") {
+    inputs.files(compositorInputs, compositorLibrary, compositorPatches)
+    doLast {
+        def expected = new groovy.json.JsonSlurper().parse(compositorInputs)
+        def sha256 = { File path ->
+            java.security.MessageDigest.getInstance("SHA-256").digest(path.bytes).encodeHex().toString()
+        }
+        if (compositorPatches.any { expected.patches[it.name] != sha256(it) } ||
+                expected.library != sha256(compositorLibrary)) {
+            throw new GradleException("Ordinary compositor inputs changed. Run dependencies/native/build-compositor.ps1 before packaging.")
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn verifyOrdinaryCompositor }
+def aslNativeSource = providers.gradleProperty("aslNativeSource")
+tasks.register("rebuildOrdinaryCompositor", Exec) {
+    onlyIf { aslNativeSource.isPresent() }
+    commandLine "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", rootProject.file("dependencies/native/build-compositor.ps1"),
+        "-NativeSource", aslNativeSource.getOrElse("")
+}
+verifyOrdinaryCompositor.configure {
+    if (aslNativeSource.isPresent()) dependsOn("rebuildOrdinaryCompositor")
+}

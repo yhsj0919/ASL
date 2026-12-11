@@ -1,0 +1,2 @@
+dependencies/patches/native/asl-native-verified-baseline.patch text eol=lf
+dependencies/patches/native/asl-dmabuf-gpu-acquire.patch text eol=lf

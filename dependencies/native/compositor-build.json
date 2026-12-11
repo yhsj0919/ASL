@@ -1,0 +1,8 @@
+{
+    "revision":  "c6169cba808d82f4d247b00bf01827506c1db54d",
+    "patches":  {
+                    "asl-native-verified-baseline.patch":  "13aa29ae2ffcf942b4bba539bef05f7250aeeadb3ff93f7476eb590a06324132",
+                    "asl-dmabuf-gpu-acquire.patch":  "d168287c5de1c55d0e43c1241c57c43f2c91e3c1338a726d7dc11dc2ceaac832"
+                },
+    "library":  "6be6dea6ed37357afd8502d93e47563eeb5f5a80797b4c23884b8cd1285fea10"
+}

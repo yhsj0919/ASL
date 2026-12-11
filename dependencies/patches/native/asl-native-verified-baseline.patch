@@ -1,0 +1,3219 @@
+diff --git a/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c b/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
+index c3b5d69..f11fa3e 100644
+--- a/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
++++ b/app/src/main/cpp/waylandcomp/src/ahb_swapchain.c
+@@ -63,6 +63,7 @@ struct released { uint64_t id; int fd; };
+ static pthread_mutex_t g_rel_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct released *g_rel;
+ static int g_rel_n, g_rel_cap;
++static struct wl_event_source *g_rel_source;
+ static int g_rel_pipe[2] = {-1, -1};
+ 
+ struct chain_seen { struct wl_client *client; int w, h; uint32_t image_count; uint64_t modifier; uint32_t format; };
+@@ -173,6 +174,11 @@ static int on_release_pipe(int fd, uint32_t mask, void *data) {
+ 
+ void ahb_swapchain_layer_released(void *token, int release_fd) {
+     pthread_mutex_lock(&g_rel_lock);
++    if (g_rel_pipe[1] < 0) {
++        pthread_mutex_unlock(&g_rel_lock);
++        if (release_fd >= 0) close(release_fd);
++        return;
++    }
+     if (g_rel_n == g_rel_cap) {
+         int cap = g_rel_cap ? g_rel_cap * 2 : 16;
+         struct released *n = realloc(g_rel, (size_t)cap * sizeof(*n));
+@@ -180,8 +186,9 @@ void ahb_swapchain_layer_released(void *token, int release_fd) {
+         g_rel = n; g_rel_cap = cap;
+     }
+     g_rel[g_rel_n++] = (struct released){(uint64_t)(uintptr_t)token, release_fd};
++    char c = 1;
++    if (write(g_rel_pipe[1], &c, 1) < 0) {}
+     pthread_mutex_unlock(&g_rel_lock);
+-    if (g_rel_pipe[1] >= 0) { char c = 1; if (write(g_rel_pipe[1], &c, 1) < 0) {} }
+ }
+ 
+ 
+@@ -426,7 +433,7 @@ void ahb_swapchain_init(struct wl_display *display) {
+         g_rel_pipe[0] = g_rel_pipe[1] = -1;
+         return;
+     }
+-    wl_event_loop_add_fd(g_loop, g_rel_pipe[0], WL_EVENT_READABLE, on_release_pipe, NULL);
++    g_rel_source = wl_event_loop_add_fd(g_loop, g_rel_pipe[0], WL_EVENT_READABLE, on_release_pipe, NULL);
+     if (!wl_global_create(display, &droiddeck_ahb_v1_interface, 2, NULL, bind_ahb)) {
+         droiddeck_log("error", "zero-copy: droiddeck_ahb_v1 global creation failed");
+         return;
+@@ -435,3 +442,18 @@ void ahb_swapchain_init(struct wl_display *display) {
+     droiddeck_log("layer", "zero-copy: droiddeck_ahb_v1 version 2 advertised (games built for it present their own gralloc buffers while the switch is on)");
+     ahb_swapchain_set_mode(g_zero_copy, 0);
+ }
++
++void ahb_swapchain_shutdown(void) {
++    if (g_rel_source) wl_event_source_remove(g_rel_source);
++    pthread_mutex_lock(&g_rel_lock);
++    for (int i = 0; i < 2; i++) {
++        if (g_rel_pipe[i] >= 0) close(g_rel_pipe[i]);
++        g_rel_pipe[i] = -1;
++    }
++    for (int i = 0; i < g_rel_n; i++)
++        if (g_rel[i].fd >= 0) close(g_rel[i].fd);
++    free(g_rel);
++    g_rel = NULL;
++    g_rel_n = g_rel_cap = 0;
++    pthread_mutex_unlock(&g_rel_lock);
++}
+diff --git a/app/src/main/cpp/waylandcomp/src/blend_frag.h b/app/src/main/cpp/waylandcomp/src/blend_frag.h
+index e2f9752..03168d0 100644
+--- a/app/src/main/cpp/waylandcomp/src/blend_frag.h
++++ b/app/src/main/cpp/waylandcomp/src/blend_frag.h
+@@ -1,21 +1,133 @@
+-	 #pragma once
+-const uint32_t blend_frag_code[] = {
+-	0x07230203,0x00010000,0x0008000b,0x00000014,0x00000000,0x00020011,0x00000001,0x0006000b,
+-	0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
+-	0x0007000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x00000009,0x00000011,0x00030010,
+-	0x00000004,0x00000007,0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,
+-	0x00000000,0x00050005,0x00000009,0x4374756f,0x726f6c6f,0x00000000,0x00040005,0x0000000d,
+-	0x66727553,0x00656361,0x00030005,0x00000011,0x00007675,0x00040047,0x00000009,0x0000001e,
+-	0x00000000,0x00040047,0x0000000d,0x00000021,0x00000000,0x00040047,0x0000000d,0x00000022,
+-	0x00000000,0x00040047,0x00000011,0x0000001e,0x00000000,0x00020013,0x00000002,0x00030021,
+-	0x00000003,0x00000002,0x00030016,0x00000006,0x00000020,0x00040017,0x00000007,0x00000006,
+-	0x00000004,0x00040020,0x00000008,0x00000003,0x00000007,0x0004003b,0x00000008,0x00000009,
+-	0x00000003,0x00090019,0x0000000a,0x00000006,0x00000001,0x00000000,0x00000000,0x00000000,
+-	0x00000001,0x00000000,0x0003001b,0x0000000b,0x0000000a,0x00040020,0x0000000c,0x00000000,
+-	0x0000000b,0x0004003b,0x0000000c,0x0000000d,0x00000000,0x00040017,0x0000000f,0x00000006,
+-	0x00000002,0x00040020,0x00000010,0x00000001,0x0000000f,0x0004003b,0x00000010,0x00000011,
+-	0x00000001,0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,
+-	0x0004003d,0x0000000b,0x0000000e,0x0000000d,0x0004003d,0x0000000f,0x00000012,0x00000011,
+-	0x00050057,0x00000007,0x00000013,0x0000000e,0x00000012,0x0003003e,0x00000009,0x00000013,
+-	0x000100fd,0x00010038
++static const uint32_t blend_frag_code[] = {
++    0x07230203, 0x00010000, 0x000d000a, 0x00000160, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
++    0x00000032, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e,
++    0x00000000, 0x00000001, 0x0008000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000057,
++    0x000000cd, 0x000000d5, 0x00030010, 0x00000004, 0x00000007, 0x00050048, 0x0000000f, 0x00000000,
++    0x00000023, 0x00000000, 0x00050048, 0x0000000f, 0x00000001, 0x00000023, 0x00000010, 0x00050048,
++    0x0000000f, 0x00000002, 0x00000023, 0x00000020, 0x00050048, 0x0000000f, 0x00000003, 0x00000023,
++    0x00000030, 0x00030047, 0x0000000f, 0x00000002, 0x00040047, 0x00000057, 0x0000000b, 0x0000000f,
++    0x00040047, 0x0000008c, 0x00000022, 0x00000000, 0x00040047, 0x0000008c, 0x00000021, 0x00000000,
++    0x00040047, 0x000000cd, 0x0000001e, 0x00000000, 0x00040047, 0x000000d5, 0x0000001e, 0x00000000,
++    0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020,
++    0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040017, 0x0000000e, 0x00000006, 0x00000004,
++    0x0006001e, 0x0000000f, 0x0000000e, 0x0000000e, 0x0000000e, 0x0000000e, 0x00040020, 0x00000010,
++    0x00000009, 0x0000000f, 0x0004003b, 0x00000010, 0x00000011, 0x00000009, 0x00040015, 0x00000012,
++    0x00000020, 0x00000001, 0x0004002b, 0x00000012, 0x00000013, 0x00000002, 0x00040020, 0x00000014,
++    0x00000009, 0x0000000e, 0x0004002b, 0x00000006, 0x0000001c, 0x3f000000, 0x0004002b, 0x00000012,
++    0x00000020, 0x00000003, 0x00040015, 0x00000021, 0x00000020, 0x00000000, 0x0004002b, 0x00000021,
++    0x00000022, 0x00000000, 0x00040020, 0x00000023, 0x00000009, 0x00000006, 0x0004002b, 0x00000021,
++    0x00000028, 0x00000001, 0x0004002b, 0x00000006, 0x0000003c, 0x00000000, 0x0005002c, 0x00000007,
++    0x0000003d, 0x0000003c, 0x0000003c, 0x0004002b, 0x00000021, 0x0000004e, 0x00000002, 0x00020014,
++    0x00000051, 0x00040020, 0x00000056, 0x00000001, 0x0000000e, 0x0004003b, 0x00000056, 0x00000057,
++    0x00000001, 0x0004002b, 0x00000006, 0x0000005b, 0x3ecccccd, 0x0004002b, 0x00000006, 0x00000065,
++    0xbf000000, 0x0004002b, 0x00000021, 0x00000070, 0x00000003, 0x0004002b, 0x00000012, 0x00000077,
++    0x00000001, 0x00090019, 0x00000089, 0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000,
++    0x00000001, 0x00000000, 0x0003001b, 0x0000008a, 0x00000089, 0x00040020, 0x0000008b, 0x00000000,
++    0x0000008a, 0x0004003b, 0x0000008b, 0x0000008c, 0x00000000, 0x0004002b, 0x00000012, 0x0000008e,
++    0x00000000, 0x00040017, 0x00000090, 0x00000012, 0x00000002, 0x0004002b, 0x00000006, 0x000000c4,
++    0x3f6147ae, 0x0004002b, 0x00000006, 0x000000c5, 0x3f7ae148, 0x00040020, 0x000000cc, 0x00000003,
++    0x0000000e, 0x0004003b, 0x000000cc, 0x000000cd, 0x00000003, 0x00040020, 0x000000d4, 0x00000001,
++    0x00000007, 0x0004003b, 0x000000d4, 0x000000d5, 0x00000001, 0x0004002b, 0x00000006, 0x000000dd,
++    0x3f800000, 0x0004002b, 0x00000006, 0x000000e4, 0xbf333333, 0x0004002b, 0x00000006, 0x000000e5,
++    0x3f333333, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005,
++    0x00060041, 0x00000023, 0x0000004c, 0x00000011, 0x00000020, 0x00000028, 0x0004003d, 0x00000006,
++    0x0000004d, 0x0000004c, 0x00060041, 0x00000023, 0x0000004f, 0x00000011, 0x00000020, 0x0000004e,
++    0x0004003d, 0x00000006, 0x00000050, 0x0000004f, 0x000500ba, 0x00000051, 0x00000052, 0x00000050,
++    0x0000003c, 0x000300f7, 0x00000054, 0x00000000, 0x000400fa, 0x00000052, 0x00000053, 0x000000d0,
++    0x000200f8, 0x00000053, 0x0004003d, 0x0000000e, 0x00000058, 0x00000057, 0x0007004f, 0x00000007,
++    0x00000059, 0x00000058, 0x00000058, 0x00000000, 0x00000001, 0x00050085, 0x00000006, 0x0000005c,
++    0x0000004d, 0x0000005b, 0x00050050, 0x00000007, 0x0000005d, 0x0000003c, 0x0000005c, 0x00050083,
++    0x00000007, 0x0000005e, 0x00000059, 0x0000005d, 0x00050041, 0x00000014, 0x000000f4, 0x00000011,
++    0x00000013, 0x0004003d, 0x0000000e, 0x000000f5, 0x000000f4, 0x0007004f, 0x00000007, 0x000000f6,
++    0x000000f5, 0x000000f5, 0x00000002, 0x00000003, 0x0007004f, 0x00000007, 0x000000f9, 0x000000f5,
++    0x000000f5, 0x00000000, 0x00000001, 0x00050083, 0x00000007, 0x000000fa, 0x000000f6, 0x000000f9,
++    0x0005008e, 0x00000007, 0x000000fb, 0x000000fa, 0x0000001c, 0x00060041, 0x00000023, 0x000000fc,
++    0x00000011, 0x00000020, 0x00000022, 0x0004003d, 0x00000006, 0x000000fd, 0x000000fc, 0x00050051,
++    0x00000006, 0x000000ff, 0x000000fb, 0x00000000, 0x00050051, 0x00000006, 0x00000101, 0x000000fb,
++    0x00000001, 0x0007000c, 0x00000006, 0x00000102, 0x00000001, 0x00000025, 0x000000ff, 0x00000101,
++    0x0007000c, 0x00000006, 0x00000103, 0x00000001, 0x00000025, 0x000000fd, 0x00000102, 0x00050081,
++    0x00000007, 0x00000109, 0x000000f9, 0x000000fb, 0x00050083, 0x00000007, 0x0000010a, 0x0000005e,
++    0x00000109, 0x0006000c, 0x00000007, 0x0000010b, 0x00000001, 0x00000004, 0x0000010a, 0x00050083,
++    0x00000007, 0x0000010d, 0x0000010b, 0x000000fb, 0x00050050, 0x00000007, 0x0000010f, 0x00000103,
++    0x00000103, 0x00050081, 0x00000007, 0x00000110, 0x0000010d, 0x0000010f, 0x0007000c, 0x00000007,
++    0x00000112, 0x00000001, 0x00000028, 0x00000110, 0x0000003d, 0x0006000c, 0x00000006, 0x00000113,
++    0x00000001, 0x00000042, 0x00000112, 0x00050051, 0x00000006, 0x00000115, 0x00000110, 0x00000000,
++    0x00050051, 0x00000006, 0x00000117, 0x00000110, 0x00000001, 0x0007000c, 0x00000006, 0x00000118,
++    0x00000001, 0x00000028, 0x00000115, 0x00000117, 0x0007000c, 0x00000006, 0x00000119, 0x00000001,
++    0x00000025, 0x00000118, 0x0000003c, 0x00050081, 0x00000006, 0x0000011a, 0x00000113, 0x00000119,
++    0x00050083, 0x00000006, 0x0000011c, 0x0000011a, 0x00000103, 0x0007000c, 0x00000006, 0x00000061,
++    0x00000001, 0x00000028, 0x0000011c, 0x0000003c, 0x00050085, 0x00000006, 0x00000067, 0x00000065,
++    0x00000061, 0x00050085, 0x00000006, 0x00000069, 0x00000067, 0x00000061, 0x00050085, 0x00000006,
++    0x0000006c, 0x0000004d, 0x0000004d, 0x00050088, 0x00000006, 0x0000006d, 0x00000069, 0x0000006c,
++    0x0006000c, 0x00000006, 0x0000006e, 0x00000001, 0x0000001b, 0x0000006d, 0x00050085, 0x00000006,
++    0x0000006f, 0x00000050, 0x0000006e, 0x00060041, 0x00000023, 0x00000071, 0x00000011, 0x00000020,
++    0x00000070, 0x0004003d, 0x00000006, 0x00000072, 0x00000071, 0x000500ba, 0x00000051, 0x00000073,
++    0x00000072, 0x0000003c, 0x000300f7, 0x00000075, 0x00000000, 0x000400fa, 0x00000073, 0x00000074,
++    0x00000075, 0x000200f8, 0x00000074, 0x00050041, 0x00000014, 0x00000078, 0x00000011, 0x00000077,
++    0x0004003d, 0x0000000e, 0x00000079, 0x00000078, 0x0007004f, 0x00000007, 0x0000007a, 0x00000079,
++    0x00000079, 0x00000000, 0x00000001, 0x0007004f, 0x00000007, 0x0000007d, 0x00000079, 0x00000079,
++    0x00000002, 0x00000003, 0x00050081, 0x00000007, 0x0000007e, 0x0000007a, 0x0000007d, 0x0005008e,
++    0x00000007, 0x0000007f, 0x0000007e, 0x0000001c, 0x00050083, 0x00000007, 0x00000087, 0x0000007d,
++    0x0000007a, 0x0006000c, 0x00000007, 0x00000088, 0x00000001, 0x00000006, 0x00000087, 0x0004003d,
++    0x0000008a, 0x0000008d, 0x0000008c, 0x00040064, 0x00000089, 0x0000008f, 0x0000008d, 0x00050067,
++    0x00000090, 0x00000091, 0x0000008f, 0x0000008e, 0x0004006f, 0x00000007, 0x00000092, 0x00000091,
++    0x00050088, 0x00000007, 0x00000093, 0x00000088, 0x00000092, 0x00060041, 0x00000023, 0x00000096,
++    0x00000011, 0x00000077, 0x00000022, 0x0004003d, 0x00000006, 0x00000097, 0x00000096, 0x00050051,
++    0x00000006, 0x00000099, 0x00000093, 0x00000000, 0x00050081, 0x00000006, 0x0000009a, 0x00000097,
++    0x00000099, 0x00050051, 0x00000006, 0x0000009c, 0x0000007f, 0x00000001, 0x00050050, 0x00000007,
++    0x0000009d, 0x0000009a, 0x0000009c, 0x00050057, 0x0000000e, 0x0000009e, 0x0000008d, 0x0000009d,
++    0x00050051, 0x00000006, 0x0000009f, 0x0000009e, 0x00000003, 0x00060041, 0x00000023, 0x000000a1,
++    0x00000011, 0x00000077, 0x0000004e, 0x0004003d, 0x00000006, 0x000000a2, 0x000000a1, 0x00050083,
++    0x00000006, 0x000000a5, 0x000000a2, 0x00000099, 0x00050050, 0x00000007, 0x000000a8, 0x000000a5,
++    0x0000009c, 0x00050057, 0x0000000e, 0x000000a9, 0x0000008d, 0x000000a8, 0x00050051, 0x00000006,
++    0x000000aa, 0x000000a9, 0x00000003, 0x0007000c, 0x00000006, 0x000000ab, 0x00000001, 0x00000028,
++    0x0000009f, 0x000000aa, 0x00050051, 0x00000006, 0x000000af, 0x0000007f, 0x00000000, 0x00060041,
++    0x00000023, 0x000000b0, 0x00000011, 0x00000077, 0x00000028, 0x0004003d, 0x00000006, 0x000000b1,
++    0x000000b0, 0x00050051, 0x00000006, 0x000000b3, 0x00000093, 0x00000001, 0x00050081, 0x00000006,
++    0x000000b4, 0x000000b1, 0x000000b3, 0x00050050, 0x00000007, 0x000000b5, 0x000000af, 0x000000b4,
++    0x00050057, 0x0000000e, 0x000000b6, 0x0000008d, 0x000000b5, 0x00050051, 0x00000006, 0x000000b7,
++    0x000000b6, 0x00000003, 0x00060041, 0x00000023, 0x000000bb, 0x00000011, 0x00000077, 0x00000070,
++    0x0004003d, 0x00000006, 0x000000bc, 0x000000bb, 0x00050083, 0x00000006, 0x000000bf, 0x000000bc,
++    0x000000b3, 0x00050050, 0x00000007, 0x000000c0, 0x000000af, 0x000000bf, 0x00050057, 0x0000000e,
++    0x000000c1, 0x0000008d, 0x000000c0, 0x00050051, 0x00000006, 0x000000c2, 0x000000c1, 0x00000003,
++    0x0007000c, 0x00000006, 0x000000c3, 0x00000001, 0x00000028, 0x000000b7, 0x000000c2, 0x0007000c,
++    0x00000006, 0x000000c8, 0x00000001, 0x00000025, 0x000000ab, 0x000000c3, 0x0008000c, 0x00000006,
++    0x000000c9, 0x00000001, 0x00000031, 0x000000c4, 0x000000c5, 0x000000c8, 0x00050085, 0x00000006,
++    0x000000cb, 0x0000006f, 0x000000c9, 0x000200f9, 0x00000075, 0x000200f8, 0x00000075, 0x000700f5,
++    0x00000006, 0x0000015f, 0x0000006f, 0x00000053, 0x000000cb, 0x00000074, 0x00070050, 0x0000000e,
++    0x000000cf, 0x0000003c, 0x0000003c, 0x0000003c, 0x0000015f, 0x0003003e, 0x000000cd, 0x000000cf,
++    0x000200f9, 0x00000054, 0x000200f8, 0x000000d0, 0x0004003d, 0x0000008a, 0x000000d3, 0x0000008c,
++    0x0004003d, 0x00000007, 0x000000d6, 0x000000d5, 0x00050057, 0x0000000e, 0x000000d7, 0x000000d3,
++    0x000000d6, 0x00060041, 0x00000023, 0x000000d8, 0x00000011, 0x00000020, 0x00000070, 0x0004003d,
++    0x00000006, 0x000000d9, 0x000000d8, 0x000500ba, 0x00000051, 0x000000da, 0x000000d9, 0x0000003c,
++    0x000300f7, 0x000000dc, 0x00000000, 0x000400fa, 0x000000da, 0x000000db, 0x000000dc, 0x000200f8,
++    0x000000db, 0x00060052, 0x0000000e, 0x00000158, 0x000000dd, 0x000000d7, 0x00000003, 0x000200f9,
++    0x000000dc, 0x000200f8, 0x000000dc, 0x000700f5, 0x0000000e, 0x0000015d, 0x000000d7, 0x000000d0,
++    0x00000158, 0x000000db, 0x00060041, 0x00000023, 0x000000df, 0x00000011, 0x00000020, 0x00000022,
++    0x0004003d, 0x00000006, 0x000000e0, 0x000000df, 0x000500ba, 0x00000051, 0x000000e1, 0x000000e0,
++    0x0000003c, 0x000300f7, 0x000000e3, 0x00000000, 0x000400fa, 0x000000e1, 0x000000e2, 0x000000e3,
++    0x000200f8, 0x000000e2, 0x0004003d, 0x0000000e, 0x000000e7, 0x00000057, 0x0007004f, 0x00000007,
++    0x000000e8, 0x000000e7, 0x000000e7, 0x00000000, 0x00000001, 0x00050041, 0x00000014, 0x00000122,
++    0x00000011, 0x00000013, 0x0004003d, 0x0000000e, 0x00000123, 0x00000122, 0x0007004f, 0x00000007,
++    0x00000124, 0x00000123, 0x00000123, 0x00000002, 0x00000003, 0x0007004f, 0x00000007, 0x00000127,
++    0x00000123, 0x00000123, 0x00000000, 0x00000001, 0x00050083, 0x00000007, 0x00000128, 0x00000124,
++    0x00000127, 0x0005008e, 0x00000007, 0x00000129, 0x00000128, 0x0000001c, 0x00050051, 0x00000006,
++    0x0000012d, 0x00000129, 0x00000000, 0x00050051, 0x00000006, 0x0000012f, 0x00000129, 0x00000001,
++    0x0007000c, 0x00000006, 0x00000130, 0x00000001, 0x00000025, 0x0000012d, 0x0000012f, 0x0007000c,
++    0x00000006, 0x00000131, 0x00000001, 0x00000025, 0x000000e0, 0x00000130, 0x00050081, 0x00000007,
++    0x00000137, 0x00000127, 0x00000129, 0x00050083, 0x00000007, 0x00000138, 0x000000e8, 0x00000137,
++    0x0006000c, 0x00000007, 0x00000139, 0x00000001, 0x00000004, 0x00000138, 0x00050083, 0x00000007,
++    0x0000013b, 0x00000139, 0x00000129, 0x00050050, 0x00000007, 0x0000013d, 0x00000131, 0x00000131,
++    0x00050081, 0x00000007, 0x0000013e, 0x0000013b, 0x0000013d, 0x0007000c, 0x00000007, 0x00000140,
++    0x00000001, 0x00000028, 0x0000013e, 0x0000003d, 0x0006000c, 0x00000006, 0x00000141, 0x00000001,
++    0x00000042, 0x00000140, 0x00050051, 0x00000006, 0x00000143, 0x0000013e, 0x00000000, 0x00050051,
++    0x00000006, 0x00000145, 0x0000013e, 0x00000001, 0x0007000c, 0x00000006, 0x00000146, 0x00000001,
++    0x00000028, 0x00000143, 0x00000145, 0x0007000c, 0x00000006, 0x00000147, 0x00000001, 0x00000025,
++    0x00000146, 0x0000003c, 0x00050081, 0x00000006, 0x00000148, 0x00000141, 0x00000147, 0x00050083,
++    0x00000006, 0x0000014a, 0x00000148, 0x00000131, 0x0008000c, 0x00000006, 0x000000ea, 0x00000001,
++    0x00000031, 0x000000e4, 0x000000e5, 0x0000014a, 0x00050083, 0x00000006, 0x000000eb, 0x000000dd,
++    0x000000ea, 0x0005008e, 0x0000000e, 0x000000ed, 0x0000015d, 0x000000eb, 0x000200f9, 0x000000e3,
++    0x000200f8, 0x000000e3, 0x000700f5, 0x0000000e, 0x0000015e, 0x0000015d, 0x000000dc, 0x000000ed,
++    0x000000e2, 0x0003003e, 0x000000cd, 0x0000015e, 0x000200f9, 0x00000054, 0x000200f8, 0x00000054,
++    0x000100fd, 0x00010038,
+ };
+diff --git a/app/src/main/cpp/waylandcomp/src/blend_pass.c b/app/src/main/cpp/waylandcomp/src/blend_pass.c
+index 4b63ac5..f7bc7a2 100644
+--- a/app/src/main/cpp/waylandcomp/src/blend_pass.c
++++ b/app/src/main/cpp/waylandcomp/src/blend_pass.c
+@@ -7,7 +7,7 @@
+ #include "blend_vert.h"
+ #include "blend_frag.h"
+ 
+-struct pc_blend { float dst[4]; float src[4]; };
++struct pc_blend { float dst[4]; float src[4]; float rect[4]; float effects[4]; };
+ 
+ static VkDevice g_dev;
+ static int g_ready;
+@@ -148,7 +148,7 @@ static int objects_ensure(void) {
+     VkDescriptorSetLayoutCreateInfo dli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                            .bindingCount = 1, .pBindings = &b};
+     if (g_vk.CreateDescriptorSetLayout(g_dev, &dli, NULL, &g_dsl) != VK_SUCCESS) goto fail;
+-    VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .offset = 0, .size = sizeof(struct pc_blend)};
++    VkPushConstantRange pcr = {.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, .offset = 0, .size = sizeof(struct pc_blend)};
+     VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                       .pSetLayouts = &g_dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+     if (g_vk.CreatePipelineLayout(g_dev, &pli, NULL, &g_pl) != VK_SUCCESS) goto fail;
+@@ -263,7 +263,7 @@ static void src_layout(VkCommandBuffer cmd, VkImage img, VkImageLayout from, VkI
+ }
+ 
+ int blendp_draw(VkCommandBuffer cmd, VkImage src, VkFormat src_fmt, int src_w, int src_h, int src_general,
+-                VkImage dst, VkFormat dst_fmt, int dst_w, int dst_h, const VkImageBlit *blit) {
++                VkImage dst, VkFormat dst_fmt, int dst_w, int dst_h, const VkImageBlit *blit, int style) {
+     if (!src || !dst || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 || objects_ensure() != 0) return -1;
+     int slot = out_slot(dst_fmt);
+     if (slot < 0) return -1;
+@@ -276,6 +276,18 @@ int blendp_draw(VkCommandBuffer cmd, VkImage src, VkFormat src_fmt, int src_w, i
+     const VkOffset3D *d = blit->dstOffsets, *s = blit->srcOffsets;
+     int x0 = d[0].x < d[1].x ? d[0].x : d[1].x, x1 = d[0].x < d[1].x ? d[1].x : d[0].x;
+     int y0 = d[0].y < d[1].y ? d[0].y : d[1].y, y1 = d[0].y < d[1].y ? d[1].y : d[0].y;
++    const int dialog = (style & VKP_BLEND_DIALOG) != 0;
++    const int client_alpha = (style & VKP_BLEND_ALPHA) != 0;
++    const int floating = (style & (VKP_BLEND_MENU | VKP_BLEND_DIALOG)) != 0;
++    const int cast_shadow = floating;
++    const float radius = dialog ? 16.0f : 12.0f;
++    const float blur = dialog ? 13.0f : 9.0f;
++    const int margin = cast_shadow ? (int)(blur * 3.5f) : 0;
++    const float rect[4] = {x0, y0, x1, y1};
++    x0 -= margin;
++    y0 -= margin;
++    x1 += margin;
++    y1 += margin;
+     if (x0 < 0) x0 = 0;
+     if (y0 < 0) y0 = 0;
+     if (x1 > dst_w) x1 = dst_w;
+@@ -287,6 +299,10 @@ int blendp_draw(VkCommandBuffer cmd, VkImage src, VkFormat src_fmt, int src_w, i
+                 2.0f * d[1].x / dst_w - 1.0f, 2.0f * d[1].y / dst_h - 1.0f},
+         .src = {(float)s[0].x / src_w, (float)s[0].y / src_h, (float)s[1].x / src_w, (float)s[1].y / src_h}};
+ 
++    memcpy(pc.rect, rect, sizeof(rect));
++    pc.effects[0] = floating && !client_alpha ? radius : 0.0f;
++    pc.effects[1] = blur;
++    pc.effects[3] = floating && !client_alpha;
+     if (!src_general) src_layout(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sampled);
+     VkRenderPassBeginInfo rpi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = g_out[slot].rp,
+                                  .framebuffer = fb,
+@@ -297,7 +313,22 @@ int blendp_draw(VkCommandBuffer cmd, VkImage src, VkFormat src_fmt, int src_w, i
+     g_vk.CmdSetScissor(cmd, 0, 1, &rpi.renderArea);
+     g_vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_out[slot].pipe);
+     g_vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pl, 0, 1, &ds, 0, NULL);
+-    g_vk.CmdPushConstants(cmd, g_pl, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
++    VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
++    if (cast_shadow) {
++        struct pc_blend shadow = pc;
++        shadow.dst[0] = 2.0f * x0 / dst_w - 1.0f;
++        shadow.dst[1] = 2.0f * y0 / dst_h - 1.0f;
++        shadow.dst[2] = 2.0f * x1 / dst_w - 1.0f;
++        shadow.dst[3] = 2.0f * y1 / dst_h - 1.0f;
++        shadow.effects[0] = radius;
++        // The shader suppresses the shadow where the client already supplies
++        // transparent padding or edges. Keep alpha dialogs slightly softer.
++        shadow.effects[2] = dialog && !client_alpha ? 0.22f : 0.16f;
++        shadow.effects[3] = client_alpha;
++        g_vk.CmdPushConstants(cmd, g_pl, stages, 0, sizeof(shadow), &shadow);
++        g_vk.CmdDraw(cmd, 4, 1, 0, 0);
++    }
++    g_vk.CmdPushConstants(cmd, g_pl, stages, 0, sizeof(pc), &pc);
+     g_vk.CmdDraw(cmd, 4, 1, 0, 0);
+     g_vk.CmdEndRenderPass(cmd);
+     if (!src_general) src_layout(cmd, src, sampled, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+diff --git a/app/src/main/cpp/waylandcomp/src/blend_pass.h b/app/src/main/cpp/waylandcomp/src/blend_pass.h
+index 4788e80..ab1a84b 100644
+--- a/app/src/main/cpp/waylandcomp/src/blend_pass.h
++++ b/app/src/main/cpp/waylandcomp/src/blend_pass.h
+@@ -8,6 +8,6 @@ void blendp_forget_image(VkImage img);
+ void blendp_begin_frame(void);
+ 
+ int blendp_draw(VkCommandBuffer cmd, VkImage src, VkFormat src_fmt, int src_w, int src_h, int src_general,
+-                VkImage dst, VkFormat dst_fmt, int dst_w, int dst_h, const VkImageBlit *blit);
++                VkImage dst, VkFormat dst_fmt, int dst_w, int dst_h, const VkImageBlit *blit, int style);
+ 
+ #endif
+diff --git a/app/src/main/cpp/waylandcomp/src/blend_vert.h b/app/src/main/cpp/waylandcomp/src/blend_vert.h
+index 5aec012..ab70dbb 100644
+--- a/app/src/main/cpp/waylandcomp/src/blend_vert.h
++++ b/app/src/main/cpp/waylandcomp/src/blend_vert.h
+@@ -1,54 +1,40 @@
+-	 #pragma once
+-const uint32_t blend_vert_code[] = {
+-	0x07230203,0x00010000,0x0008000b,0x0000003a,0x00000000,0x00020011,0x00000001,0x0006000b,
+-	0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
+-	0x0008000f,0x00000000,0x00000004,0x6e69616d,0x00000000,0x0000000c,0x0000001b,0x00000031,
+-	0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,0x00000000,0x00030005,
+-	0x00000009,0x00000074,0x00060005,0x0000000c,0x565f6c67,0x65747265,0x646e4978,0x00007865,
+-	0x00060005,0x00000019,0x505f6c67,0x65567265,0x78657472,0x00000000,0x00060006,0x00000019,
+-	0x00000000,0x505f6c67,0x7469736f,0x006e6f69,0x00070006,0x00000019,0x00000001,0x505f6c67,
+-	0x746e696f,0x657a6953,0x00000000,0x00070006,0x00000019,0x00000002,0x435f6c67,0x4470696c,
+-	0x61747369,0x0065636e,0x00070006,0x00000019,0x00000003,0x435f6c67,0x446c6c75,0x61747369,
+-	0x0065636e,0x00030005,0x0000001b,0x00000000,0x00030005,0x0000001d,0x00004350,0x00040006,
+-	0x0000001d,0x00000000,0x00747364,0x00040006,0x0000001d,0x00000001,0x00637273,0x00030005,
+-	0x0000001f,0x00006370,0x00030005,0x00000031,0x00007675,0x00040047,0x0000000c,0x0000000b,
+-	0x0000002a,0x00030047,0x00000019,0x00000002,0x00050048,0x00000019,0x00000000,0x0000000b,
+-	0x00000000,0x00050048,0x00000019,0x00000001,0x0000000b,0x00000001,0x00050048,0x00000019,
+-	0x00000002,0x0000000b,0x00000003,0x00050048,0x00000019,0x00000003,0x0000000b,0x00000004,
+-	0x00030047,0x0000001d,0x00000002,0x00050048,0x0000001d,0x00000000,0x00000023,0x00000000,
+-	0x00050048,0x0000001d,0x00000001,0x00000023,0x00000010,0x00040047,0x00000031,0x0000001e,
+-	0x00000000,0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,0x00030016,0x00000006,
+-	0x00000020,0x00040017,0x00000007,0x00000006,0x00000002,0x00040020,0x00000008,0x00000007,
+-	0x00000007,0x00040015,0x0000000a,0x00000020,0x00000001,0x00040020,0x0000000b,0x00000001,
+-	0x0000000a,0x0004003b,0x0000000b,0x0000000c,0x00000001,0x0004002b,0x0000000a,0x0000000e,
+-	0x00000001,0x00040017,0x00000015,0x00000006,0x00000004,0x00040015,0x00000016,0x00000020,
+-	0x00000000,0x0004002b,0x00000016,0x00000017,0x00000001,0x0004001c,0x00000018,0x00000006,
+-	0x00000017,0x0006001e,0x00000019,0x00000015,0x00000006,0x00000018,0x00000018,0x00040020,
+-	0x0000001a,0x00000003,0x00000019,0x0004003b,0x0000001a,0x0000001b,0x00000003,0x0004002b,
+-	0x0000000a,0x0000001c,0x00000000,0x0004001e,0x0000001d,0x00000015,0x00000015,0x00040020,
+-	0x0000001e,0x00000009,0x0000001d,0x0004003b,0x0000001e,0x0000001f,0x00000009,0x00040020,
+-	0x00000020,0x00000009,0x00000015,0x0004002b,0x00000006,0x00000029,0x00000000,0x0004002b,
+-	0x00000006,0x0000002a,0x3f800000,0x00040020,0x0000002e,0x00000003,0x00000015,0x00040020,
+-	0x00000030,0x00000003,0x00000007,0x0004003b,0x00000030,0x00000031,0x00000003,0x00050036,
+-	0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,0x0004003b,0x00000008,
+-	0x00000009,0x00000007,0x0004003d,0x0000000a,0x0000000d,0x0000000c,0x000500c7,0x0000000a,
+-	0x0000000f,0x0000000d,0x0000000e,0x0004006f,0x00000006,0x00000010,0x0000000f,0x0004003d,
+-	0x0000000a,0x00000011,0x0000000c,0x000500c3,0x0000000a,0x00000012,0x00000011,0x0000000e,
+-	0x0004006f,0x00000006,0x00000013,0x00000012,0x00050050,0x00000007,0x00000014,0x00000010,
+-	0x00000013,0x0003003e,0x00000009,0x00000014,0x00050041,0x00000020,0x00000021,0x0000001f,
+-	0x0000001c,0x0004003d,0x00000015,0x00000022,0x00000021,0x0007004f,0x00000007,0x00000023,
+-	0x00000022,0x00000022,0x00000000,0x00000001,0x00050041,0x00000020,0x00000024,0x0000001f,
+-	0x0000001c,0x0004003d,0x00000015,0x00000025,0x00000024,0x0007004f,0x00000007,0x00000026,
+-	0x00000025,0x00000025,0x00000002,0x00000003,0x0004003d,0x00000007,0x00000027,0x00000009,
+-	0x0008000c,0x00000007,0x00000028,0x00000001,0x0000002e,0x00000023,0x00000026,0x00000027,
+-	0x00050051,0x00000006,0x0000002b,0x00000028,0x00000000,0x00050051,0x00000006,0x0000002c,
+-	0x00000028,0x00000001,0x00070050,0x00000015,0x0000002d,0x0000002b,0x0000002c,0x00000029,
+-	0x0000002a,0x00050041,0x0000002e,0x0000002f,0x0000001b,0x0000001c,0x0003003e,0x0000002f,
+-	0x0000002d,0x00050041,0x00000020,0x00000032,0x0000001f,0x0000000e,0x0004003d,0x00000015,
+-	0x00000033,0x00000032,0x0007004f,0x00000007,0x00000034,0x00000033,0x00000033,0x00000000,
+-	0x00000001,0x00050041,0x00000020,0x00000035,0x0000001f,0x0000000e,0x0004003d,0x00000015,
+-	0x00000036,0x00000035,0x0007004f,0x00000007,0x00000037,0x00000036,0x00000036,0x00000002,
+-	0x00000003,0x0004003d,0x00000007,0x00000038,0x00000009,0x0008000c,0x00000007,0x00000039,
+-	0x00000001,0x0000002e,0x00000034,0x00000037,0x00000038,0x0003003e,0x00000031,0x00000039,
+-	0x000100fd,0x00010038
++static const uint32_t blend_vert_code[] = {
++    0x07230203, 0x00010000, 0x000d000a, 0x0000003a, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
++    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
++    0x0008000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000c, 0x0000001b, 0x00000031,
++    0x00040047, 0x0000000c, 0x0000000b, 0x0000002a, 0x00050048, 0x00000019, 0x00000000, 0x0000000b,
++    0x00000000, 0x00050048, 0x00000019, 0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x00000019,
++    0x00000002, 0x0000000b, 0x00000003, 0x00050048, 0x00000019, 0x00000003, 0x0000000b, 0x00000004,
++    0x00030047, 0x00000019, 0x00000002, 0x00050048, 0x0000001d, 0x00000000, 0x00000023, 0x00000000,
++    0x00050048, 0x0000001d, 0x00000001, 0x00000023, 0x00000010, 0x00050048, 0x0000001d, 0x00000002,
++    0x00000023, 0x00000020, 0x00050048, 0x0000001d, 0x00000003, 0x00000023, 0x00000030, 0x00030047,
++    0x0000001d, 0x00000002, 0x00040047, 0x00000031, 0x0000001e, 0x00000000, 0x00020013, 0x00000002,
++    0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007,
++    0x00000006, 0x00000002, 0x00040015, 0x0000000a, 0x00000020, 0x00000001, 0x00040020, 0x0000000b,
++    0x00000001, 0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c, 0x00000001, 0x0004002b, 0x0000000a,
++    0x0000000e, 0x00000001, 0x00040017, 0x00000015, 0x00000006, 0x00000004, 0x00040015, 0x00000016,
++    0x00000020, 0x00000000, 0x0004002b, 0x00000016, 0x00000017, 0x00000001, 0x0004001c, 0x00000018,
++    0x00000006, 0x00000017, 0x0006001e, 0x00000019, 0x00000015, 0x00000006, 0x00000018, 0x00000018,
++    0x00040020, 0x0000001a, 0x00000003, 0x00000019, 0x0004003b, 0x0000001a, 0x0000001b, 0x00000003,
++    0x0004002b, 0x0000000a, 0x0000001c, 0x00000000, 0x0006001e, 0x0000001d, 0x00000015, 0x00000015,
++    0x00000015, 0x00000015, 0x00040020, 0x0000001e, 0x00000009, 0x0000001d, 0x0004003b, 0x0000001e,
++    0x0000001f, 0x00000009, 0x00040020, 0x00000020, 0x00000009, 0x00000015, 0x0004002b, 0x00000006,
++    0x00000029, 0x00000000, 0x0004002b, 0x00000006, 0x0000002a, 0x3f800000, 0x00040020, 0x0000002e,
++    0x00000003, 0x00000015, 0x00040020, 0x00000030, 0x00000003, 0x00000007, 0x0004003b, 0x00000030,
++    0x00000031, 0x00000003, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
++    0x00000005, 0x0004003d, 0x0000000a, 0x0000000d, 0x0000000c, 0x000500c7, 0x0000000a, 0x0000000f,
++    0x0000000d, 0x0000000e, 0x0004006f, 0x00000006, 0x00000010, 0x0000000f, 0x000500c3, 0x0000000a,
++    0x00000012, 0x0000000d, 0x0000000e, 0x0004006f, 0x00000006, 0x00000013, 0x00000012, 0x00050050,
++    0x00000007, 0x00000014, 0x00000010, 0x00000013, 0x00050041, 0x00000020, 0x00000021, 0x0000001f,
++    0x0000001c, 0x0004003d, 0x00000015, 0x00000022, 0x00000021, 0x0007004f, 0x00000007, 0x00000023,
++    0x00000022, 0x00000022, 0x00000000, 0x00000001, 0x0007004f, 0x00000007, 0x00000026, 0x00000022,
++    0x00000022, 0x00000002, 0x00000003, 0x0008000c, 0x00000007, 0x00000028, 0x00000001, 0x0000002e,
++    0x00000023, 0x00000026, 0x00000014, 0x00050051, 0x00000006, 0x0000002b, 0x00000028, 0x00000000,
++    0x00050051, 0x00000006, 0x0000002c, 0x00000028, 0x00000001, 0x00070050, 0x00000015, 0x0000002d,
++    0x0000002b, 0x0000002c, 0x00000029, 0x0000002a, 0x00050041, 0x0000002e, 0x0000002f, 0x0000001b,
++    0x0000001c, 0x0003003e, 0x0000002f, 0x0000002d, 0x00050041, 0x00000020, 0x00000032, 0x0000001f,
++    0x0000000e, 0x0004003d, 0x00000015, 0x00000033, 0x00000032, 0x0007004f, 0x00000007, 0x00000034,
++    0x00000033, 0x00000033, 0x00000000, 0x00000001, 0x0007004f, 0x00000007, 0x00000037, 0x00000033,
++    0x00000033, 0x00000002, 0x00000003, 0x0008000c, 0x00000007, 0x00000039, 0x00000001, 0x0000002e,
++    0x00000034, 0x00000037, 0x00000014, 0x0003003e, 0x00000031, 0x00000039, 0x000100fd, 0x00010038,
+ };
+diff --git a/app/src/main/cpp/waylandcomp/src/blend.frag b/app/src/main/cpp/waylandcomp/src/blend.frag
+index 21d2ed4..8eecba8 100644
+--- a/app/src/main/cpp/waylandcomp/src/blend.frag
++++ b/app/src/main/cpp/waylandcomp/src/blend.frag
+@@ -1,8 +1,36 @@
+ #version 450
+ layout(binding = 0) uniform sampler2D Surface;
++layout(push_constant) uniform PC { vec4 dst; vec4 src; vec4 rect; vec4 effects; } pc;
+ layout(location = 0) in vec2 uv;
+ layout(location = 0) out vec4 outColor;
+ 
++float roundedDistance(vec2 point) {
++    vec2 halfSize = (pc.rect.zw - pc.rect.xy) * 0.5;
++    float radius = min(pc.effects.x, min(halfSize.x, halfSize.y));
++    vec2 q = abs(point - (pc.rect.xy + halfSize)) - halfSize + radius;
++    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
++}
++
+ void main() {
+-    outColor = texture(Surface, uv);
++    float blur = pc.effects.y;
++    if (pc.effects.z > 0.0) {
++        float distance = max(roundedDistance(gl_FragCoord.xy - vec2(0.0, blur * 0.40)), 0.0);
++        float alpha = pc.effects.z * exp(-0.5 * distance * distance / (blur * blur));
++        if (pc.effects.w > 0.0) {
++            // Add a shadow only when the client draws opaque content up to the buffer edge.
++            vec2 middle = (pc.src.xy + pc.src.zw) * 0.5;
++            vec2 stepUV = sign(pc.src.zw - pc.src.xy) / vec2(textureSize(Surface, 0));
++            float horizontal = max(texture(Surface, vec2(pc.src.x + stepUV.x, middle.y)).a,
++                                   texture(Surface, vec2(pc.src.z - stepUV.x, middle.y)).a);
++            float vertical = max(texture(Surface, vec2(middle.x, pc.src.y + stepUV.y)).a,
++                                 texture(Surface, vec2(middle.x, pc.src.w - stepUV.y)).a);
++            alpha *= smoothstep(0.88, 0.98, min(horizontal, vertical));
++        }
++        outColor = vec4(0.0, 0.0, 0.0, alpha);
++    } else {
++        vec4 color = texture(Surface, uv);
++        if (pc.effects.w > 0.0) color.a = 1.0;
++        if (pc.effects.x > 0.0) color *= 1.0 - smoothstep(-0.7, 0.7, roundedDistance(gl_FragCoord.xy));
++        outColor = color;
++    }
+ }
+diff --git a/app/src/main/cpp/waylandcomp/src/blend.vert b/app/src/main/cpp/waylandcomp/src/blend.vert
+index 127f00b..0d7ad73 100644
+--- a/app/src/main/cpp/waylandcomp/src/blend.vert
++++ b/app/src/main/cpp/waylandcomp/src/blend.vert
+@@ -1,5 +1,5 @@
+ #version 450
+-layout(push_constant) uniform PC { vec4 dst; vec4 src; } pc;
++layout(push_constant) uniform PC { vec4 dst; vec4 src; vec4 rect; vec4 effects; } pc;
+ layout(location = 0) out vec2 uv;
+ 
+ void main() {
+diff --git a/app/src/main/cpp/waylandcomp/src/compositor.c b/app/src/main/cpp/waylandcomp/src/compositor.c
+index 67f0b58..c2fc325 100644
+--- a/app/src/main/cpp/waylandcomp/src/compositor.c
++++ b/app/src/main/cpp/waylandcomp/src/compositor.c
+@@ -206,6 +206,15 @@ enum surface_role { ROLE_NONE, ROLE_TOPLEVEL, ROLE_SUBSURFACE, ROLE_DESKTOP, ROL
+ struct damage_list { int32_t r[DAMAGE_RECTS][4]; int n; };
+ 
+ struct surface {
++    uint32_t toplevel_id;
++    struct sc_window_output *host_output;
++    int host_width, host_height;
++    double host_draw_scale;
++    int host_draw_x, host_draw_y;
++    int host_draw_width, host_draw_height;
++    bool host_presented;
++    bool host_detached;
++    ANativeWindow *host_window;
+     struct wl_resource *resource;
+     struct wl_list link;
+ 
+@@ -227,6 +236,9 @@ struct surface {
+     const void *last_dmabuf;
+     int buf_w, buf_h, has_content;
+     int buf_alpha;
++    int buffer_scale, pending_buffer_scale;
++    int preferred_scale;
++    struct wl_resource *fractional_scale, *entered_output;
+     int opaque[4], pending_opaque[4], pending_opaque_set;
+     struct damage_list damage_buf, pending_damage_buf, damage_local, pending_damage_local;
+     int src_set, dst_set;
+@@ -258,10 +270,23 @@ struct surface {
+     struct wl_list children;
+     struct wl_list child_link;
+     int sub_x, sub_y, sub_pending_x, sub_pending_y, sub_pending;
++    int geometry_x, geometry_y, pending_geometry_x, pending_geometry_y, pending_geometry;
+     int below_parent;
+     int sub_desync;
++    int dialog_configure_width, dialog_configure_height;
++    int dialog_preferred_width, dialog_preferred_height;
++    bool dialog_host;
++    int64_t dialog_host_since;
++    int initial_geometry_retried;
++    int startup_dialog;
++    int centered;
++    int min_width, min_height, max_width, max_height;
+     int fullscreen;
+     int toplevel_committed;
++    struct wl_resource *decoration;
++    int decoration_dirty;
++    unsigned decoration_mode;
++    bool x11_server_frame;
+ 
+     char *title;
+     int announced_vulkan;
+@@ -269,8 +294,127 @@ struct surface {
+ };
+ 
+ static struct wl_list g_surfaces;
++static bool g_server_frame_visible;
++extern void droiddeck_on_server_frame(bool visible);
++
++static void update_server_frame(void) {
++    struct surface *s;
++    bool visible = false;
++    wl_list_for_each(s, &g_surfaces, link) {
++        if (s->xdg_toplevel && s->toplevel_committed && !s->parent && !s->fullscreen &&
++            (s->x11_server_frame || s->decoration_mode == 2)) {
++            visible = true;
++            break;
++        }
++    }
++    if (visible != g_server_frame_visible) {
++        g_server_frame_visible = visible;
++        droiddeck_on_server_frame(visible);
++    }
++}
++
+ static struct wl_list g_toplevels;
++static uint32_t g_next_toplevel_id;
++static uint32_t g_primary_id;
++static struct surface *g_input_root;
++static pthread_mutex_t g_hosts_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint32_t *g_host_ids;
++static char **g_host_titles;
++static uint8_t *g_host_controls;
++static uint64_t *g_host_sizes, *g_host_minimums;
++static size_t g_host_count;
++
++struct retired_host {
++    struct retired_host *next;
++    struct sc_window_output *output;
++};
++static struct retired_host *g_retired_hosts;
++
++static void retire_host(struct surface *s) {
++    if (!s->host_output) return;
++    struct retired_host *retired = malloc(sizeof(*retired));
++    if (!retired) return;
++    sc_window_output_retire(s->host_output);
++    *retired = (struct retired_host){g_retired_hosts, s->host_output};
++    g_retired_hosts = retired;
++    s->host_output = NULL;
++    s->host_window = NULL;
++    s->host_presented = false;
++}
++
++static void collect_hosts(void) {
++    struct retired_host **link = &g_retired_hosts;
++    while (*link) {
++        struct retired_host *retired = *link;
++        if (!sc_window_output_collect(retired->output)) {
++            link = &retired->next;
++            continue;
++        }
++        *link = retired->next;
++        free(retired);
++    }
++}
++
++static void clear_host_snapshot(void) {
++    for (size_t i = 0; i < g_host_count; i++) free(g_host_titles[i]);
++    free(g_host_titles);
++    free(g_host_controls);
++    free(g_host_sizes);
++    free(g_host_minimums);
++    g_host_minimums = NULL;
++    g_host_sizes = NULL;
++    free(g_host_ids);
++    g_host_titles = NULL;
++    g_host_ids = NULL;
++    g_host_count = 0;
++}
++
++static uint8_t host_flags(uint32_t id) {
++    uint8_t needed = 0;
++    pthread_mutex_lock(&g_hosts_lock);
++    for (size_t i = 0; i < g_host_count; i++)
++        if (g_host_ids[i] == id) { needed = g_host_controls[i]; break; }
++    pthread_mutex_unlock(&g_hosts_lock);
++    return needed;
++}
++
++bool droiddeck_wayland_host_needs_controls(uint32_t id) { return host_flags(id) & 1; }
++bool droiddeck_wayland_host_is_dialog(uint32_t id) { return host_flags(id) & 2; }
++bool droiddeck_wayland_host_presented(uint32_t id) { return host_flags(id) & 4; }
++
++uint64_t droiddeck_wayland_host_size(uint32_t id, bool minimum) {
++    uint64_t size = 0;
++    pthread_mutex_lock(&g_hosts_lock);
++    for (size_t i = 0; i < g_host_count; i++)
++        if (g_host_ids[i] == id) { size = minimum ? g_host_minimums[i] : g_host_sizes[i]; break; }
++    pthread_mutex_unlock(&g_hosts_lock);
++    return size;
++}
++
++char *droiddeck_wayland_host_title(uint32_t id) {
++    char *title = NULL;
++    pthread_mutex_lock(&g_hosts_lock);
++    for (size_t i = 0; i < g_host_count; i++) {
++        if (g_host_ids[i] != id) continue;
++        if (g_host_titles[i]) title = strdup(g_host_titles[i]);
++        break;
++    }
++    pthread_mutex_unlock(&g_hosts_lock);
++    return title;
++}
++
++uint32_t *droiddeck_wayland_host_ids(size_t *count) {
++    pthread_mutex_lock(&g_hosts_lock);
++    *count = g_host_count;
++    uint32_t *copy = *count ? malloc(*count * sizeof(*copy)) : NULL;
++    if (copy) memcpy(copy, g_host_ids, *count * sizeof(*copy));
++    else *count = 0;
++    pthread_mutex_unlock(&g_hosts_lock);
++    return copy;
++}
+ static struct surface *g_desktop;
++static double g_ptr_x, g_ptr_y;
++static int g_ptr_known;
+ static uint32_t *g_zorder;
+ static size_t g_zorder_count;
+ static struct wl_event_source *g_render_idle, *g_frame_timer;
+@@ -344,10 +488,16 @@ volatile int g_ubwc = 1;
+ volatile int g_no_render_node;
+ 
+ static atomic_int g_output_refresh_mhz = 60000;
++static atomic_int g_session_dpi = 96;
+ static atomic_int g_output_refresh_pending;
+ static int g_output_announced_refresh_mhz = 60000;
+ 
+ volatile int g_output_w, g_output_h;
++static int64_t g_resize_deadline_ns;
++static int64_t g_resize_output_deadline_ns;
++static int g_configured_w, g_configured_h;
++static int g_client_output_w, g_client_output_h;
++static struct wl_event_source *g_output_configure_timer;
+ struct pending_release {
+     struct wl_resource *buffer;
+     struct wl_listener destroy;
+@@ -679,8 +829,11 @@ static struct surface *g_grab;
+ static void publish_query_state(void);
+ static struct surface *g_key_target;
+ static struct surface *g_ime_click;
++static atomic_uint g_vsync_callbacks, g_vsync_write_failures;
++static unsigned g_vsync_reads;
+ static int g_input_pipe[2] = {-1, -1};
+-struct input_msg { int type; int p1; int p2; int p3; int p4; };
++struct input_msg { int type; int p1; int p2; int p3; int p4; uint32_t host_id; ANativeWindow *host_window; };
++enum { INPUT_STOP = 23, INPUT_CLOSE_TOPLEVEL, INPUT_HOST_WINDOW };
+ 
+ struct surface;
+ static void constraints_surface_gone(struct surface *s);
+@@ -722,10 +875,75 @@ static struct dmabuf_buffer *get_dmabuf(struct wl_resource *buffer) {
+ }
+ 
+ 
+-static void surface_size(const struct surface *s, int *w, int *h) {
++static struct wl_list g_outputs;
++
++/* The bundled Xwayland bridge already uses physical window coordinates and
++ * publishes its X11 DPI independently through RandR and Xft. */
++static int session_scene_scale(struct wl_client *client) {
++    if (!strcmp(client_name(client), "Xwayland")) return 120;
++    const int dpi = atomic_load(&g_session_dpi);
++    return (int)lround((dpi >= 96 ? dpi : 96) * 120.0 / 96.0);
++}
++
++static int output_scale(struct wl_client *client) {
++    if (!strcmp(client_name(client), "Xwayland")) return 1;
++    int scale = (atomic_load(&g_session_dpi) + 48) / 96;
++    return scale > 0 ? scale : 1;
++}
++
++static void surface_enter_output(struct surface *s) {
++    if (s->entered_output) return;
++    struct wl_resource *output;
++    struct wl_client *client = wl_resource_get_client(s->resource);
++    wl_resource_for_each(output, &g_outputs) {
++        if (wl_resource_get_client(output) != client) continue;
++        s->entered_output = output;
++        wl_surface_send_enter(s->resource, output);
++        break;
++    }
++}
++
++/* Protocol coordinates are logical; the scene and swapchain use pixels. */
++static int surface_scale(const struct surface *s) {
++    if (!s) return 120;
++    while (s->parent && !s->preferred_scale) s = s->parent;
++    return s->preferred_scale ? s->preferred_scale :
++           session_scene_scale(wl_resource_get_client(s->resource));
++}
++
++static int scale_to_scene(int value, int scale) {
++    return (int)lround((double)value * scale / 120.0);
++}
++
++static int scale_to_surface(int value, int scale) {
++    return (int)lround((double)value * 120.0 / scale);
++}
++
++static int buffer_scale(const struct surface *s) {
++    return s->buffer_scale > 0 ? s->buffer_scale : 1;
++}
++
++static void surface_logical_size(const struct surface *s, int *w, int *h) {
+     if (s->dst_set) { *w = s->dst[0]; *h = s->dst[1]; }
+-    else if (s->src_set) { *w = (int)(s->src[2] + 0.5f); *h = (int)(s->src[3] + 0.5f); }
+-    else { *w = s->buf_w; *h = s->buf_h; }
++    else if (s->src_set) { *w = (int)lroundf(s->src[2]); *h = (int)lroundf(s->src[3]); }
++    else { *w = s->buf_w / buffer_scale(s); *h = s->buf_h / buffer_scale(s); }
++}
++
++static void surface_size(const struct surface *s, int *w, int *h) {
++    const int scale = surface_scale(s);
++    surface_logical_size(s, w, h);
++    *w = scale_to_scene(*w, scale);
++    *h = scale_to_scene(*h, scale);
++}
++
++static int surface_child_offset(const struct surface *s, int vertical) {
++    int value = vertical ? s->sub_y : s->sub_x;
++    if (s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "xdg_popup")) {
++        const int parent_origin = vertical ? s->parent->geometry_y : s->parent->geometry_x;
++        const int popup_origin = vertical ? s->geometry_y : s->geometry_x;
++        value += parent_origin - popup_origin;
++    }
++    return scale_to_scene(value, surface_scale(s->parent));
+ }
+ 
+ static void describe(const struct surface *s, char *out, size_t size) {
+@@ -770,6 +988,13 @@ static void raise_kept_on_top(void) {
+     for (int i = 0; i < n; i++) wl_list_insert(g_toplevels.prev, &kept[i]->toplevel_link);
+ }
+ 
++/* Published on the Wayland thread, including when no Android surface is drawing. */
++static atomic_bool g_has_mapped_toplevels;
++
++bool droiddeck_wayland_has_mapped_toplevels(void) {
++    return atomic_load_explicit(&g_has_mapped_toplevels, memory_order_relaxed);
++}
++
+ static void map_toplevel(struct surface *s) {
+     int w, h;
+     if (s->mapped) return;
+@@ -782,6 +1007,7 @@ static void map_toplevel(struct surface *s) {
+                    s->placed ? "" : " (no desktop position yet)");
+     }
+     wl_list_insert(g_toplevels.prev, &s->toplevel_link);
++    atomic_store_explicit(&g_has_mapped_toplevels, true, memory_order_relaxed);
+     raise_kept_on_top();
+     if (!g_desktop) g_key_target = s;
+     apply_zorder();
+@@ -798,6 +1024,7 @@ static void unmap_toplevel(struct surface *s) {
+     }
+     wl_list_remove(&s->toplevel_link);
+     wl_list_init(&s->toplevel_link);
++    atomic_store_explicit(&g_has_mapped_toplevels, !wl_list_empty(&g_toplevels), memory_order_relaxed);
+     if (g_ime_click == s) g_ime_click = NULL;
+     droiddeck_text_input_refocus();
+ }
+@@ -1338,15 +1565,28 @@ static void surface_drop_idle(struct surface *s) {
+     if (buffer) send_buffer_release(buffer);
+ }
+ 
++static int natural_toplevel(const struct surface *s);
++
+ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
+     struct surface *s = wl_resource_get_user_data(r);
+     struct surface *child;
+ 
++    if (s->pending_geometry) {
++        s->geometry_x = s->pending_geometry_x;
++        s->geometry_y = s->pending_geometry_y;
++        s->pending_geometry = 0;
++    }
++
+     if (s->xdg_toplevel && !s->toplevel_committed) {
++        surface_enter_output(s);
+         s->toplevel_committed = 1;
+         send_toplevel_configure(s);
+     }
+ 
++    if (s->pending_buffer_scale) {
++        s->buffer_scale = s->pending_buffer_scale;
++        s->pending_buffer_scale = 0;
++    }
+     if (s->pending_src_set) {
+         s->src_set = s->pending_src[2] > 0;
+         memcpy(s->src, s->pending_src, sizeof(s->src));
+@@ -1408,6 +1648,17 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
+         }
+     }
+     pending_releases_apply(s);
++    /* A startup buffer can still use the pre-inset Android window extent.
++     * Reissue the viewport configure once after the first mismatched frame. */
++    if (s->has_content && s->xdg_toplevel && !s->parent && !s->host_output &&
++        !natural_toplevel(s) && !s->initial_geometry_retried) {
++        int w, h;
++        surface_size(s, &w, &h);
++        if (abs(w - g_client_output_w) <= 2 && h > g_client_output_h + 2) {
++            s->initial_geometry_retried = 1;
++            send_toplevel_configure(s);
++        }
++    }
+ 
+     wl_list_for_each(child, &s->children, child_link) {
+         if (child->sub_pending) {
+@@ -1424,6 +1675,7 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
+     constraints_surface_commit(s);
+     droiddeck_color_commit(s->resource);
+ 
++    if (s->has_content && s->role != ROLE_CURSOR) surface_enter_output(s);
+     if (s->role == ROLE_TOPLEVEL && s->xdg_toplevel) {
+         if (s->has_content) map_toplevel(s);
+         else unmap_toplevel(s);
+@@ -1431,7 +1683,14 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
+     schedule_render();
+ }
+ static void surface_set_buffer_transform(struct wl_client *c, struct wl_resource *r, int32_t t) {}
+-static void surface_set_buffer_scale(struct wl_client *c, struct wl_resource *r, int32_t s) {}
++static void surface_set_buffer_scale(struct wl_client *c, struct wl_resource *r, int32_t scale) {
++    if (scale < 1) {
++        wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_SCALE, "buffer scale must be positive");
++        return;
++    }
++    struct surface *s = wl_resource_get_user_data(r);
++    s->pending_buffer_scale = scale;
++}
+ static void surface_damage_buffer(struct wl_client *c, struct wl_resource *r,
+                                   int32_t x, int32_t y, int32_t w, int32_t h) {
+     struct surface *s = wl_resource_get_user_data(r);
+@@ -1500,11 +1759,15 @@ static void surface_resource_destroy(struct wl_resource *r) {
+     feedback_discard_all(&s->pending_feedback);
+     feedback_discard_all(&s->feedback);
+     if (s->viewport) wl_resource_set_user_data(s->viewport, NULL);
++    if (s->fractional_scale) wl_resource_set_user_data(s->fractional_scale, NULL);
+     if (s->subsurface) wl_resource_set_user_data(s->subsurface, NULL);
+     if (s->xdg_surface) wl_resource_set_user_data(s->xdg_surface, NULL);
+     if (s->xdg_toplevel) wl_resource_set_user_data(s->xdg_toplevel, NULL);
++    if (s->decoration) wl_resource_set_user_data(s->decoration, NULL);
+     wl_list_remove(&s->link);
++    update_server_frame();
+     free(s->title);
++    retire_host(s);
+     free(s);
+     schedule_render();
+ }
+@@ -1557,6 +1820,8 @@ static void compositor_create_surface(struct wl_client *c, struct wl_resource *r
+     wl_list_init(&s->idle_buffer_destroy.link);
+     wl_list_insert(&g_surfaces, &s->link);
+     wl_resource_set_implementation(s->resource, &surface_impl, s, surface_resource_destroy);
++    if (wl_resource_get_version(s->resource) >= WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION)
++        wl_surface_send_preferred_buffer_scale(s->resource, output_scale(c));
+ }
+ static void compositor_create_region(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+     struct wl_resource *reg = wl_resource_create(c, &wl_region_interface, 1, id);
+@@ -1711,7 +1976,22 @@ static void bind_viewporter(struct wl_client *c, void *data, uint32_t ver, uint3
+ 
+ 
+ static void xdg_toplevel_destroy_req(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
+-static void xdg_toplevel_noop_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p) {}
++static void send_toplevel_configure(struct surface *s);
++
++static void xdg_toplevel_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p) {
++    struct surface *s = wl_resource_get_user_data(r);
++    struct surface *parent = p ? wl_resource_get_user_data(p) : NULL;
++    if (!s || s == parent || s->parent == parent) return;
++    for (struct surface *ancestor = parent; ancestor; ancestor = ancestor->parent)
++        if (ancestor == s) return;
++    detach_from_parent(s);
++    if (parent) {
++        s->parent = parent;
++        wl_list_insert(parent->children.prev, &s->child_link);
++    }
++    if (s->xdg_surface && s->toplevel_committed) send_toplevel_configure(s);
++    schedule_render();
++}
+ static void xdg_toplevel_set_title(struct wl_client *c, struct wl_resource *r, const char *title) {
+     struct surface *s = wl_resource_get_user_data(r);
+     if (!s) return;
+@@ -1728,7 +2008,15 @@ static void xdg_toplevel_set_title(struct wl_client *c, struct wl_resource *r, c
+ }
+ static void xdg_toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *id) {
+     struct surface *s = wl_resource_get_user_data(r);
++    if (s) {
++        s->x11_server_frame = id && !strcmp(id, "org.asl.Xwayland.server-frame");
++        update_server_frame();
++    }
+     if (s && id && !strcmp(id, "droiddeck-cardboard-vr")) s->keep_on_top = 1;
++    if (s && id && !strcmp(id, "org.asl.Xwayland.dialog")) {
++        s->startup_dialog = 1;
++        if (s->xdg_surface && s->toplevel_committed) send_toplevel_configure(s);
++    }
+ }
+ static void xdg_toplevel_show_menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat,
+                                    uint32_t serial, int32_t x, int32_t y) {}
+@@ -1736,7 +2024,92 @@ static void xdg_toplevel_move(struct wl_client *c, struct wl_resource *r, struct
+                               uint32_t serial) {}
+ static void xdg_toplevel_resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat,
+                                 uint32_t serial, uint32_t edges) {}
+-static void xdg_toplevel_set_i32(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
++static void xdg_toplevel_set_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
++    struct surface *s = wl_resource_get_user_data(r);
++    if (!s) return;
++    s->max_width = w;
++    s->max_height = h;
++}
++
++static void xdg_toplevel_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
++    struct surface *s = wl_resource_get_user_data(r);
++    if (!s) return;
++    s->min_width = w;
++    s->min_height = h;
++}
++
++static int natural_toplevel(const struct surface *s) {
++    return !s->fullscreen && (s->startup_dialog ||
++        (!s->parent && s->max_width > 0 && s->max_height > 0 &&
++         s->min_width == s->max_width && s->min_height == s->max_height));
++}
++
++/* wayland-protocols staging/fractional-scale/fractional-scale-v1.xml. */
++static const struct wl_message fractional_scale_requests[] = { {"destroy", "", NULL} };
++static const struct wl_message fractional_scale_events[] = { {"preferred_scale", "u", NULL} };
++static const struct wl_interface fractional_scale_interface = {
++    "wp_fractional_scale_v1", 1, 1, fractional_scale_requests, 1, fractional_scale_events,
++};
++static const struct wl_interface *fractional_scale_types[] = {
++    &fractional_scale_interface, &wl_surface_interface,
++};
++static const struct wl_message fractional_manager_requests[] = {
++    {"destroy", "", NULL}, {"get_fractional_scale", "no", fractional_scale_types},
++};
++static const struct wl_interface fractional_manager_interface = {
++    "wp_fractional_scale_manager_v1", 1, 2, fractional_manager_requests, 0, NULL,
++};
++
++static void fractional_destroy(struct wl_client *client, struct wl_resource *resource) {
++    wl_resource_destroy(resource);
++}
++
++static void fractional_scale_destroyed(struct wl_resource *resource) {
++    struct surface *s = wl_resource_get_user_data(resource);
++    if (s) s->fractional_scale = NULL;
++}
++
++static void fractional_get(struct wl_client *client, struct wl_resource *manager,
++                           uint32_t id, struct wl_resource *surface) {
++    struct surface *s = wl_resource_get_user_data(surface);
++    if (s->fractional_scale) {
++        wl_resource_post_error(manager, 0, "surface already has a fractional scale object");
++        return;
++    }
++    struct wl_resource *resource = wl_resource_create(client, &fractional_scale_interface, 1, id);
++    if (!resource) {
++        wl_client_post_no_memory(client);
++        return;
++    }
++    static const struct {
++        void (*destroy)(struct wl_client *, struct wl_resource *);
++    } impl = { fractional_destroy };
++    wl_resource_set_implementation(resource, &impl, s, fractional_scale_destroyed);
++    const int previous_scale = surface_scale(s);
++    s->fractional_scale = resource;
++    s->preferred_scale = session_scene_scale(client);
++    wl_resource_post_event(resource, 0, (uint32_t)s->preferred_scale);
++    droiddeck_log("scale", "preferred scale %d/120", s->preferred_scale);
++    // A client may bind fractional-scale after the initial xdg configure.
++    // Recompute the logical size in the coordinate system just advertised.
++    if (previous_scale != s->preferred_scale && s->xdg_toplevel &&
++        s->xdg_surface && s->toplevel_committed)
++        send_toplevel_configure(s);
++}
++
++static void bind_fractional_manager(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
++    struct wl_resource *resource = wl_resource_create(client, &fractional_manager_interface, 1, id);
++    if (!resource) {
++        wl_client_post_no_memory(client);
++        return;
++    }
++    static const struct {
++        void (*destroy)(struct wl_client *, struct wl_resource *);
++        void (*get)(struct wl_client *, struct wl_resource *, uint32_t, struct wl_resource *);
++    } impl = { fractional_destroy, fractional_get };
++    wl_resource_set_implementation(resource, &impl, NULL, NULL);
++}
++
+ static void xdg_toplevel_noop(struct wl_client *c, struct wl_resource *r) {}
+ static void send_toplevel_configure(struct surface *s) {
+     struct wl_array states;
+@@ -1747,9 +2120,44 @@ static void send_toplevel_configure(struct surface *s) {
+         st = wl_array_add(&states, sizeof(uint32_t));
+         *st = XDG_TOPLEVEL_STATE_FULLSCREEN;
+     }
+-    xdg_toplevel_send_configure(s->xdg_toplevel, g_output_w > 0 ? g_output_w : 0,
+-                                g_output_h > 0 ? g_output_h : 0, &states);
++    const int dialog = s->parent || natural_toplevel(s);
++    const bool portrait_host = s->host_output && s->host_width > 0 &&
++                               s->host_width < s->host_height;
++    const bool reflow = portrait_host && !dialog && !s->fullscreen;
++    if (!dialog && !reflow && !s->fullscreen && g_output_w > 0 && g_output_h > 0) {
++        st = wl_array_add(&states, sizeof(uint32_t));
++        *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
++    }
++    const int scale = surface_scale(s);
++    const int output_w = scale_to_surface(s->host_width ?: g_client_output_w, scale);
++    const int output_h = scale_to_surface(s->host_height ?: g_client_output_h, scale);
++    int width = dialog ? s->dialog_configure_width : output_w;
++    int height = dialog ? s->dialog_configure_height : output_h;
++    if (s->dialog_host && s->host_output && output_w > 0 && output_h > 0) {
++        width = output_w;
++        height = output_h;
++    }
++    if (reflow || (s->dialog_host && s->host_output)) {
++        if (s->max_width > 0 && width > s->max_width) width = s->max_width;
++        if (s->max_height > 0 && height > s->max_height) height = s->max_height;
++        if (width < s->min_width) width = s->min_width;
++        if (height < s->min_height) height = s->min_height;
++        droiddeck_log("window", "portrait host toplevel %u: %dx%d logical configure, bounds %dx%d",
++                      s->toplevel_id, width, height, output_w, output_h);
++    }
++    if (output_w > 0 && output_h > 0 &&
++        wl_resource_get_version(s->xdg_toplevel) >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION)
++        xdg_toplevel_send_configure_bounds(s->xdg_toplevel,
++            output_w,
++            output_h);
++    xdg_toplevel_send_configure(s->xdg_toplevel, width > 0 ? width : 0,
++                                height > 0 ? height : 0, &states);
+     wl_array_release(&states);
++    if (s->decoration && s->decoration_dirty) {
++        wl_resource_post_event(s->decoration, 0, s->decoration_mode);
++        s->decoration_dirty = 0;
++    }
++    update_server_frame();
+     xdg_surface_send_configure(s->xdg_surface, wl_display_next_serial(g_display));
+ }
+ static void xdg_toplevel_set_fullscreen(struct wl_client *c, struct wl_resource *r,
+@@ -1765,27 +2173,40 @@ static void xdg_toplevel_unset_fullscreen(struct wl_client *c, struct wl_resourc
+     s->fullscreen = 0;
+     send_toplevel_configure(s);
+ }
++extern void droiddeck_on_minimize_requested(void);
++
++static void xdg_toplevel_set_minimized(struct wl_client *client, struct wl_resource *resource) {
++    struct surface *surface = wl_resource_get_user_data(resource);
++    if (surface && surface->mapped && !surface->parent) droiddeck_on_minimize_requested();
++}
++
+ static const struct xdg_toplevel_interface xdg_toplevel_impl = {
+     .destroy = xdg_toplevel_destroy_req,
+-    .set_parent = xdg_toplevel_noop_parent,
++    .set_parent = xdg_toplevel_set_parent,
+     .set_title = xdg_toplevel_set_title,
+     .set_app_id = xdg_toplevel_set_app_id,
+     .show_window_menu = xdg_toplevel_show_menu,
+     .move = xdg_toplevel_move,
+     .resize = xdg_toplevel_resize,
+-    .set_max_size = xdg_toplevel_set_i32,
+-    .set_min_size = xdg_toplevel_set_i32,
++    .set_max_size = xdg_toplevel_set_max_size,
++    .set_min_size = xdg_toplevel_set_min_size,
+     .set_maximized = xdg_toplevel_noop,
+     .unset_maximized = xdg_toplevel_noop,
+     .set_fullscreen = xdg_toplevel_set_fullscreen,
+     .unset_fullscreen = xdg_toplevel_unset_fullscreen,
+-    .set_minimized = xdg_toplevel_noop,
++    .set_minimized = xdg_toplevel_set_minimized,
+ };
+ static void xdg_toplevel_resource_destroy(struct wl_resource *r) {
+     struct surface *s = wl_resource_get_user_data(r);
+     if (!s) return;
+     s->xdg_toplevel = NULL;
++    if (s->decoration) {
++        wl_resource_set_user_data(s->decoration, NULL);
++        s->decoration = NULL;
++    }
+     s->toplevel_committed = 0;
++    s->decoration_mode = 0;
++    update_server_frame();
+     unmap_toplevel(s);
+     s->placed = 0;
+     s->hwnd = 0;
+@@ -1801,12 +2222,202 @@ static void xdg_surface_get_toplevel(struct wl_client *c, struct wl_resource *r,
+     if (!s) return;
+     s->role = ROLE_TOPLEVEL;
+     s->xdg_toplevel = tl;
+-    send_toplevel_configure(s);
++    if (++g_next_toplevel_id == 0) ++g_next_toplevel_id;
++    s->toplevel_id = g_next_toplevel_id;
++    s->toplevel_committed = 0;
+ }
++/* xdg-decoration-unstable-v1: use system controls only when the client requests them. */
++static const struct wl_message decoration_requests[] = {
++    { "destroy", "", NULL },
++    { "set_mode", "u", NULL },
++    { "unset_mode", "", NULL },
++};
++static const struct wl_message decoration_events[] = { { "configure", "u", NULL } };
++static const struct wl_interface decoration_interface = {
++    "zxdg_toplevel_decoration_v1", 1, 3, decoration_requests, 1, decoration_events,
++};
++static const struct wl_interface *decoration_manager_types[] = {
++    &decoration_interface, &xdg_toplevel_interface,
++};
++static const struct wl_message decoration_manager_requests[] = {
++    { "destroy", "", NULL },
++    { "get_toplevel_decoration", "no", decoration_manager_types },
++};
++static const struct wl_interface decoration_manager_interface = {
++    "zxdg_decoration_manager_v1", 1, 2, decoration_manager_requests, 0, NULL,
++};
++
++static void decoration_destroy(struct wl_client *client, struct wl_resource *resource) {
++    wl_resource_destroy(resource);
++}
++
++static void decoration_resource_destroy(struct wl_resource *resource) {
++    struct surface *s = wl_resource_get_user_data(resource);
++    if (!s) return;
++    s->decoration = NULL;
++    s->decoration_mode = 0;
++    update_server_frame();
++}
++
++static void decoration_set_mode(struct wl_client *client, struct wl_resource *resource, uint32_t mode) {
++    if (mode != 1 && mode != 2) {
++        wl_resource_post_error(resource, 3, "invalid decoration mode");
++        return;
++    }
++    struct surface *s = wl_resource_get_user_data(resource);
++    if (!s || !s->xdg_surface || !s->xdg_toplevel || s->decoration_mode == mode) return;
++    s->decoration_mode = mode;
++    s->decoration_dirty = 1;
++    if (s->toplevel_committed) send_toplevel_configure(s);
++}
++
++static void decoration_unset_mode(struct wl_client *client, struct wl_resource *resource) {
++    decoration_set_mode(client, resource, 1);
++}
++
++static const struct {
++    void (*destroy)(struct wl_client *, struct wl_resource *);
++    void (*set_mode)(struct wl_client *, struct wl_resource *, uint32_t);
++    void (*unset_mode)(struct wl_client *, struct wl_resource *);
++} decoration_impl = { decoration_destroy, decoration_set_mode, decoration_unset_mode };
++
++static void decoration_manager_get(struct wl_client *client, struct wl_resource *manager,
++                                   uint32_t id, struct wl_resource *toplevel) {
++    struct surface *s = wl_resource_get_user_data(toplevel);
++    if (!s || s->decoration) {
++        wl_resource_post_error(manager, 1, "invalid or duplicate toplevel decoration");
++        return;
++    }
++    struct wl_resource *resource = wl_resource_create(client, &decoration_interface, 1, id);
++    if (!resource) {
++        wl_client_post_no_memory(client);
++        return;
++    }
++    wl_resource_set_implementation(resource, &decoration_impl, s, decoration_resource_destroy);
++    s->decoration = resource;
++    decoration_unset_mode(client, resource);
++}
++
++static const struct {
++    void (*destroy)(struct wl_client *, struct wl_resource *);
++    void (*get)(struct wl_client *, struct wl_resource *, uint32_t, struct wl_resource *);
++} decoration_manager_impl = { decoration_destroy, decoration_manager_get };
++
++static void bind_decoration_manager(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
++    struct wl_resource *resource = wl_resource_create(client, &decoration_manager_interface, 1, id);
++    if (!resource) {
++        wl_client_post_no_memory(client);
++        return;
++    }
++    wl_resource_set_implementation(resource, &decoration_manager_impl, NULL, NULL);
++}
++
++struct popup_position {
++    int32_t width, height, x, y, anchor_width, anchor_height, dx, dy;
++    uint32_t anchor, gravity, adjustment;
++};
++
++static int popup_axis(int origin, int length, int size, int anchor, int gravity) {
++    return origin + (anchor < 0 ? 0 : anchor > 0 ? length : length / 2)
++        - (gravity < 0 ? size : gravity > 0 ? 0 : size / 2);
++}
++
++static int popup_horizontal(uint32_t value) {
++    switch (value) {
++    case XDG_POSITIONER_ANCHOR_LEFT:
++    case XDG_POSITIONER_ANCHOR_TOP_LEFT:
++    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT: return -1;
++    case XDG_POSITIONER_ANCHOR_RIGHT:
++    case XDG_POSITIONER_ANCHOR_TOP_RIGHT:
++    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: return 1;
++    default: return 0;
++    }
++}
++
++static int popup_vertical(uint32_t value) {
++    switch (value) {
++    case XDG_POSITIONER_ANCHOR_TOP:
++    case XDG_POSITIONER_ANCHOR_TOP_LEFT:
++    case XDG_POSITIONER_ANCHOR_TOP_RIGHT: return -1;
++    case XDG_POSITIONER_ANCHOR_BOTTOM:
++    case XDG_POSITIONER_ANCHOR_BOTTOM_LEFT:
++    case XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT: return 1;
++    default: return 0;
++    }
++}
++
++static int constrain_popup_axis(int start, int length, int *size, int anchor, int gravity,
++                                int offset, int parent, int extent, uint32_t adjustment,
++                                uint32_t flip, uint32_t slide, uint32_t resize) {
++    int position = offset + popup_axis(start, length, *size, anchor, gravity);
++    if (extent <= 0 || (parent + position >= 0 && parent + position + *size <= extent))
++        return position;
++    if (adjustment & flip) {
++        int opposite = offset + popup_axis(start, length, *size, -anchor, -gravity);
++        if (parent + opposite >= 0 && parent + opposite + *size <= extent) return opposite;
++    }
++    if (adjustment & slide) {
++        if (parent + position + *size > extent) position = extent - parent - *size;
++        if (parent + position < 0) position = -parent;
++    }
++    if (adjustment & resize) {
++        int left = parent + position;
++        int right = left + *size;
++        if (left < 0) left = 0;
++        if (right > extent) right = extent;
++        if (right > left) {
++            position = left - parent;
++            *size = right - left;
++        }
++    }
++    return position;
++}
++
++static void surface_scene_origin(const struct surface *s, int *x, int *y);
++
++static void configure_popup(struct wl_resource *popup, struct surface *s, struct popup_position *p) {
++    int parent_x, parent_y;
++    surface_scene_origin(s->parent, &parent_x, &parent_y);
++    const int scale = surface_scale(s->parent);
++    int width = p->width, height = p->height;
++    int scene_w, scene_h;
++    scene_size(&scene_w, &scene_h);
++    parent_x = scale_to_surface(parent_x, scale) + s->parent->geometry_x;
++    parent_y = scale_to_surface(parent_y, scale) + s->parent->geometry_y;
++    scene_w = scale_to_surface(scene_w, scale);
++    scene_h = scale_to_surface(scene_h, scale);
++    s->sub_x = constrain_popup_axis(p->x, p->anchor_width, &width,
++        popup_horizontal(p->anchor), popup_horizontal(p->gravity), p->dx, parent_x,
++        scene_w, p->adjustment, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X,
++        XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_X);
++    s->sub_y = constrain_popup_axis(p->y, p->anchor_height, &height,
++        popup_vertical(p->anchor), popup_vertical(p->gravity), p->dy, parent_y,
++        scene_h, p->adjustment, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y,
++        XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_RESIZE_Y);
++    xdg_popup_send_configure(popup, s->sub_x, s->sub_y, width, height);
++    xdg_surface_send_configure(s->xdg_surface, wl_display_next_serial(g_display));
++    schedule_render();
++}
++
++static void popup_resource_destroy(struct wl_resource *r) {
++    struct surface *s = wl_resource_get_user_data(r);
++    if (!s) return;
++    detach_from_parent(s);
++    s->subsurface = NULL;
++    s->role = ROLE_NONE;
++    schedule_render();
++}
++
+ static void popup_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
+ static void popup_grab(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial) {}
+ static void popup_reposition(struct wl_client *c, struct wl_resource *r, struct wl_resource *positioner,
+-                             uint32_t token) {}
++                             uint32_t token) {
++    struct surface *s = wl_resource_get_user_data(r);
++    struct popup_position *pos = wl_resource_get_user_data(positioner);
++    if (!s || !pos || !s->xdg_surface) return;
++    xdg_popup_send_repositioned(r, token);
++    configure_popup(r, s, pos);
++}
+ static const struct xdg_popup_interface popup_impl = {
+     .destroy = popup_destroy,
+     .grab = popup_grab,
+@@ -1816,11 +2427,29 @@ static void xdg_surface_get_popup(struct wl_client *c, struct wl_resource *r, ui
+                                   struct wl_resource *parent, struct wl_resource *positioner) {
+     struct wl_resource *p = wl_resource_create(c, &xdg_popup_interface, wl_resource_get_version(r), id);
+     if (!p) { wl_client_post_no_memory(c); return; }
+-    wl_resource_set_implementation(p, &popup_impl, NULL, NULL);
+-    xdg_popup_send_popup_done(p);
++    struct surface *s = wl_resource_get_user_data(r);
++    struct surface *owner = parent ? wl_resource_get_user_data(parent) : NULL;
++    struct popup_position *pos = wl_resource_get_user_data(positioner);
++    wl_resource_set_implementation(p, &popup_impl, s, popup_resource_destroy);
++    if (!s || !owner || !pos || pos->width < 1 || pos->height < 1) {
++        xdg_popup_send_popup_done(p);
++        return;
++    }
++    s->role = ROLE_SUBSURFACE;
++    s->subsurface = p;
++    s->sub_desync = 1;
++    s->parent = owner;
++    wl_list_insert(owner->children.prev, &s->child_link);
++    configure_popup(p, s, pos);
+ }
+ static void xdg_surface_set_geometry(struct wl_client *c, struct wl_resource *r,
+-                                     int32_t x, int32_t y, int32_t w, int32_t h) {}
++                                     int32_t x, int32_t y, int32_t w, int32_t h) {
++    struct surface *s = wl_resource_get_user_data(r);
++    if (!s || w <= 0 || h <= 0) return;
++    s->pending_geometry_x = x;
++    s->pending_geometry_y = y;
++    s->pending_geometry = 1;
++}
+ static void xdg_surface_ack_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial) {}
+ static const struct xdg_surface_interface xdg_surface_impl = {
+     .destroy = xdg_surface_destroy_req,
+@@ -1836,14 +2465,38 @@ static void xdg_surface_resource_destroy(struct wl_resource *r) {
+ 
+ static void xdg_wm_base_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
+ 
++static void positioner_resource_destroy(struct wl_resource *r) {
++    free(wl_resource_get_user_data(r));
++}
++
+ static void positioner_destroy(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
+-static void positioner_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
++static void positioner_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
++    struct popup_position *p = wl_resource_get_user_data(r);
++    p->width = w;
++    p->height = h;
++}
+ static void positioner_set_anchor_rect(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y,
+-                                       int32_t w, int32_t h) {}
+-static void positioner_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) {}
+-static void positioner_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) {}
+-static void positioner_set_constraint_adjustment(struct wl_client *c, struct wl_resource *r, uint32_t a) {}
+-static void positioner_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {}
++                                       int32_t w, int32_t h) {
++    struct popup_position *p = wl_resource_get_user_data(r);
++    p->x = x;
++    p->y = y;
++    p->anchor_width = w;
++    p->anchor_height = h;
++}
++static void positioner_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) {
++    ((struct popup_position *)wl_resource_get_user_data(r))->anchor = a;
++}
++static void positioner_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) {
++    ((struct popup_position *)wl_resource_get_user_data(r))->gravity = g;
++}
++static void positioner_set_constraint_adjustment(struct wl_client *c, struct wl_resource *r, uint32_t a) {
++    ((struct popup_position *)wl_resource_get_user_data(r))->adjustment = a;
++}
++static void positioner_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
++    struct popup_position *p = wl_resource_get_user_data(r);
++    p->dx = x;
++    p->dy = y;
++}
+ static void positioner_set_reactive(struct wl_client *c, struct wl_resource *r) {}
+ static void positioner_set_parent_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {}
+ static void positioner_set_parent_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial) {}
+@@ -1863,7 +2516,9 @@ static const struct xdg_positioner_interface positioner_impl = {
+ static void xdg_wm_base_create_positioner(struct wl_client *c, struct wl_resource *r, uint32_t id) {
+     struct wl_resource *p = wl_resource_create(c, &xdg_positioner_interface, wl_resource_get_version(r), id);
+     if (!p) { wl_client_post_no_memory(c); return; }
+-    wl_resource_set_implementation(p, &positioner_impl, NULL, NULL);
++    struct popup_position *pos = calloc(1, sizeof(*pos));
++    if (!pos) { wl_resource_destroy(p); wl_client_post_no_memory(c); return; }
++    wl_resource_set_implementation(p, &positioner_impl, pos, positioner_resource_destroy);
+ }
+ static void xdg_wm_base_get_xdg_surface(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                                         struct wl_resource *surf) {
+@@ -1937,12 +2592,17 @@ static void bind_desktop(struct wl_client *c, void *data, uint32_t ver, uint32_t
+ static void output_release(struct wl_client *c, struct wl_resource *r) { wl_resource_destroy(r); }
+ static const struct wl_output_interface output_impl = { .release = output_release };
+ 
+-static struct wl_list g_outputs;
+-static void output_resource_destroy(struct wl_resource *r) { wl_list_remove(wl_resource_get_link(r)); }
++static void output_resource_destroy(struct wl_resource *r) {
++    struct surface *s;
++    wl_list_for_each(s, &g_surfaces, link)
++        if (s->entered_output == r) s->entered_output = NULL;
++    wl_list_remove(wl_resource_get_link(r));
++}
+ 
+ static void output_send_mode(struct wl_resource *r, int mhz) {
+     wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
+-                        g_output_w > 0 ? g_output_w : 1920, g_output_h > 0 ? g_output_h : 1080,
++                        g_client_output_w > 0 ? g_client_output_w : 1920,
++                        g_client_output_h > 0 ? g_client_output_h : 1080,
+                         mhz);
+ }
+ 
+@@ -2010,7 +2670,7 @@ static void bind_output(struct wl_client *c, void *data, uint32_t ver, uint32_t
+         wl_output_send_description(r, "DroidDeck display");
+     }
+     if (ver >= 2) {
+-        wl_output_send_scale(r, 1);
++        wl_output_send_scale(r, output_scale(c));
+         wl_output_send_done(r);
+     }
+ }
+@@ -2061,7 +2721,11 @@ static void add_surface(struct draw_list *dl, struct surface *s, int ox, int oy)
+         if (g_zero_copy && droiddeck_color_hdr_open()) note_hdr_unimported(dl, s, ox, oy);
+         return;
+     }
+-    if (s->src_set) { sx = s->src[0]; sy = s->src[1]; sw = s->src[2]; sh = s->src[3]; }
++    if (s->src_set) {
++        const int scale = buffer_scale(s);
++        sx = s->src[0] * scale; sy = s->src[1] * scale;
++        sw = s->src[2] * scale; sh = s->src[3] * scale;
++    }
+     surface_size(s, &dw, &dh);
+     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+     if (dl->n == dl->cap) {
+@@ -2071,19 +2735,80 @@ static void add_surface(struct draw_list *dl, struct surface *s, int ox, int oy)
+         dl->d = d;
+         dl->cap = cap;
+     }
+-    dl->d[dl->n++] = (struct vkp_draw){img, sx, sy, sw, sh, ox, oy, dw, dh,
+-                                      surface_translucent(s, dw, dh)};
++    int logical_w, logical_h;
++    surface_logical_size(s, &logical_w, &logical_h);
++    const int popup = s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "xdg_popup");
++    const int floating = (s->parent || natural_toplevel(s)) && (s->role == ROLE_TOPLEVEL || popup);
++    int blend = (((floating || s->parent) && s->buf_alpha) || surface_translucent(s, logical_w, logical_h))
++        ? VKP_BLEND_ALPHA : 0;
++    if (s->parent || natural_toplevel(s)) {
++        if (s->role == ROLE_TOPLEVEL) blend |= VKP_BLEND_DIALOG;
++        else if (s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "xdg_popup"))
++            blend |= VKP_BLEND_MENU;
++    }
++    dl->d[dl->n++] = (struct vkp_draw){img, sx, sy, sw, sh, ox, oy, dw, dh, blend};
+     s->drawn = 1;
+ }
+ 
++static int dialog_target_size(int preferred, int available, int minimum, int maximum) {
++    int size = preferred < available ? preferred : available;
++    if (maximum > 0 && size > maximum) size = maximum;
++    return size < minimum ? minimum : size;
++}
++
++/* Let resizable transients reflow to the available viewport. Preserve a
++ * fixed-size transient and use presentation fit if its minimum cannot fit. */
++static void place_dialogs(struct surface *s) {
++    int width, height;
++    surface_size(s, &width, &height);
++    if (s->host_output) {
++        if (s->host_width > 0 && width > s->host_width) width = s->host_width;
++        if (s->host_height > 0 && height > s->host_height) height = s->host_height;
++    }
++    struct surface *child;
++    wl_list_for_each(child, &s->children, child_link) {
++        if (child->role != ROLE_TOPLEVEL) continue;
++        int w, h;
++        surface_size(child, &w, &h);
++        const bool fixed = child->max_width > 0 && child->max_height > 0 &&
++            child->min_width == child->max_width && child->min_height == child->max_height;
++        if (!fixed && child->xdg_toplevel && child->xdg_surface &&
++            width > 0 && height > 0 && w > 0 && h > 0 &&
++            (w > width || h > height || child->dialog_configure_width > 0)) {
++            const int scale = surface_scale(child);
++            const int current_w = scale_to_surface(w, scale);
++            const int current_h = scale_to_surface(h, scale);
++            if (current_w > child->dialog_preferred_width) child->dialog_preferred_width = current_w;
++            if (current_h > child->dialog_preferred_height) child->dialog_preferred_height = current_h;
++            const int target_w = dialog_target_size(child->dialog_preferred_width,
++                scale_to_surface(width, scale), child->min_width, child->max_width);
++            const int target_h = dialog_target_size(child->dialog_preferred_height,
++                scale_to_surface(height, scale), child->min_height, child->max_height);
++            if (target_w != child->dialog_configure_width || target_h != child->dialog_configure_height) {
++                child->dialog_configure_width = target_w;
++                child->dialog_configure_height = target_h;
++                send_toplevel_configure(child);
++            }
++        }
++        child->sub_x = width > w ? scale_to_surface((width - w) / 2, surface_scale(s)) : 0;
++        child->sub_y = height > h ? scale_to_surface((height - h) / 2, surface_scale(s)) : 0;
++        if (!child->host_detached) place_dialogs(child);
++    }
++}
++
++static bool in_parent_scene(const struct surface *s) {
++    // Keep the original dialog available if the Android host cannot attach.
++    return !s->host_detached && (!s->dialog_host || now_ns() - s->dialog_host_since >= 1400000000LL);
++}
++
+ static void add_tree(struct draw_list *dl, struct surface *s, int ox, int oy, int depth) {
+     struct surface *c;
+     if (depth > 8) return;
+     wl_list_for_each(c, &s->children, child_link)
+-        if (c->below_parent) add_tree(dl, c, ox + c->sub_x, oy + c->sub_y, depth + 1);
++        if (in_parent_scene(c) && c->below_parent) add_tree(dl, c, ox + surface_child_offset(c, 0), oy + surface_child_offset(c, 1), depth + 1);
+     add_surface(dl, s, ox, oy);
+     wl_list_for_each(c, &s->children, child_link)
+-        if (!c->below_parent) add_tree(dl, c, ox + c->sub_x, oy + c->sub_y, depth + 1);
++        if (in_parent_scene(c) && !c->below_parent) add_tree(dl, c, ox + surface_child_offset(c, 0), oy + surface_child_offset(c, 1), depth + 1);
+ }
+ 
+ static void scene_size(int *w, int *h) {
+@@ -2097,13 +2822,28 @@ static void scene_size(int *w, int *h) {
+         return;
+     }
+     if (g_desktop && g_desktop_w > 0) { *w = g_desktop_w; *h = g_desktop_h; return; }
+-    *w = *h = 0;
++    *w = g_output_w;
++    *h = g_output_h;
+     wl_list_for_each(s, &g_toplevels, toplevel_link) {
++        if (s->parent || s->host_detached || natural_toplevel(s)) continue;
+         int sw, sh;
+         surface_size(s, &sw, &sh);
+-        if ((long long)sw * sh > best) { best = (long long)sw * sh; *w = sw; *h = sh; }
++        if ((long long)sw * sh > best) {
++            best = (long long)sw * sh;
++            const int64_t aspect_error = (int64_t)sw * g_output_h - (int64_t)sh * g_output_w;
++            const bool matches_output = g_output_w > 0 && g_output_h > 0 &&
++                llabs(aspect_error) <= (int64_t)g_output_w + g_output_h;
++            // A resizable root can submit a lower-resolution frame with the
++            // correct aspect before Android reports its first resize.
++            const bool use_content_extent = g_configured_w > 0 || matches_output;
++            *w = use_content_extent ? sw : (sw > g_output_w ? sw : g_output_w);
++            *h = use_content_extent ? sh : (sh > g_output_h ? sh : g_output_h);
++        }
++    }
++    if (*w <= 0 || *h <= 0) {
++        *w = g_output_w > 0 ? g_output_w : INPUT_SPACE_W;
++        *h = g_output_h > 0 ? g_output_h : INPUT_SPACE_H;
+     }
+-    if (*w <= 0 || *h <= 0) { *w = INPUT_SPACE_W; *h = INPUT_SPACE_H; }
+ }
+ 
+ static void fire_all_frames(void) {
+@@ -2475,7 +3215,164 @@ static int64_t scene_next_due(int64_t now, int64_t due, int limit) {
+     return due > 0 && now - due < interval ? due + interval : now + interval;
+ }
+ 
++static bool has_resizable_root(void) {
++    struct surface *s;
++    wl_list_for_each(s, &g_toplevels, toplevel_link)
++        if (!s->parent && !s->host_detached && !natural_toplevel(s) && s->has_content) return true;
++    return false;
++}
++
++static int resize_frame_ready(void) {
++    int width = g_configured_w, height = g_configured_h;
++
++    if (!g_desktop) {
++        struct surface *s;
++        wl_list_for_each(s, &g_toplevels, toplevel_link) {
++            if (s->parent || s->host_detached || natural_toplevel(s) || !s->has_content) continue;
++            int sw, sh;
++            surface_size(s, &sw, &sh);
++            if (sw != width || sh != height) return 0;
++            break;
++        }
++    }
++    return vkp_resize_ready(width, height);
++}
++
++static bool independent_root(const struct surface *s) {
++    if (g_desktop || !s->xdg_toplevel || s->parent || !s->has_content || s->startup_dialog)
++        return false;
++    return !natural_toplevel(s) || s->min_height > s->min_width;
++}
++
++static bool independent_dialog(struct surface *s) {
++    if (g_desktop || !s->xdg_toplevel || !s->parent || !s->has_content || s->startup_dialog)
++        return false;
++    if (s->max_width > 0 && s->max_height > 0 &&
++        s->min_width == s->max_width && s->min_height == s->max_height) return false;
++    int w, h, parent_w, parent_h;
++    surface_size(s, &w, &h);
++    surface_size(s->parent, &parent_w, &parent_h);
++    // Promote large resizable transients, leaving ordinary prompts in the parent.
++    if (!s->dialog_host && parent_w > 0 && parent_h > 0 && w > parent_w / 2 && h > parent_h / 2) {
++        s->dialog_host = true;
++        s->dialog_host_since = now_ns();
++    }
++    return s->dialog_host;
++}
++
++static void present_hosts(void) {
++    collect_hosts();
++    struct surface *s;
++    size_t count = 0;
++    uint32_t replacement = 0;
++    bool primary_exists = false;
++    wl_list_for_each(s, &g_toplevels, toplevel_link) {
++        if (!independent_root(s)) continue;
++        count++;
++        if (s->toplevel_id == g_primary_id) primary_exists = true;
++        if (!replacement || s->toplevel_id < replacement)
++            replacement = s->toplevel_id;
++    }
++    if (!primary_exists) g_primary_id = replacement;
++    wl_list_for_each(s, &g_toplevels, toplevel_link)
++        if (independent_dialog(s)) count++;
++    uint32_t *ids = count ? malloc(count * sizeof(*ids)) : NULL;
++    char **titles = count ? calloc(count, sizeof(*titles)) : NULL;
++    uint8_t *controls = count ? calloc(count, sizeof(*controls)) : NULL;
++    uint64_t *sizes = count ? calloc(count, sizeof(*sizes)) : NULL;
++    uint64_t *minimums = count ? calloc(count, sizeof(*minimums)) : NULL;
++    size_t written = 0;
++    wl_list_for_each(s, &g_toplevels, toplevel_link) {
++        const bool dialog = independent_dialog(s);
++        if (!dialog && (!independent_root(s) || s->toplevel_id == g_primary_id)) {
++            retire_host(s);
++            s->host_detached = false;
++            continue;
++        }
++        size_t snapshot_index = written;
++        if (ids && titles && controls && sizes && minimums) {
++            int w, h;
++            surface_size(s, &w, &h);
++            sizes[written] = ((uint64_t)(uint32_t)w << 32) | (uint32_t)h;
++            const int scale = surface_scale(s);
++            minimums[written] = ((uint64_t)(uint32_t)scale_to_scene(s->min_width, scale) << 32) |
++                                 (uint32_t)scale_to_scene(s->min_height, scale);
++            ids[written] = s->toplevel_id;
++            controls[written] = (s->x11_server_frame || s->decoration_mode == 2) | (dialog ? 2 : 0);
++            titles[written++] = s->title ? strdup(s->title) : NULL;
++        }
++        if (!s->host_output) continue;
++        struct draw_list host_draws = {0};
++        s->x = s->y = 0;
++        s->placed = 1;
++        place_dialogs(s);
++        add_tree(&host_draws, s, 0, 0, 0);
++        int content_w, content_h;
++        surface_size(s, &content_w, &content_h);
++        double fit = 1.0;
++        int x = 0, y = 0;
++        /* A transient can retain a larger minimum size than the host even
++         * after configure. Fit the tree using the same transform as input. */
++        for (int i = 0; i < host_draws.n; i++) {
++            const struct vkp_draw *d = &host_draws.d[i];
++            if (!(d->blend & VKP_BLEND_DIALOG)) continue;
++            if (d->dx + d->dw > content_w) content_w = d->dx + d->dw;
++            if (d->dy + d->dh > content_h) content_h = d->dy + d->dh;
++        }
++        const bool overflow = content_w > s->host_width || content_h > s->host_height;
++        if (content_w > 0 && content_h > 0 &&
++            (overflow || (!s->fullscreen && content_h > content_w))) {
++            fit = fmin(1.0, fmin((double)s->host_width / content_w,
++                                 (double)s->host_height / content_h));
++            x = (s->host_width - (int)lround(content_w * fit)) / 2;
++            y = (s->host_height - (int)lround(content_h * fit)) / 2;
++            for (int i = 0; i < host_draws.n; i++) {
++                struct vkp_draw *d = &host_draws.d[i];
++                const int right = (int)lround((d->dx + d->dw) * fit);
++                const int bottom = (int)lround((d->dy + d->dh) * fit);
++                const int left = (int)lround(d->dx * fit);
++                const int top = (int)lround(d->dy * fit);
++                d->dx = x + left;
++                d->dy = y + top;
++                d->dw = right - left;
++                d->dh = bottom - top;
++            }
++        }
++        int result = sc_window_output_present(s->host_output, host_draws.d, host_draws.n,
++                                              s->host_width, s->host_height);
++        free(host_draws.d);
++        if (!result) {
++            s->host_draw_scale = fit;
++            s->host_draw_x = x;
++            s->host_draw_y = y;
++            s->host_draw_width = s->host_width;
++            s->host_draw_height = s->host_height;
++            s->host_presented = s->host_detached = true;
++            if (snapshot_index < written) controls[snapshot_index] |= 4;
++        }
++        else if (result > 0) schedule_render();
++    }
++    pthread_mutex_lock(&g_hosts_lock);
++    clear_host_snapshot();
++    g_host_ids = ids;
++    g_host_titles = titles;
++    g_host_controls = controls;
++    g_host_sizes = sizes;
++    g_host_minimums = minimums;
++    g_host_count = written;
++    pthread_mutex_unlock(&g_hosts_lock);
++}
++
+ static void render_scene(void) {
++    /* Keep the last presented frame and input map while resize is in flight.
++     * Bound the wait for clients that cannot match the configured size. */
++    if (g_resize_deadline_ns) {
++        if (now_ns() < g_resize_deadline_ns && !resize_frame_ready()) {
++            schedule_render();
++            return;
++        }
++        g_resize_deadline_ns = 0;
++    }
+     g_scene_due_ns = scene_next_due(now_ns(), g_scene_due_ns, g_fps_limit);
+     if (atomic_load(&g_stream_on)) { g_dirty_since_ns = 0; render_stream(); return; }
+     struct draw_list dl = {0};
+@@ -2499,7 +3396,22 @@ static void render_scene(void) {
+     g_hud_fresh = 0;
+     g_hdr_unimported = NULL;
+     wl_list_for_each(s, &g_surfaces, link) s->drawn = 0;
++    present_hosts();
+     scene_size(&w, &h);
++    const bool resizable_root = has_resizable_root();
++    if (!g_desktop && !resizable_root && g_scene_w > 0 && g_scene_h > 0 &&
++        now_ns() < g_resize_output_deadline_ns && !vkp_resize_ready(g_configured_w, g_configured_h)) {
++        /* Keep fixed windows in the last scene geometry while the producer
++         * catches up, so they are not fitted into the old extent a second time. */
++        w = g_scene_w;
++        h = g_scene_h;
++    }
++    /* While a client is still drawing at the preceding aspect ratio, use
++     * the usual fit mapping for both drawing and input. Filling that frame
++     * would distort the window, even though the Wayland scale is correct. */
++    const int64_t ratio_delta = (int64_t)w * g_output_h - (int64_t)h * g_output_w;
++    const int same_aspect = llabs(ratio_delta) <= (int64_t)g_output_w + g_output_h;
++    vkp_set_resize_fill(!g_desktop && resizable_root && same_aspect);
+     if (w != g_scene_w || h != g_scene_h) {
+         if (g_desktop) droiddeck_log("desktop", "size %dx%d", w, h);
+         else droiddeck_log("desktop", "no desktop: showing %dx%d (largest window)", w, h);
+@@ -2508,7 +3420,19 @@ static void render_scene(void) {
+     }
+     if (g_desktop && !g_hide_shell) add_tree(&dl, g_desktop, 0, 0, 0);
+     wl_list_for_each(s, &g_toplevels, toplevel_link) {
+-        if (g_desktop && !s->placed) continue;
++        if (s->parent || s->host_detached || (g_desktop && !s->placed)) continue;
++        int sw, sh;
++        surface_size(s, &sw, &sh);
++        if (natural_toplevel(s) || (!g_desktop && (!s->placed || s->centered) && sw < w && sh < h)) {
++            s->x = w > sw ? (w - sw) / 2 : 0;
++            s->y = h > sh ? (h - sh) / 2 : 0;
++            s->placed = 1;
++            s->centered = 1;
++        } else if (s->centered) {
++            s->x = s->y = 0;
++            s->placed = s->centered = 0;
++        }
++        place_dialogs(s);
+         if (g_hide_shell && !strcmp(client_name(wl_resource_get_client(s->resource)), "explorer.exe")) continue;
+         add_tree(&dl, s, s->placed ? s->x : 0, s->placed ? s->y : 0, 0);
+     }
+@@ -2591,6 +3515,14 @@ static void render_scene(void) {
+     const int fg_layer = framegen && hdr_route == 0 && framegen_fits_layer();
+     g_framegen_layer = fg_layer;
+     int li = (g_zero_copy && (!framegen || fg_layer) && !bfi && !cardboard && !cursor_on) ? layer_candidate(&dl, w, h) : -1;
++    /* Direct display is only eligible for a single opaque, hardware-backed window. */
++    if (li >= 0) {
++        struct surface *candidate = surface_for_image(dl.d[li].img);
++        /* 5 is the Android BGRA8888 gralloc format negotiated for XR24. */
++        if (dl.n != 1 || !candidate || !candidate->dmabuf_buf ||
++            ahb_swapchain_ahb_format(candidate->dmabuf_buf) != 5u)
++            li = -1;
++    }
+     int over = li >= 0 ? dl.n - 1 - li : 0;
+     const int fx_blocks = (li >= 0 && fx_on && over > 0);
+     if (fx_blocks) { li = -1; over = 0; }
+@@ -2705,6 +3637,13 @@ static void render_scene(void) {
+     }
+     free(dl.d);
+     wl_display_flush_clients(g_display);
++    /* Android's producer can report the previous extent until a buffer is
++     * presented. Finish the resize even when the client stays idle afterwards. */
++    if (g_resize_output_deadline_ns > now_ns()) {
++        const int ready = vkp_resize_ready(g_configured_w, g_configured_h);
++        if (ready == 1) g_resize_output_deadline_ns = 0;
++        else if (vkp_has_window()) schedule_render();
++    }
+     if (rendered && copy) g_perf.copy_scenes++;
+     g_perf.scenes++;
+     const int64_t scene_ns = now_ns() - t_scene;
+@@ -2738,7 +3677,7 @@ static void schedule_render(void) {
+     g_dirty = 1;
+     if (!g_display) return;
+     if (g_last_vsync_ns && now_ns() - g_last_vsync_ns < 100000000LL) {
+-        if (render_on_commit())
++        if (!g_resize_deadline_ns && render_on_commit())
+             g_render_idle = wl_event_loop_add_idle(wl_display_get_event_loop(g_display), on_commit_idle, NULL);
+         return;
+     }
+@@ -2986,16 +3925,63 @@ static struct seat_keyboard *keyboard_for(struct wl_client *client) {
+     for (int _i = 0; _i < g_ntouches; _i++) \
+         if (((st) = &g_touches[_i]), wl_resource_get_client((st)->touch) == (client))
+ 
++static struct surface *popup_at(struct surface *parent, int px, int py, double x, double y) {
++    struct surface *s;
++    wl_list_for_each_reverse(s, &parent->children, child_link) {
++        if (!s->has_content || !in_parent_scene(s)) continue;
++        int dialog = s->role == ROLE_TOPLEVEL;
++        if (!dialog && (!s->subsurface || strcmp(wl_resource_get_class(s->subsurface), "xdg_popup"))) continue;
++        int sx = px + surface_child_offset(s, 0),
++            sy = py + surface_child_offset(s, 1), w, h;
++        struct surface *child = popup_at(s, sx, sy, x, y);
++        if (child) return child;
++        surface_size(s, &w, &h);
++        if (x >= sx && y >= sy && x < sx + w && y < sy + h) {
++            s->x = sx;
++            s->y = sy;
++            s->placed = 1;
++            return s;
++        }
++    }
++    return NULL;
++}
++
+ static struct surface *toplevel_at(double x, double y) {
+     struct surface *s;
+     wl_list_for_each_reverse(s, &g_toplevels, toplevel_link) {
++        if (g_input_root ? s != g_input_root : (s->parent || s->host_detached)) continue;
+         int w, h, sx = s->placed ? s->x : 0, sy = s->placed ? s->y : 0;
+         surface_size(s, &w, &h);
++        struct surface *popup = popup_at(s, sx, sy, x, y);
++        if (popup) return popup;
+         if (x >= sx && y >= sy && x < sx + w && y < sy + h) return s;
+     }
+     return NULL;
+ }
+ 
++static void surface_scene_origin(const struct surface *s, int *x, int *y) {
++    *x = *y = 0;
++    if (!s) return;
++    while (s->parent && !s->host_detached) {
++        *x += surface_child_offset(s, 0);
++        *y += surface_child_offset(s, 1);
++        s = s->parent;
++    }
++    if (s->placed && s != g_desktop) {
++        *x += s->x;
++        *y += s->y;
++    }
++}
++
++static void surface_input_position(const struct surface *s, double x, double y,
++                                   wl_fixed_t *fx, wl_fixed_t *fy) {
++    int tx, ty;
++    surface_scene_origin(s, &tx, &ty);
++    const double inv_scale = 120.0 / surface_scale(s);
++    *fx = wl_fixed_from_double((x - tx) * inv_scale);
++    *fy = wl_fixed_from_double((y - ty) * inv_scale);
++}
++
+ static void pointer_focus(struct wl_resource *target, wl_fixed_t fx, wl_fixed_t fy) {
+     struct wl_client *client = wl_resource_get_client(target);
+     for (int i = 0; i < g_nptrs; i++) {
+@@ -3066,8 +4052,6 @@ struct relative_pointer {
+ };
+ static struct wl_list g_relative_pointers;
+ 
+-static double g_ptr_x, g_ptr_y;
+-static int g_ptr_known;
+ static double g_raw_x, g_raw_y;
+ static int g_raw_valid;
+ 
+@@ -3179,15 +4163,14 @@ static void constraint_describe(const struct constraint *k, char *out, size_t si
+ }
+ 
+ static void constraint_origin(const struct constraint *k, int *x, int *y) {
+-    *x = *y = 0;
+-    if (k->surface && k->surface != g_desktop && k->surface->placed) { *x = k->surface->x; *y = k->surface->y; }
++    surface_scene_origin(k->surface, x, y);
+ }
+ 
+ static void confine_clamp(const struct constraint *k, double *x, double *y) {
+     int ox, oy, w, h, rx = 0, ry = 0, rw, rh;
+     if (!k->surface) return;
+     constraint_origin(k, &ox, &oy);
+-    surface_size(k->surface, &w, &h);
++    surface_logical_size(k->surface, &w, &h);
+     rw = w; rh = h;
+     if (k->region.set) {
+         int x2 = rx + rw < k->region.x + k->region.w ? rx + rw : k->region.x + k->region.w;
+@@ -3197,6 +4180,11 @@ static void confine_clamp(const struct constraint *k, double *x, double *y) {
+         rw = x2 - rx; rh = y2 - ry;
+     }
+     if (rw <= 0 || rh <= 0) return;
++    const int scale = surface_scale(k->surface);
++    rw = scale_to_scene(rx + rw, scale) - scale_to_scene(rx, scale);
++    rh = scale_to_scene(ry + rh, scale) - scale_to_scene(ry, scale);
++    rx = scale_to_scene(rx, scale);
++    ry = scale_to_scene(ry, scale);
+     if (*x < ox + rx) *x = ox + rx;
+     if (*x > ox + rx + rw - 1) *x = ox + rx + rw - 1;
+     if (*y < oy + ry) *y = oy + ry;
+@@ -3222,8 +4210,8 @@ static void constraint_end(struct constraint *k, int tell_client, const char *wh
+     if (k->is_lock && k->hint_set && k->surface) {
+         int ox, oy;
+         constraint_origin(k, &ox, &oy);
+-        g_ptr_x = ox + k->hint_x;
+-        g_ptr_y = oy + k->hint_y;
++        g_ptr_x = ox + k->hint_x * surface_scale(k->surface) / 120.0;
++        g_ptr_y = oy + k->hint_y * surface_scale(k->surface) / 120.0;
+         g_ptr_known = 1;
+     }
+     g_raw_valid = 0;
+@@ -3493,9 +4481,24 @@ static int send_relative_motion(struct wl_client *client, double dx, double dy)
+ }
+ 
+ 
++static int is_xdg_popup(const struct surface *s) {
++    return s && s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "xdg_popup");
++}
+ static void pointer_input(double x, double y, int relative, uint32_t button, int pressed) {
++    const double previous_x = g_ptr_x, previous_y = g_ptr_y;
++    const int position_known = g_ptr_known;
+     struct surface *target;
+     struct constraint *k = g_active_constraint;
++    if (g_input_root && k) {
++        struct surface *root = k->surface;
++        while (root->parent && !root->host_detached) root = root->parent;
++        if (root != g_input_root) k = NULL;
++    }
++    if (g_input_root && g_grab) {
++        struct surface *root = g_grab;
++        while (root->parent && !root->host_detached) root = root->parent;
++        if (root != g_input_root) g_grab = NULL;
++    }
+     double dx, dy;
+ 
+     if (relative) {
+@@ -3528,7 +4531,10 @@ static void pointer_input(double x, double y, int relative, uint32_t button, int
+             target = g_desktop;
+         } else {
+             target = g_grab ? g_grab : toplevel_at(x, y);
+-            if (button && pressed) { g_grab = target; g_key_target = target; }
++            if (button && pressed) {
++                g_grab = target;
++                if (!is_xdg_popup(target)) g_key_target = target;
++            }
+             if (button && !pressed) g_grab = NULL;
+         }
+     }
+@@ -3538,14 +4544,15 @@ static void pointer_input(double x, double y, int relative, uint32_t button, int
+     struct wl_client *client = wl_resource_get_client(target->resource);
+     struct seat_pointer *sp;
+     if (!pointer_for(client)) return;
+-    int tx = 0, ty = 0;
+-    if (target != g_desktop && target->placed) { tx = target->x; ty = target->y; }
+-    wl_fixed_t fx = wl_fixed_from_double(g_ptr_x - tx), fy = wl_fixed_from_double(g_ptr_y - ty);
++    wl_fixed_t fx, fy;
++    surface_input_position(target, g_ptr_x, g_ptr_y, &fx, &fy);
+     uint32_t t = now_ms();
+ 
+     pointer_focus(target->resource, fx, fy);
+-    int rel_consumed = send_relative_motion(client, dx, dy);
+-    if (!(k && k->is_lock) && !(relative && rel_consumed) && (!relative || dx != 0 || dy != 0))
++    const double inv_scale = 120.0 / surface_scale(target);
++    int rel_consumed = send_relative_motion(client, dx * inv_scale, dy * inv_scale);
++    const int moved = !position_known || g_ptr_x != previous_x || g_ptr_y != previous_y;
++    if (!(k && k->is_lock) && !(relative && rel_consumed) && moved)
+         for_each_pointer_of(client, sp) wl_pointer_send_motion(sp->ptr, t, fx, fy);
+     for_each_pointer_of(client, sp) {
+         if (button)
+@@ -3556,8 +4563,13 @@ static void pointer_input(double x, double y, int relative, uint32_t button, int
+     }
+     if (button && pressed && !(k && k->is_lock)) {
+         struct surface *clicked = toplevel_at(g_ptr_x, g_ptr_y);
+-        if (clicked) g_ime_click = clicked;
+-        droiddeck_text_input_refocus();
++        // A popup receives pointer events without taking focus from the owner's keyboard.
++        if (clicked && !is_xdg_popup(clicked)) {
++            g_ime_click = clicked;
++            if (keyboard_for(wl_resource_get_client(clicked->resource)))
++                keyboard_focus(clicked->resource);
++            droiddeck_text_input_refocus();
++        }
+     }
+     wl_display_flush_clients(g_display);
+ }
+@@ -3772,9 +4784,8 @@ static void touch_down(int id, double x, double y) {
+         wl_display_flush_clients(g_display);
+         return;
+     }
+-    int tx = 0, ty = 0;
+-    if (target != g_desktop && target->placed) { tx = target->x; ty = target->y; }
+-    wl_fixed_t fx = wl_fixed_from_double(x - tx), fy = wl_fixed_from_double(y - ty);
++    wl_fixed_t fx, fy;
++    surface_input_position(target, x, y, &fx, &fy);
+     int sent = 0;
+     for_each_touch_of(client, st) {
+         st->focus = target->resource;
+@@ -3798,9 +4809,8 @@ static void touch_motion(int id, double x, double y) {
+         return;
+     }
+     struct wl_client *client = wl_resource_get_client(target->resource);
+-    int tx = 0, ty = 0;
+-    if (target != g_desktop && target->placed) { tx = target->x; ty = target->y; }
+-    wl_fixed_t fx = wl_fixed_from_double(x - tx), fy = wl_fixed_from_double(y - ty);
++    wl_fixed_t fx, fy;
++    surface_input_position(target, x, y, &fx, &fy);
+     struct seat_touch *st;
+     for_each_touch_of(client, st)
+         if (st->focus == target->resource)
+@@ -3914,13 +4924,15 @@ static void axis_event(int vertical120, int horizontal120, int finger) {
+     struct wl_client *client = wl_resource_get_client(target->resource);
+     struct seat_pointer *sp;
+     if (!pointer_for(client)) return;
+-    int tx = 0, ty = 0;
+-    if (target != g_desktop && target->placed) { tx = target->x; ty = target->y; }
++    wl_fixed_t fx, fy;
++    surface_input_position(target, g_ptr_x, g_ptr_y, &fx, &fy);
+     uint32_t t = now_ms();
+-    pointer_focus(target->resource, wl_fixed_from_double(g_ptr_x - tx), wl_fixed_from_double(g_ptr_y - ty));
++    pointer_focus(target->resource, fx, fy);
+     for_each_pointer_of(client, sp) {
+         int version = wl_resource_get_version(sp->ptr);
+         if (!finger) {
++            if (version >= WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
++                wl_pointer_send_axis_source(sp->ptr, WL_POINTER_AXIS_SOURCE_WHEEL);
+             send_axis(sp, t, WL_POINTER_AXIS_VERTICAL_SCROLL, vertical120);
+             send_axis(sp, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL, horizontal120);
+         } else {
+@@ -3981,7 +4993,8 @@ static void key_event(uint32_t evdev, int pressed) {
+     int mods_changed = update_modifiers(evdev, pressed);
+     struct surface *target = NULL;
+     struct wl_resource *ime = droiddeck_ime_target();
+-    if (ime) target = wl_resource_get_user_data(ime);
++    if (g_input_root) target = g_input_root;
++    else if (ime) target = wl_resource_get_user_data(ime);
+     if (!target && g_key_target && g_key_target->mapped && g_key_target != g_desktop) target = g_key_target;
+     if (!target) target = g_desktop;
+     if (!target) {
+@@ -4013,13 +5026,155 @@ static void output_notify_mode(void) {
+     g_output_announced_refresh_mhz = mhz;
+ }
+ 
+-static void output_resized(void) {
+-    struct surface *s;
++static int publish_client_output(void *data) {
++    const int w = g_output_w, h = g_output_h;
++    if (w <= 0 || h <= 0 || (w == g_client_output_w && h == g_client_output_h)) return 0;
++    g_client_output_w = w;
++    g_client_output_h = h;
+     output_notify_mode();
++    struct surface *s;
+     wl_list_for_each(s, &g_surfaces, link)
+         if (s->xdg_toplevel && s->toplevel_committed) send_toplevel_configure(s);
++    droiddeck_log("display", "published client output %dx%d", w, h);
++    wl_display_flush_clients(g_display);
++    return 0;
++}
++
++static void update_client_output(void) {
++    /* Freeform transitions can expose a short-lived surface in the opposite
++     * orientation. Present it normally, but retain the last client geometry
++     * unless that orientation persists or Android reports the final size. */
++    if (g_client_output_w > 0 && g_client_output_h > 0 &&
++        (g_client_output_w >= g_client_output_h) != (g_output_w >= g_output_h)) {
++        if (!g_output_configure_timer)
++            g_output_configure_timer = wl_event_loop_add_timer(wl_display_get_event_loop(g_display),
++                                                              publish_client_output, NULL);
++        if (g_output_configure_timer) {
++            wl_event_source_timer_update(g_output_configure_timer, 650);
++            return;
++        }
++    }
++    if (g_output_configure_timer) wl_event_source_timer_update(g_output_configure_timer, 0);
++    publish_client_output(NULL);
++}
++
++static void output_resized(void) {
++    if (g_configured_w != g_output_w || g_configured_h != g_output_h) {
++        if (g_scene_w > 0 && g_scene_h > 0) {
++            const int64_t now = now_ns();
++            g_resize_deadline_ns = now + 50000000LL;
++            g_resize_output_deadline_ns = now + 250000000LL;
++        }
++        g_configured_w = g_output_w;
++        g_configured_h = g_output_h;
++    }
++    update_client_output();
+     droiddeck_log("display", "output resized to %dx%d", g_output_w, g_output_h);
+     wl_display_flush_clients(g_display);
++    schedule_render();
++}
++
++static bool request_toplevel_close(struct surface *s) {
++    if (!s || !s->mapped || !s->xdg_toplevel || s == g_desktop) return false;
++    xdg_toplevel_send_close(s->xdg_toplevel);
++    wl_display_flush_clients(g_display);
++    return true;
++}
++
++static void close_focused_toplevel(void) {
++    if (g_primary_id) {
++        struct surface *s;
++        wl_list_for_each(s, &g_toplevels, toplevel_link)
++            if (s->toplevel_id == g_primary_id && request_toplevel_close(s)) return;
++    }
++    for (int i = 0; i < g_nkbs; i++) {
++        if (g_kbs[i].focus &&
++            request_toplevel_close(wl_resource_get_user_data(g_kbs[i].focus))) return;
++    }
++
++    /* Android chrome owns focus while its close button is being pressed. */
++    struct surface *s;
++    wl_list_for_each_reverse(s, &g_toplevels, toplevel_link)
++        if (request_toplevel_close(s)) return;
++}
++
++static void close_toplevel_by_id(uint32_t id) {
++    struct surface *s;
++    wl_list_for_each(s, &g_toplevels, toplevel_link) {
++        if (s->toplevel_id != id || s->parent) continue;
++        request_toplevel_close(s);
++        return;
++    }
++}
++
++bool droiddeck_wayland_close_toplevel(uint32_t id) {
++    if (!id || g_input_pipe[1] < 0) return false;
++    const struct input_msg message = { .type = INPUT_CLOSE_TOPLEVEL, .p1 = (int)id };
++    ssize_t size;
++    do { size = write(g_input_pipe[1], &message, sizeof(message)); }
++    while (size < 0 && errno == EINTR);
++    return size == sizeof(message);
++}
++
++void droiddeck_wayland_close_focused_toplevel(void) {
++    if (g_input_pipe[1] < 0) return;
++    struct input_msg m = { 14, 0, 0, 0, 0 };
++    ssize_t n = write(g_input_pipe[1], &m, sizeof(m));
++    (void)n;
++}
++
++bool droiddeck_wayland_request_stop(void) {
++    if (g_input_pipe[1] < 0) return false;
++    const struct input_msg message = { .type = INPUT_STOP };
++    ssize_t size;
++    do { size = write(g_input_pipe[1], &message, sizeof(message)); }
++    while (size < 0 && errno == EINTR);
++    return size == (ssize_t)sizeof(message);
++}
++
++static struct surface *find_host_root(uint32_t id) {
++    struct surface *s;
++    wl_list_for_each(s, &g_toplevels, toplevel_link)
++        if (s->toplevel_id == id && (independent_root(s) || independent_dialog(s))) return s;
++    return NULL;
++}
++
++static void configure_host(const struct input_msg *m) {
++    struct surface *s = find_host_root(m->host_id);
++    if (s) {
++        if (s->host_window != m->host_window) {
++            retire_host(s);
++            if (m->host_window) {
++                s->host_output = sc_window_output_create(m->host_window);
++                if (s->host_output) s->host_window = m->host_window;
++            }
++        }
++        if (s->host_output && (s->host_width != m->p1 || s->host_height != m->p2)) {
++            s->host_width = m->p1;
++            s->host_height = m->p2;
++            send_toplevel_configure(s);
++        }
++        schedule_render();
++    }
++    if (m->host_window) ANativeWindow_release(m->host_window);
++}
++
++static bool send_host_message(const struct input_msg *m) {
++    if (g_input_pipe[1] < 0) return false;
++    ssize_t n;
++    do { n = write(g_input_pipe[1], m, sizeof(*m)); } while (n < 0 && errno == EINTR);
++    return n == sizeof(*m);
++}
++
++void droiddeck_wayland_host_window(uint32_t id, ANativeWindow *window, int w, int h) {
++    const struct input_msg m = { .type = INPUT_HOST_WINDOW, .p1 = w, .p2 = h,
++                                .host_id = id, .host_window = window };
++    if (!send_host_message(&m) && window) ANativeWindow_release(window);
++}
++
++void droiddeck_wayland_host_input(uint32_t id, int type, int a, int b, int c) {
++    const struct input_msg m = { .type = type, .p1 = a, .p2 = b, .p3 = c, .host_id = id };
++    send_host_message(&m);
+ }
+ 
+ static int on_input_readable(int fd, uint32_t mask, void *data) {
+@@ -4027,12 +5182,36 @@ static int on_input_readable(int fd, uint32_t mask, void *data) {
+     int vsync = 0;
+     int64_t vsync_ns = 0;
+     while (read(fd, &m, sizeof(m)) == (ssize_t)sizeof(m)) {
++        if (m.type == INPUT_HOST_WINDOW) {
++            configure_host(&m);
++            continue;
++        }
++        if (m.host_id) {
++            g_input_root = find_host_root(m.host_id);
++            if (!g_input_root || !g_input_root->host_presented) {
++                g_input_root = NULL;
++                continue;
++            }
++            if (m.type == 0) {
++                if (m.p1 == 2) pointer_button(BTN_LEFT, 0);
++                else {
++                    const struct surface *root = g_input_root;
++                    double x = (double)m.p2 * root->host_draw_width / INPUT_SPACE_W;
++                    double y = (double)m.p3 * root->host_draw_height / INPUT_SPACE_H;
++                    x = (x - root->host_draw_x) / root->host_draw_scale;
++                    y = (y - root->host_draw_y) / root->host_draw_scale;
++                    pointer_event(x, y, m.p1 == 1 ? 0 : BTN_LEFT, m.p1 == 0);
++                }
++                g_input_root = NULL;
++                continue;
++            }
++        }
+         switch (m.type) {
+         case 1: deliver_key(&m); break;
+         case 2: pointer_event(m.p1, m.p2, 0, 0); break;
+         case 3: pointer_button(m.p1, m.p2); break;
+         case 4: scroll_event(m.p1); break;
+-        case 5: vsync = 1; vsync_ns = ((int64_t)m.p1 << 32) | (uint32_t)m.p2; break;
++        case 5: g_vsync_reads++; vsync = 1; vsync_ns = ((int64_t)m.p1 << 32) | (uint32_t)m.p2; break;
+         case 6: pointer_delta(m.p1 / 256.0, m.p2 / 256.0); break;
+         case 7: deliver_touch(&m); break;
+         case 8: output_resized(); break;
+@@ -4044,11 +5223,17 @@ static int on_input_readable(int fd, uint32_t mask, void *data) {
+         case 11: axis_event(m.p1, m.p2, 0); break;
+         case 12: axis_event(m.p1, m.p2, 1); break;
+         case 13: deliver_pen(&m); break;
++        case 14: close_focused_toplevel(); break;
+         case 20: stream_take(); break;
+         case 21: if (!m.p1) stream_forget_all(); schedule_render(); break;
+         case 22: schedule_render(); break;
++        case INPUT_CLOSE_TOPLEVEL: close_toplevel_by_id((uint32_t)m.p1); break;
++        case INPUT_STOP:
++            wl_display_terminate(g_display);
++            return 0;
+         default: deliver_pointer(&m); break;
+         }
++        g_input_root = NULL;
+     }
+     if (atomic_exchange(&g_output_refresh_pending, 0) &&
+             atomic_load(&g_output_refresh_mhz) != g_output_announced_refresh_mhz) {
+@@ -4125,6 +5310,10 @@ void droiddeck_wayland_set_panel_rates(const int *rates, int count) {
+     (void)n;
+ }
+ 
++void droiddeck_wayland_set_session_dpi(int dpi) {
++    atomic_store(&g_session_dpi, dpi > 0 ? dpi : 96);
++}
++
+ void droiddeck_wayland_set_output_refresh_rate(int mhz) {
+     if (mhz <= 0) mhz = 60000;
+     if (atomic_exchange(&g_output_refresh_mhz, mhz) == mhz || g_input_pipe[1] < 0) return;
+@@ -4136,10 +5325,15 @@ void droiddeck_wayland_set_output_refresh_rate(int mhz) {
+ }
+ 
+ void droiddeck_wayland_vsync(int64_t frame_time_ns) {
+-    if (g_input_pipe[1] < 0) return;
++    atomic_fetch_add_explicit(&g_vsync_callbacks, 1, memory_order_relaxed);
++    if (g_input_pipe[1] < 0) {
++        atomic_fetch_add_explicit(&g_vsync_write_failures, 1, memory_order_relaxed);
++        return;
++    }
+     struct input_msg m = { 5, (int)(frame_time_ns >> 32), (int)(uint32_t)frame_time_ns, 0, 0 };
+     ssize_t n = write(g_input_pipe[1], &m, sizeof(m));
+-    (void)n;
++    if (n != sizeof(m))
++        atomic_fetch_add_explicit(&g_vsync_write_failures, 1, memory_order_relaxed);
+ }
+ 
+ void droiddeck_wayland_send_scene_input(int type, int a, int b) {
+@@ -4176,8 +5370,12 @@ struct wl_resource *droiddeck_ime_target(void) {
+ 
+ void droiddeck_surface_scene_origin(struct wl_resource *surface, int *x, int *y) {
+     struct surface *s = surface ? wl_resource_get_user_data(surface) : NULL;
+-    *x = 0; *y = 0;
+-    if (s && s->placed) { *x = s->x; *y = s->y; }
++    surface_scene_origin(s, x, y);
++}
++
++int droiddeck_surface_scene_scale(struct wl_resource *surface) {
++    struct surface *s = surface ? wl_resource_get_user_data(surface) : NULL;
++    return s ? surface_scale(s) : 120;
+ }
+ 
+ void droiddeck_inject_key(uint32_t evdev, int pressed) { key_event(evdev, pressed); }
+@@ -4227,6 +5425,12 @@ static int on_stats_timer(void *data) {
+ #undef PERF_MS
+         memset(&g_perf, 0, sizeof(g_perf));
+     }
++    unsigned callbacks = atomic_exchange_explicit(&g_vsync_callbacks, 0, memory_order_relaxed);
++    unsigned failures = atomic_exchange_explicit(&g_vsync_write_failures, 0, memory_order_relaxed);
++    if (callbacks || g_vsync_reads || g_pace.ticks)
++        droiddeck_log("vsync", "last 10 s: Choreographer %u, pipe failures %u, read %u, dispatched %u",
++                      callbacks, failures, g_vsync_reads, g_pace.ticks);
++    g_vsync_reads = 0;
+     const uint64_t game = g_game_frames - g_pace.game_frames_seen;
+     if (g_pace.ticks || g_pace.renders || game || g_pace.reattaches || g_pace.null_attaches || g_pace.distinct ||
+         g_pace.presented || g_pace.replaced || g_pace.undrawn) {
+@@ -4328,6 +5532,12 @@ static int on_test_input(int fd, uint32_t mask, void *data) {
+     return 0;
+ }
+ 
++extern void droiddeck_dmabuf_close_format_table(void);
++extern void droiddeck_ext_shutdown(void);
++extern void ahb_swapchain_shutdown(void);
++static int g_test_input_fd = -1;
++static struct wl_event_source *g_test_input_source;
++
+ static void start_test_input(struct wl_event_loop *loop) {
+     const char *rt = getenv("XDG_RUNTIME_DIR");
+     char path[512];
+@@ -4338,7 +5548,8 @@ static void start_test_input(struct wl_event_loop *loop) {
+     unlink(path);
+     if (mkfifo(path, 0600) != 0) return;
+     if ((fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC)) < 0) return;
+-    wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, on_test_input, NULL);
++    g_test_input_source = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, on_test_input, NULL);
++    g_test_input_fd = fd;
+ }
+ 
+ 
+@@ -4348,6 +5559,8 @@ int droiddeck_wayland_run(void) {
+     wl_list_init(&g_surfaces);
+     wl_list_init(&g_toplevels);
+     wl_list_init(&g_outputs);
++    g_client_output_w = g_output_w;
++    g_client_output_h = g_output_h;
+     wl_list_init(&g_refresh_clients);
+     wl_list_init(&g_constraints);
+     wl_list_init(&g_relative_pointers);
+@@ -4383,11 +5596,13 @@ int droiddeck_wayland_run(void) {
+     wl_global_create(display, &wl_compositor_interface, 6, NULL, bind_compositor);
+     wl_global_create(display, &wl_subcompositor_interface, 1, NULL, bind_subcompositor);
+     wl_global_create(display, &wp_viewporter_interface, 1, NULL, bind_viewporter);
++    wl_global_create(display, &fractional_manager_interface, 1, NULL, bind_fractional_manager);
+     wl_display_init_shm(display);
+ 
+     wl_global_create(display, &wl_output_interface, 4, NULL, bind_output);
+     wl_global_create(display, &droiddeck_refresh_v1_interface, 1, NULL, bind_refresh);
+     wl_global_create(display, &xdg_wm_base_interface, 1, NULL, bind_xdg_wm_base);
++    wl_global_create(display, &decoration_manager_interface, 1, NULL, bind_decoration_manager);
+     wl_global_create(display, &zwp_linux_dmabuf_v1_interface, 4, NULL, bind_dmabuf);
+     droiddeck_android_wlegl_init(display);
+     wl_global_create(display, &wl_seat_interface, 9, NULL, bind_seat);
+@@ -4411,8 +5626,9 @@ int droiddeck_wayland_run(void) {
+                                                 WL_EVENT_READABLE, on_release_timer, NULL);
+ 
+     g_display = display;
++    struct wl_event_source *input_source = NULL;
+     if (pipe2(g_input_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+-        wl_event_loop_add_fd(wl_display_get_event_loop(display), g_input_pipe[0],
++        input_source = wl_event_loop_add_fd(wl_display_get_event_loop(display), g_input_pipe[0],
+                              WL_EVENT_READABLE, on_input_readable, NULL);
+     } else {
+         WLOGE("input pipe creation failed");
+@@ -4424,6 +5640,42 @@ int droiddeck_wayland_run(void) {
+     g_output_announced_refresh_mhz = atomic_load(&g_output_refresh_mhz);
+     wl_display_run(display);
+ 
++    vk_present_set_window(NULL);
++    vkp_apply_window_request();
++    struct surface *host_surface;
++    wl_list_for_each(host_surface, &g_surfaces, link) retire_host(host_surface);
++    collect_hosts();
++    pthread_mutex_lock(&g_hosts_lock);
++    clear_host_snapshot();
++    pthread_mutex_unlock(&g_hosts_lock);
++    wl_display_destroy_clients(display);
++    stream_forget_all();
++    struct wl_event_source *sources[] = {
++        g_render_idle, g_frame_timer, g_fallback_timer, g_stats_timer,
++        g_release_source, g_test_input_source, input_source,
++    };
++    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++)
++        if (sources[i]) wl_event_source_remove(sources[i]);
++    display_buffers_shutdown();
++    droiddeck_ext_shutdown();
++    ahb_swapchain_shutdown();
++    droiddeck_dmabuf_close_format_table();
++    for (int i = 0; i < 2; i++) {
++        if (g_input_pipe[i] >= 0) close(g_input_pipe[i]);
++        g_input_pipe[i] = -1;
++    }
++    g_output_configure_timer = NULL;
+     wl_display_destroy(display);
++    g_display = NULL;
++    g_render_idle = g_frame_timer = g_fallback_timer = g_stats_timer = g_release_source = NULL;
++    if (g_release_timer_fd >= 0) close(g_release_timer_fd);
++    g_release_timer_fd = -1;
++    if (g_test_input_fd >= 0) close(g_test_input_fd);
++    g_test_input_fd = -1;
++    vkp_shutdown();
++    pthread_mutex_lock(&g_log_lock);
++    if (g_log) fclose(g_log);
++    g_log = NULL;
++    pthread_mutex_unlock(&g_log_lock);
+     return 0;
+ }
+diff --git a/app/src/main/cpp/waylandcomp/src/display_buffers.c b/app/src/main/cpp/waylandcomp/src/display_buffers.c
+index a6012f5..412a871 100644
+--- a/app/src/main/cpp/waylandcomp/src/display_buffers.c
++++ b/app/src/main/cpp/waylandcomp/src/display_buffers.c
+@@ -46,6 +46,7 @@ struct peer {
+     int logged_w, logged_h;
+     uint32_t logged_format;
+     struct wl_event_source *src;
++    struct wl_list link;
+ };
+ 
+ struct entry {
+@@ -59,7 +60,10 @@ struct entry {
+     struct wl_list link;
+ };
+ 
+-static struct wl_list g_entries;
++static struct wl_list g_entries, g_peers;
++static struct wl_event_source *g_listener;
++static int g_listen_fd = -1;
++static struct sockaddr_un g_socket;
+ static struct wl_event_loop *g_loop;
+ static uint64_t g_next_id = 1;
+ static int g_refused_logged;
+@@ -259,6 +263,7 @@ static void peer_gone(struct peer *p) {
+         if (e->peer == p) entry_free(e);
+     wl_event_source_remove(p->src);
+     close(p->fd);
++    wl_list_remove(&p->link);
+     free(p);
+ }
+ 
+@@ -294,7 +299,8 @@ static int on_listen(int fd, uint32_t mask, void *data) {
+     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0) p->pid = cred.pid;
+     p->fd = c;
+     p->src = wl_event_loop_add_fd(g_loop, c, WL_EVENT_READABLE, on_peer, p);
+-    if (!p->src) { close(c); free(p); }
++    if (!p->src) { close(c); free(p); return 0; }
++    wl_list_insert(&g_peers, &p->link);
+     return 0;
+ }
+ 
+@@ -320,6 +326,7 @@ void display_buffers_match(struct wl_client *c, struct wl_resource *buffer, stru
+ 
+ void display_buffers_init(struct wl_display *display) {
+     wl_list_init(&g_entries);
++    wl_list_init(&g_peers);
+     const char *dir = getenv("XDG_RUNTIME_DIR");
+     struct sockaddr_un addr = {.sun_family = AF_UNIX};
+     if (!ahb_swapchain_advertised() || !dir) return;
+@@ -332,12 +339,28 @@ void display_buffers_init(struct wl_display *display) {
+     unlink(addr.sun_path);
+     struct wl_event_loop *loop = wl_display_get_event_loop(display);
+     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0 ||
+-        !wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, on_listen, NULL)) {
++        !(g_listener = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, on_listen, NULL))) {
+         droiddeck_log("layer", "display buffers: socket %s failed (%s), not offered", addr.sun_path, strerror(errno));
++        unlink(addr.sun_path);
+         close(fd);
+         return;
+     }
++    g_socket = addr;
++    g_listen_fd = fd;
+     g_loop = loop;
+     droiddeck_log("layer", "display buffers: offered on %s (programs whose driver asks render into gralloc buffers while "
+                "zero-copy is on)", addr.sun_path);
+ }
++
++void display_buffers_shutdown(void) {
++    struct peer *peer, *next;
++    wl_list_for_each_safe(peer, next, &g_peers, link) peer_gone(peer);
++    if (g_listener) wl_event_source_remove(g_listener);
++    if (g_listen_fd >= 0) {
++        close(g_listen_fd);
++        unlink(g_socket.sun_path);
++        g_listen_fd = -1;
++    }
++    g_listener = NULL;
++    g_loop = NULL;
++}
+diff --git a/app/src/main/cpp/waylandcomp/src/display_buffers.h b/app/src/main/cpp/waylandcomp/src/display_buffers.h
+index 0abaa42..1136535 100644
+--- a/app/src/main/cpp/waylandcomp/src/display_buffers.h
++++ b/app/src/main/cpp/waylandcomp/src/display_buffers.h
+@@ -5,6 +5,7 @@
+ struct dmabuf_buffer;
+ 
+ void display_buffers_init(struct wl_display *display);
++void display_buffers_shutdown(void);
+ int display_buffers_offer_ubwc(uint32_t drm);
+ void display_buffers_withdraw_ubwc(void);
+ void display_buffers_match(struct wl_client *c, struct wl_resource *buffer, struct dmabuf_buffer *b);
+diff --git a/app/src/main/cpp/waylandcomp/src/droiddeck_ext.c b/app/src/main/cpp/waylandcomp/src/droiddeck_ext.c
+index 6b69e04..4433b7a 100644
+--- a/app/src/main/cpp/waylandcomp/src/droiddeck_ext.c
++++ b/app/src/main/cpp/waylandcomp/src/droiddeck_ext.c
+@@ -21,6 +21,8 @@ struct host_msg {
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+ static struct host_msg *g_head, *g_tail;
++static struct wl_event_source *g_wake_source;
++static int g_stopped;
+ static int g_wake[2] = {-1, -1};
+ 
+ static void host_post(enum host_kind kind, const char *text, size_t len, int a, int b) {
+@@ -35,14 +37,20 @@ static void host_post(enum host_kind kind, const char *text, size_t len, int a,
+         m->len = len;
+     }
+     pthread_mutex_lock(&g_mu);
++    if (g_stopped) {
++        pthread_mutex_unlock(&g_mu);
++        free(m->text);
++        free(m);
++        return;
++    }
+     if (g_tail) g_tail->next = m; else g_head = m;
+     g_tail = m;
+-    pthread_mutex_unlock(&g_mu);
+     if (g_wake[1] >= 0) {
+         char c = 1;
+         ssize_t n = write(g_wake[1], &c, 1);
+         (void)n;
+     }
++    pthread_mutex_unlock(&g_mu);
+ }
+ 
+ void droiddeck_host_clipboard_text(const char *utf8, int len) {
+@@ -104,7 +112,7 @@ static int on_wake(int fd, uint32_t mask, void *data) {
+ void droiddeck_ext_init(struct wl_display *display) {
+     struct wl_event_loop *loop = wl_display_get_event_loop(display);
+     if (pipe2(g_wake, O_CLOEXEC | O_NONBLOCK) == 0) {
+-        wl_event_loop_add_fd(loop, g_wake[0], WL_EVENT_READABLE, on_wake, NULL);
++        g_wake_source = wl_event_loop_add_fd(loop, g_wake[0], WL_EVENT_READABLE, on_wake, NULL);
+         pthread_mutex_lock(&g_mu);
+         int queued = g_head != NULL;
+         pthread_mutex_unlock(&g_mu);
+@@ -116,3 +124,21 @@ void droiddeck_ext_init(struct wl_display *display) {
+     toplevel_icon_init(display);
+     single_pixel_init(display);
+ }
++
++void droiddeck_ext_shutdown(void) {
++    if (g_wake_source) wl_event_source_remove(g_wake_source);
++    pthread_mutex_lock(&g_mu);
++    g_stopped = 1;
++    for (int i = 0; i < 2; i++) {
++        if (g_wake[i] >= 0) close(g_wake[i]);
++        g_wake[i] = -1;
++    }
++    while (g_head) {
++        struct host_msg *message = g_head;
++        g_head = message->next;
++        free(message->text);
++        free(message);
++    }
++    g_tail = NULL;
++    pthread_mutex_unlock(&g_mu);
++}
+diff --git a/app/src/main/cpp/waylandcomp/src/droiddeck_ext.h b/app/src/main/cpp/waylandcomp/src/droiddeck_ext.h
+index a8f984a..47963c5 100644
+--- a/app/src/main/cpp/waylandcomp/src/droiddeck_ext.h
++++ b/app/src/main/cpp/waylandcomp/src/droiddeck_ext.h
+@@ -13,6 +13,7 @@ void droiddeck_text_input_surface_gone(struct wl_resource *surface);
+ const char *droiddeck_client_name(struct wl_client *client);
+ struct wl_display *droiddeck_get_display(void);
+ struct wl_resource *droiddeck_ime_target(void);
++int droiddeck_surface_scene_scale(struct wl_resource *surface);
+ void droiddeck_surface_scene_origin(struct wl_resource *surface, int *x, int *y);
+ void droiddeck_inject_key(uint32_t evdev, int pressed);
+ 
+diff --git a/app/src/main/cpp/waylandcomp/src/sc_layer.c b/app/src/main/cpp/waylandcomp/src/sc_layer.c
+index 108ea97..fdea38a 100644
+--- a/app/src/main/cpp/waylandcomp/src/sc_layer.c
++++ b/app/src/main/cpp/waylandcomp/src/sc_layer.c
+@@ -154,6 +154,7 @@ struct layer {
+     const char *name;
+     int32_t z;
+     int pool_n;
++    unsigned pending_callbacks;
+     struct slot slots[POOL_MAX];
+     ASurfaceControl *sc;
+     ANativeWindow *win;
+@@ -182,6 +183,10 @@ struct layer {
+     float hr_applied;
+ };
+ 
++struct sc_window_output {
++    struct layer layer;
++    ANativeWindow *window;
++};
+ static struct layer g_layers[SC_LAYER_COUNT];
+ static void apply_frame_rate(ASurfaceTransaction *tx, struct layer *l);
+ static void coverage_text(const struct layer *l, char *out, size_t n);
+@@ -220,7 +225,7 @@ static struct layer *layer_of(int id) {
+ 
+ struct complete_ctx {
+     ASurfaceControl *sc;
+-    int layer;
++    struct layer *layer;
+     int prev_slot;
+     void *prev_token;
+     int retire;
+@@ -286,13 +291,14 @@ static void apply_present_time(ASurfaceTransaction *tx, int game) {
+ static void on_complete(void *context, ASurfaceTransactionStats *stats) {
+     struct complete_ctx *ctx = context;
+     pthread_mutex_lock(&g_lock);
+-    if (ctx->layer >= 0 && ctx->layer < SC_LAYER_COUNT && ctx->prev_slot >= 0 && ctx->prev_slot < POOL_MAX) {
+-        struct slot *s = &g_layers[ctx->layer].slots[ctx->prev_slot];
++    if (ctx->prev_slot >= 0 && ctx->prev_slot < POOL_MAX) {
++        struct slot *s = &ctx->layer->slots[ctx->prev_slot];
+         int fd = (stats && ctx->sc) ? api.prevReleaseFence(stats, ctx->sc) : -1;
+         if (s->release_fd >= 0) close(s->release_fd);
+         s->release_fd = fd;
+         s->busy = 0;
+     }
++    ctx->layer->pending_callbacks--;
+     if (g_pending_cb > 0) g_pending_cb--;
+     pthread_mutex_unlock(&g_lock);
+     if (ctx->prev_token) {
+@@ -307,9 +313,10 @@ static int add_complete_on(ASurfaceTransaction *tx, struct layer *l, ASurfaceCon
+                            int prev_slot, void *prev_token, int retire) {
+     struct complete_ctx *ctx = calloc(1, sizeof(*ctx));
+     if (!ctx) return -1;
+-    ctx->sc = sc; ctx->layer = (int)(l - g_layers); ctx->prev_slot = prev_slot;
++    ctx->sc = sc; ctx->layer = l; ctx->prev_slot = prev_slot;
+     ctx->prev_token = prev_token; ctx->retire = retire;
+     pthread_mutex_lock(&g_lock);
++    l->pending_callbacks++;
+     g_pending_cb++;
+     pthread_mutex_unlock(&g_lock);
+     api.setOnComplete(tx, ctx, on_complete);
+@@ -655,9 +662,8 @@ void sc_layer_probe_dmabuf_fd(int fd) {
+     }
+ }
+ 
+-static int ensure_sc(struct layer *l) {
++static int ensure_window_sc(struct layer *l, ANativeWindow *win) {
+     if (load_api() != 0) return -1;
+-    ANativeWindow *win = vkp_window();
+     if (!win) return -1;
+     if (l->sc && l->win != win) retire_sc(l);
+     if (!l->sc) {
+@@ -677,6 +683,8 @@ static int ensure_sc(struct layer *l) {
+     return 0;
+ }
+ 
++static int ensure_sc(struct layer *l) { return ensure_window_sc(l, vkp_window()); }
++
+ static int layer_geometry(int w, int h, int scene_w, int scene_h, const struct vkp_draw *draw, int r[8]) {
+     if (vkp_update_map(scene_w, scene_h) != 0) return -1;
+     if (draw) return vkp_map_draw(draw, r) ? 1 : 0;
+@@ -863,6 +871,64 @@ static int present_slot(struct layer *l, int idx, const int r[8], const struct d
+     return 0;
+ }
+ 
++struct sc_window_output *sc_window_output_create(ANativeWindow *window) {
++    if (!window) return NULL;
++    struct sc_window_output *output = calloc(1, sizeof(*output));
++    if (!output) return NULL;
++    ANativeWindow_acquire(window);
++    output->window = window;
++    output->layer = (struct layer){
++        .name = "asl_wayland_window", .z = 1, .pool_n = 3, .cur_slot = -1,
++        .ds_applied = -1, .fps_applied = -1.0f, .hr_applied = -1.0f,
++    };
++    for (int i = 0; i < POOL_MAX; i++) output->layer.slots[i].release_fd = -1;
++    return output;
++}
++
++int sc_window_output_present(struct sc_window_output *output, const struct vkp_draw *draws,
++                             int count, int width, int height) {
++    struct layer *layer = &output->layer;
++    if (!draws || count <= 0 || width <= 0 || height <= 0 ||
++        ensure_window_sc(layer, output->window) != 0) return -1;
++    int wait_fd;
++    int slot = take_free_slot(layer, width, height, AHB_RGBA8, &wait_fd);
++    if (slot < 0) return 1;
++    if (vkp_pass_begin_detached(width, height, draws, count) != 0) {
++        if (wait_fd >= 0) layer->slots[slot].release_fd = wait_fd;
++        return -1;
++    }
++    if (vkp_pass_copy_to(layer->slots[slot].img, wait_fd) != 0) return -1;
++    const int rect[8] = {0, 0, width, height, 0, 0, width, height};
++    return present_slot(layer, slot, rect, NULL, 0);
++}
++
++void sc_window_output_retire(struct sc_window_output *output) {
++    retire_sc(&output->layer);
++}
++
++bool sc_window_output_collect(struct sc_window_output *output) {
++    struct layer *layer = &output->layer;
++    pthread_mutex_lock(&g_lock);
++    const unsigned pending = layer->pending_callbacks;
++    pthread_mutex_unlock(&g_lock);
++    if (layer->sc || pending) return false;
++    for (int i = 0; i < layer->pool_n; i++) {
++        struct slot *slot = &layer->slots[i];
++        if (slot->release_fd < 0) continue;
++        struct pollfd fence = {.fd = slot->release_fd, .events = POLLIN};
++        if (poll(&fence, 1, 0) <= 0) return false;
++    }
++    for (int i = 0; i < layer->pool_n; i++) {
++        struct slot *slot = &layer->slots[i];
++        if (slot->release_fd >= 0) close(slot->release_fd);
++        if (slot->img) vkp_image_destroy(slot->img);
++        if (slot->ahb) AHardwareBuffer_release(slot->ahb);
++    }
++    ANativeWindow_release(output->window);
++    free(output);
++    return true;
++}
++
+ static unsigned g_pool_drops;
+ static void log_drop(struct layer *l) {
+     g_pool_drops++;
+@@ -1202,6 +1268,10 @@ void sc_layer_window_gone(void) {
+     layers_init();
+     for (int i = SC_LAYER_COUNT - 1; i >= 0; i--) retire_sc(&g_layers[i]);
+     drain_and_free_pools();
++    if (g_blank) {
++        AHardwareBuffer_release(g_blank);
++        g_blank = NULL;
++    }
+ }
+ 
+ void sc_layer_aim_take(unsigned *next, unsigned *later, unsigned *even) {
+diff --git a/app/src/main/cpp/waylandcomp/src/sc_layer.h b/app/src/main/cpp/waylandcomp/src/sc_layer.h
+index 347e027..471733e 100644
+--- a/app/src/main/cpp/waylandcomp/src/sc_layer.h
++++ b/app/src/main/cpp/waylandcomp/src/sc_layer.h
+@@ -1,9 +1,19 @@
+ #ifndef SC_LAYER_H
+ #define SC_LAYER_H
+ #include <stddef.h>
++#include <stdbool.h>
++#include <android/native_window.h>
+ #include <stdint.h>
+ #include <android/hardware_buffer.h>
+ 
++struct sc_window_output;
++struct vkp_draw;
++struct sc_window_output *sc_window_output_create(ANativeWindow *window);
++int sc_window_output_present(struct sc_window_output *output, const struct vkp_draw *draws,
++                             int count, int width, int height);
++void sc_window_output_retire(struct sc_window_output *output);
++bool sc_window_output_collect(struct sc_window_output *output);
++
+ struct vkp_image;
+ struct vkp_draw;
+ struct droiddeck_color;
+diff --git a/app/src/main/cpp/waylandcomp/src/vk_present.c b/app/src/main/cpp/waylandcomp/src/vk_present.c
+index eed94da..33bc6ef 100644
+--- a/app/src/main/cpp/waylandcomp/src/vk_present.c
++++ b/app/src/main/cpp/waylandcomp/src/vk_present.c
+@@ -118,6 +118,7 @@ static int g_surface_transform_known;
+ static VkImage *g_images;
+ static uint32_t g_nimg;
+ static VkExtent2D g_extent;
++static int g_resize_fill;
+ 
+ static int g_first_frame_done;
+ 
+@@ -211,7 +212,7 @@ static uint64_t g_req_generation, g_req_applied;
+ static pthread_cond_t g_req_condition = PTHREAD_COND_INITIALIZER;
+ 
+ 
+-static volatile int g_mode = VKP_MODE_STRETCH, g_align = VKP_ALIGN_CENTER;
++static volatile int g_mode = VKP_MODE_FIT, g_align = VKP_ALIGN_CENTER;
+ 
+ static struct {
+     int scene_w, scene_h, out_w, out_h, mode, align;
+@@ -400,7 +401,7 @@ static const char *align_name(int a) {
+ }
+ 
+ static void update_map(int scene_w, int scene_h) {
+-    int mode = g_mode, align = g_align;
++    int mode = (g_resize_fill && (scene_w != (int)g_extent.width || scene_h != (int)g_extent.height)) ? VKP_MODE_STRETCH : g_mode, align = g_align;
+     int W = (int)g_extent.width, H = (int)g_extent.height;
+     if (g_map.valid && g_map.scene_w == scene_w && g_map.scene_h == scene_h && g_map.out_w == W &&
+         g_map.out_h == H && g_map.mode == mode && g_map.align == align)
+@@ -1761,7 +1762,7 @@ static void record_draw(VkCommandBuffer cmd, const struct vkp_draw *d, const VkI
+     if (d->blend && im->sampled &&
+         blendp_draw(cmd, im->image, im->fmt, im->w, im->h, !external_client,
+                     target, target_fmt, target_w, target_h,
+-                    blit) == 0)
++                    blit, d->blend) == 0)
+         return;
+     g_vk.CmdBlitImage(cmd, im->image,
+                       external_client ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
+@@ -2074,6 +2075,31 @@ static void check_surface_changed(void) {
+     destroy_swapchain();
+ }
+ 
++void vkp_set_resize_fill(int fill) { g_resize_fill = fill; }
++
++int vkp_resize_ready(int width, int height) {
++    vkp_apply_window_request();
++    if (!g_window) return 0;
++    if (!g_swapchain) return 1;
++    if (g_extent.width == (uint32_t)width && g_extent.height == (uint32_t)height) return 1;
++
++    /* A layout callback supplies the expected extent. Bypass the periodic check. */
++    VkSurfaceCapabilitiesKHR caps;
++    if (g_vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(g_pd, g_surface, &caps) != VK_SUCCESS)
++        return 0;
++    if (caps.currentExtent.width == UINT32_MAX) {
++        if (ANativeWindow_getWidth(g_window) != width || ANativeWindow_getHeight(g_window) != height)
++            return 0;
++    } else if (caps.currentExtent.width != (uint32_t)width ||
++               caps.currentExtent.height != (uint32_t)height) {
++        return 0;
++    }
++    droiddeck_log("gpu", "layout resize: rebuilding swapchain %ux%u -> %dx%d",
++                  g_extent.width, g_extent.height, width, height);
++    destroy_swapchain();
++    return 2; /* recreate on the next frame */
++}
++
+ int vkp_base_black(int scene_w, int scene_h) {
+     vkp_apply_window_request();
+     if (vkp_quest_layer_presentation()) {
+@@ -2754,34 +2780,38 @@ static struct {
+ } g_pass;
+ 
+ static int pass_begin_impl(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+-                           const struct vkp_hdr_frame *hf, int generate, int *rw, int *rh);
++                           const struct vkp_hdr_frame *hf, int generate, int detached, int *rw, int *rh);
+ 
+ int vkp_pass_begin(int scene_w, int scene_h, const struct vkp_draw *draws, int n, int *rw, int *rh) {
+-    return pass_begin_impl(scene_w, scene_h, draws, n, NULL, 0, rw, rh);
++    return pass_begin_impl(scene_w, scene_h, draws, n, NULL, 0, 0, rw, rh);
++}
++
++int vkp_pass_begin_detached(int width, int height, const struct vkp_draw *draws, int count) {
++    return pass_begin_impl(width, height, draws, count, NULL, 0, 1, NULL, NULL);
+ }
+ 
+ int vkp_pass_begin_generate(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+                             const struct vkp_hdr_frame *hf, int *rw, int *rh) {
+-    if (pass_begin_impl(scene_w, scene_h, draws, n, hf, 1, rw, rh) != 0) return -1;
++    if (pass_begin_impl(scene_w, scene_h, draws, n, hf, 1, 0, rw, rh) != 0) return -1;
+     return g_pass.ngen;
+ }
+ 
+ int vkp_pass_begin_hdr(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+                        const struct vkp_hdr_frame *hf, int *rw, int *rh) {
+     if (!hf) return -1;
+-    return pass_begin_impl(scene_w, scene_h, draws, n, hf, 0, rw, rh);
++    return pass_begin_impl(scene_w, scene_h, draws, n, hf, 0, 0, rw, rh);
+ }
+ 
+ static int pass_begin_impl(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+-                           const struct vkp_hdr_frame *hf, int generate, int *rw, int *rh) {
++                           const struct vkp_hdr_frame *hf, int generate, int detached, int *rw, int *rh) {
+     if (g_pass.active) vkp_pass_abort();
+     g_pass.ngen = 0;
+-    if (vkp_update_map(scene_w, scene_h) != 0) return -1;
++    if (detached ? g_dev_state != 1 : vkp_update_map(scene_w, scene_h) != 0) return -1;
+     int input_w = scene_w, input_h = scene_h;
+     int pass_n = n, overlay_start = n;
+     struct vkp_draw source_draw;
+     const struct vkp_draw *pass_draws = draws;
+-    const int source_end = !hf && vkp_effects_upscaling()
++    const int source_end = !detached && !hf && vkp_effects_upscaling()
+                                ? effects_source_draw(scene_w, scene_h, draws, n, &source_draw) : 0;
+     if (source_end) {
+         input_w = source_draw.dw;
+@@ -2791,7 +2821,7 @@ static int pass_begin_impl(int scene_w, int scene_h, const struct vkp_draw *draw
+         pass_draws = &source_draw;
+         pass_n = 1;
+         overlay_start = source_end;
+-    } else if (!hf && vkp_effects_upscaling()) {
++    } else if (!detached && !hf && vkp_effects_upscaling()) {
+         effects_source_note(scene_w, scene_h, draws, n, input_w, input_h,
+                             (int)(scene_w * g_map.kx + 0.5f), (int)(scene_h * g_map.ky + 0.5f));
+     }
+@@ -2890,7 +2920,7 @@ static int pass_begin_impl(int scene_w, int scene_h, const struct vkp_draw *draw
+     int mapped_w = (int)(scene_w * g_map.kx + 0.5f), mapped_h = (int)(scene_h * g_map.ky + 0.5f);
+     if (generate && !vkp_effects_sharpening()) { mapped_w = scene_w; mapped_h = scene_h; }
+     g_pass.rw = input_w; g_pass.rh = input_h;
+-    g_pass.result = vkp_effects_run(cmd, scene_img, input_w, input_h, mapped_w, mapped_h,
++    g_pass.result = detached ? scene_img : vkp_effects_run(cmd, scene_img, input_w, input_h, mapped_w, mapped_h,
+                                     &g_pass.rw, &g_pass.rh);
+     effects_overlay_draws(cmd, g_pass.result, g_pass.rw, g_pass.rh, scene_w, scene_h,
+                           draws ? draws + overlay_start : NULL, n - overlay_start);
+@@ -2977,3 +3007,49 @@ void vkp_pass_abort(void) {
+     if (g_dev_state == 1)
+         g_vk.EndCommandBuffer(g_cmds[0]);
+ }
++
++void vkp_shutdown(void) {
++    if (vkp_completion_unknown()) return;
++    if (g_dev) {
++        if (g_dev_state == 1 && g_vk.DeviceWaitIdle(g_dev) != VK_SUCCESS) return;
++        if (g_dev_state == 1) {
++            vkp_image_destroy(g_rb);
++            g_rb = NULL;
++        }
++        vkp_effects_destroy();
++        hdrc_destroy();
++        destroy_scene_image();
++        struct vkp_img_slot *slots[] = {&g_mixed, &g_hdrscene, &g_fgscene};
++        for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
++            struct vkp_img_slot *slot = slots[i];
++            if (slot->img) blendp_forget_image(slot->img);
++            if (slot->img) g_vk.DestroyImage(g_dev, slot->img, NULL);
++            if (slot->mem) g_vk.FreeMemory(g_dev, slot->mem, NULL);
++        }
++        if (g_black_img) g_vk.DestroyImage(g_dev, g_black_img, NULL);
++        if (g_black_mem) g_vk.FreeMemory(g_dev, g_black_mem, NULL);
++        for (int i = 0; i < MAX_PRESENTS; i++) {
++            if (g_acqs[i]) g_vk.DestroySemaphore(g_dev, g_acqs[i], NULL);
++            if (g_rnds[i]) g_vk.DestroySemaphore(g_dev, g_rnds[i], NULL);
++        }
++        if (g_wait_sem) g_vk.DestroySemaphore(g_dev, g_wait_sem, NULL);
++        if (g_swapchain) g_vk.DestroySwapchainKHR(g_dev, g_swapchain, NULL);
++        PFN_vkDestroyFence destroy_fence =
++            (PFN_vkDestroyFence)g_vk.GetDeviceProcAddr(g_dev, "vkDestroyFence");
++        PFN_vkDestroyCommandPool destroy_pool =
++            (PFN_vkDestroyCommandPool)g_vk.GetDeviceProcAddr(g_dev, "vkDestroyCommandPool");
++        PFN_vkDestroyDevice destroy_device =
++            (PFN_vkDestroyDevice)g_vk.GetDeviceProcAddr(g_dev, "vkDestroyDevice");
++        if (g_fence) destroy_fence(g_dev, g_fence, NULL);
++        if (g_pool) destroy_pool(g_dev, g_pool, NULL);
++        destroy_device(g_dev, NULL);
++        g_dev = VK_NULL_HANDLE;
++    }
++    if (g_surface) g_vk.DestroySurfaceKHR(g_inst, g_surface, NULL);
++    if (g_inst) g_vk.DestroyInstance(g_inst, NULL);
++    g_inst = VK_NULL_HANDLE;
++    free(g_images);
++    vk_loader_close();
++    vk_present_set_driver(NULL, NULL, NULL);
++    g_dev_state = -1;
++}
+diff --git a/app/src/main/cpp/waylandcomp/src/vk_present.h b/app/src/main/cpp/waylandcomp/src/vk_present.h
+index f522f23..0056624 100644
+--- a/app/src/main/cpp/waylandcomp/src/vk_present.h
++++ b/app/src/main/cpp/waylandcomp/src/vk_present.h
+@@ -11,6 +11,9 @@ void vk_present_set_driver_fallback(int allow);
+ 
+ void vk_present_set_window(ANativeWindow *window);
+ int vkp_apply_window_request(void);
++int vkp_resize_ready(int width, int height);
++void vkp_set_resize_fill(int fill);
++void vkp_shutdown(void);
+ 
+ int vkp_quest_layer_presentation(void);
+ 
+@@ -56,6 +59,12 @@ int vkp_image_width(const struct vkp_image *img);
+ int vkp_image_height(const struct vkp_image *img);
+ void vkp_image_destroy(struct vkp_image *img);
+ 
++enum vkp_blend_style {
++    VKP_BLEND_ALPHA = 1,
++    VKP_BLEND_MENU = 2,
++    VKP_BLEND_DIALOG = 4,
++};
++
+ struct vkp_draw {
+     struct vkp_image *img;
+     float sx, sy, sw, sh;
+@@ -113,6 +122,7 @@ int vkp_surface_rotation_degrees(void);
+ ANativeWindow *vkp_window(void);
+ void vkp_signal_first_frame(void);
+ 
++int vkp_pass_begin_detached(int width, int height, const struct vkp_draw *draws, int count);
+ int vkp_pass_begin(int scene_w, int scene_h, const struct vkp_draw *draws, int n, int *rw, int *rh);
+ int vkp_pass_copy_to(struct vkp_image *dst, int wait_fd);
+ int vkp_pass_begin_generate(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+diff --git a/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c b/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
+index 49c2c23..ca657f5 100644
+--- a/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
++++ b/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
+@@ -29,6 +29,18 @@ extern int  droiddeck_cursor_snapshot(int *out, int cap);
+ extern int  droiddeck_cursor_serial(void);
+ extern int droiddeck_hud_frame_times(float *out, int len, int64_t *total);
+ extern void droiddeck_wayland_send_key(int evdev, int state);
++extern void droiddeck_wayland_close_focused_toplevel(void);
++extern bool droiddeck_wayland_has_mapped_toplevels(void);
++extern bool droiddeck_wayland_close_toplevel(uint32_t id);
++extern uint32_t *droiddeck_wayland_host_ids(size_t *count);
++extern bool droiddeck_wayland_host_is_dialog(uint32_t id);
++extern bool droiddeck_wayland_host_presented(uint32_t id);
++extern uint64_t droiddeck_wayland_host_size(uint32_t id, bool minimum);
++extern char *droiddeck_wayland_host_title(uint32_t id);
++extern bool droiddeck_wayland_host_needs_controls(uint32_t id);
++extern void droiddeck_wayland_host_window(uint32_t id, ANativeWindow *window, int width, int height);
++extern void droiddeck_wayland_host_input(uint32_t id, int type, int a, int b, int c);
++extern bool droiddeck_wayland_request_stop(void);
+ extern int  droiddeck_focus_takes_touch(void);
+ extern int  droiddeck_cursor_input_pos(int *x, int *y);
+ extern void droiddeck_wayland_send_scene_input(int type, int a, int b);
+@@ -40,6 +52,7 @@ extern void droiddeck_stream_frame(AHardwareBuffer *ahb);
+ extern unsigned droiddeck_stream_frames(void);
+ extern void droiddeck_wayland_output_resized(void);
+ extern void droiddeck_wayland_set_output_refresh_rate(int mhz);
++extern void droiddeck_wayland_set_session_dpi(int dpi);
+ extern void droiddeck_wayland_set_panel_rates(const int *rates, int count);
+ extern volatile int g_fps_limit;
+ extern volatile int g_release_unpaced;
+@@ -71,6 +84,8 @@ static jmethodID g_on_text_input;
+ static jmethodID g_on_overlay_planes;
+ static jmethodID g_on_refresh_target;
+ static jmethodID g_on_content_rate;
++static jmethodID g_on_minimize_requested;
++static jmethodID g_on_server_frame;
+ 
+ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+     (void)reserved;
+@@ -96,6 +111,10 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+             g_on_overlay_planes = (*env)->GetStaticMethodID(env, g_compositor_cls, "onOverlayPlanes", "(I)V");
+             g_on_refresh_target = (*env)->GetStaticMethodID(env, g_compositor_cls, "onRefreshTarget", "(II)V");
+             g_on_content_rate = (*env)->GetStaticMethodID(env, g_compositor_cls, "onContentRate", "(I)V");
++            g_on_minimize_requested = (*env)->GetStaticMethodID(env, g_compositor_cls, "onMinimizeRequested", "()V");
++            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++            g_on_server_frame = (*env)->GetStaticMethodID(env, g_compositor_cls, "onServerFrame", "(Z)V");
++            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+         }
+     }
+     return JNI_VERSION_1_6;
+@@ -129,6 +148,20 @@ static JNIEnv *thread_env(void) {
+     return t_env = env;
+ }
+ 
++void droiddeck_on_minimize_requested(void) {
++    JNIEnv *env;
++    if (!g_compositor_cls || !g_on_minimize_requested || !(env = thread_env())) return;
++    (*env)->CallStaticVoidMethod(env, g_compositor_cls, g_on_minimize_requested);
++    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++}
++
++void droiddeck_on_server_frame(bool visible) {
++    JNIEnv *env;
++    if (!g_compositor_cls || !g_on_server_frame || !(env = thread_env())) return;
++    (*env)->CallStaticVoidMethod(env, g_compositor_cls, g_on_server_frame, (jboolean)visible);
++    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
++}
++
+ void droiddeck_on_game_surface(const char *window, const char *gpu) {
+     JNIEnv *env;
+     if (!g_compositor_cls || !g_on_game_surface || !(env = thread_env())) return;
+@@ -375,6 +408,102 @@ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeSendKey(
+     droiddeck_wayland_send_key(evdev, state);
+ }
+ 
++JNIEXPORT void JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeCloseFocusedToplevel(
++        JNIEnv *env, jclass clazz) {
++    (void)env; (void)clazz;
++    droiddeck_wayland_close_focused_toplevel();
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostNeedsControls(JNIEnv *env, jclass clazz, jlong id) {
++    (void)env; (void)clazz;
++    return droiddeck_wayland_host_needs_controls((uint32_t)id) ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostIsDialog(JNIEnv *env, jclass clazz, jlong id) {
++    (void)env; (void)clazz;
++    return droiddeck_wayland_host_is_dialog((uint32_t)id) ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostPresented(JNIEnv *env, jclass clazz, jlong id) {
++    (void)env; (void)clazz;
++    return droiddeck_wayland_host_presented((uint32_t)id) ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jlong JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostSize(JNIEnv *env, jclass clazz, jlong id, jboolean minimum) {
++    (void)env; (void)clazz;
++    return (jlong)droiddeck_wayland_host_size((uint32_t)id, minimum == JNI_TRUE);
++}
++
++JNIEXPORT jbyteArray JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostTitle(JNIEnv *env, jclass clazz, jlong id) {
++    (void)clazz;
++    char *title = droiddeck_wayland_host_title((uint32_t)id);
++    if (!title) return NULL;
++    jsize length = (jsize)strlen(title);
++    jbyteArray result = (*env)->NewByteArray(env, length);
++    if (result) (*env)->SetByteArrayRegion(env, result, 0, length, (const jbyte *)title);
++    free(title);
++    return result;
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHasMappedToplevels(JNIEnv *env, jclass clazz) {
++    (void)env;
++    (void)clazz;
++    return droiddeck_wayland_has_mapped_toplevels() ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jlongArray JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostIds(JNIEnv *env, jclass clazz) {
++    (void)clazz;
++    size_t count;
++    uint32_t *ids = droiddeck_wayland_host_ids(&count);
++    jlongArray result = (*env)->NewLongArray(env, (jsize)count);
++    for (size_t i = 0; result && i < count; i++) {
++        jlong id = ids[i];
++        (*env)->SetLongArrayRegion(env, result, (jsize)i, 1, &id);
++    }
++    free(ids);
++    return result;
++}
++
++JNIEXPORT void JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostWindow(
++        JNIEnv *env, jclass clazz, jlong id, jobject surface, jint width, jint height) {
++    (void)clazz;
++    ANativeWindow *window = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
++    droiddeck_wayland_host_window((uint32_t)id, window, width, height);
++}
++
++JNIEXPORT void JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostInput(
++        JNIEnv *env, jclass clazz, jlong id, jint type, jint a, jint b, jint c) {
++    (void)env; (void)clazz;
++    droiddeck_wayland_host_input((uint32_t)id, type, a, b, c);
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeCloseToplevel(
++        JNIEnv *env, jclass clazz, jlong id) {
++    (void)env;
++    (void)clazz;
++    return id > 0 && id <= UINT32_MAX && droiddeck_wayland_close_toplevel((uint32_t)id)
++        ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeRequestStop(
++        JNIEnv *env, jclass clazz) {
++    (void)env;
++    (void)clazz;
++    return droiddeck_wayland_request_stop() ? JNI_TRUE : JNI_FALSE;
++}
++
+ JNIEXPORT jboolean JNICALL
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeFocusTakesTouch(
+         JNIEnv *env, jclass clazz) {
+@@ -466,6 +595,12 @@ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeSetLayerFrameRate(JN
+     sc_layer_set_frame_rate((float)hz);
+ }
+ 
++JNIEXPORT void JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeSetSessionDpi(JNIEnv *env, jclass clazz, jint dpi) {
++    (void)env; (void)clazz;
++    droiddeck_wayland_set_session_dpi(dpi);
++}
++
+ JNIEXPORT void JNICALL
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeSetOutputRefreshRate(JNIEnv *env, jclass clazz, jfloat hz) {
+     droiddeck_wayland_set_output_refresh_rate(hz > 1.0f ? (int)(hz * 1000.0f + 0.5f) : 0);
+diff --git a/app/src/main/cpp/waylandcomp/src/wl_dmabuf.c b/app/src/main/cpp/waylandcomp/src/wl_dmabuf.c
+index 80524aa..8fd5627 100644
+--- a/app/src/main/cpp/waylandcomp/src/wl_dmabuf.c
++++ b/app/src/main/cpp/waylandcomp/src/wl_dmabuf.c
+@@ -188,6 +188,12 @@ static void dmabuf_build_formats(void) {
+ struct dmabuf_fmt_entry { uint32_t format; uint32_t pad; uint64_t modifier; };
+ 
+ static int g_fmt_table_fd = -1;
++
++void droiddeck_dmabuf_close_format_table(void) {
++    if (g_fmt_table_fd >= 0) close(g_fmt_table_fd);
++    g_fmt_table_fd = -1;
++}
++
+ static size_t g_fmt_table_size;
+ static uint16_t g_fmt_table_n;
+ dev_t g_main_device;
+diff --git a/app/src/main/cpp/waylandcomp/src/wl_text_input.c b/app/src/main/cpp/waylandcomp/src/wl_text_input.c
+index 330e092..d7da8cc 100644
+--- a/app/src/main/cpp/waylandcomp/src/wl_text_input.c
++++ b/app/src/main/cpp/waylandcomp/src/wl_text_input.c
+@@ -50,8 +50,11 @@ static void tell_app(void) {
+     if (ti) {
+         int ox = 0, oy = 0;
+         droiddeck_surface_scene_origin(ti->entered, &ox, &oy);
+-        rect[0] = ti->rect[0] + ox; rect[1] = ti->rect[1] + oy;
+-        rect[2] = ti->rect[2]; rect[3] = ti->rect[3];
++        const int scale = droiddeck_surface_scene_scale(ti->entered);
++        rect[0] = (int)((int64_t)ti->rect[0] * scale / 120) + ox;
++        rect[1] = (int)((int64_t)ti->rect[1] * scale / 120) + oy;
++        rect[2] = (int)((int64_t)ti->rect[2] * scale / 120);
++        rect[3] = (int)((int64_t)ti->rect[3] * scale / 120);
+     }
+     if (enabled == g_told_enabled && ti == g_told_ti && !memcmp(rect, g_told_rect, sizeof(rect))) return;
+     if (enabled && (!g_told_enabled || ti != g_told_ti))
