@@ -11,14 +11,16 @@ internal object DesktopLaunchSettings {
 
     fun settingsChanged(context: Context) {
         val app = context.applicationContext
-        updates.execute {
-            try {
-                UbuntuRuntime(app).syncDesktopLaunchSettings()
-            } catch (error: java.io.IOException) {
-                android.util.Log.w("ASL", "Could not update KDE launch settings", error)
-            } catch (error: android.system.ErrnoException) {
-                android.util.Log.w("ASL", "Could not update KDE launch settings", error)
-            }
+        updates.execute { refresh(UbuntuRuntime(app)) }
+    }
+
+    fun refresh(runtime: UbuntuRuntime) {
+        try {
+            runtime.syncDesktopLaunchSettings()
+        } catch (error: java.io.IOException) {
+            android.util.Log.w("ASL", "Could not update KDE launch settings", error)
+        } catch (error: android.system.ErrnoException) {
+            android.util.Log.w("ASL", "Could not update KDE launch settings", error)
         }
     }
 

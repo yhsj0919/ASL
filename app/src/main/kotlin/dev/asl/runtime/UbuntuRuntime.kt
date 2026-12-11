@@ -722,12 +722,12 @@ class UbuntuRuntime(private val context: Context) {
 
     internal fun uninstall(packageName: String): Pair<Int, String> =
         packageCommand(listOf("/usr/bin/dpkg", "--remove", "--", packageName)).also { result ->
-            if (result.first == 0) DesktopLaunchSettings.settingsChanged(context)
+            if (result.first == 0) DesktopLaunchSettings.refresh(this)
         }
 
     internal fun installApplicationPackages(command: List<String>): Pair<Int, String> =
         packageCommand(command).also { result ->
-            if (result.first == 0) DesktopLaunchSettings.settingsChanged(context)
+            if (result.first == 0) DesktopLaunchSettings.refresh(this)
         }
 
     internal fun packageCommand(arguments: List<String>): Pair<Int, String> = packageCommand(arguments, root)
