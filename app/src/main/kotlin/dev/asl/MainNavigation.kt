@@ -29,6 +29,13 @@ internal val BackIcon = navigationIcon("Back") {
     moveTo(14f, 5f); lineTo(7f, 12f); lineTo(14f, 19f)
 }
 
+internal val TrayIcon = navigationIcon("Tray") {
+    moveTo(3f, 13f); lineTo(7f, 6f); lineTo(17f, 6f); lineTo(21f, 13f)
+    lineTo(21f, 19f); lineTo(3f, 19f); close()
+    moveTo(3f, 13f); lineTo(9f, 13f); lineTo(10f, 15f)
+    lineTo(14f, 15f); lineTo(15f, 13f); lineTo(21f, 13f)
+}
+
 internal val CloseIcon = navigationIcon("Close") {
     moveTo(6f, 6f)
     lineTo(18f, 18f)
@@ -37,6 +44,11 @@ internal val CloseIcon = navigationIcon("Close") {
 }
 
 internal enum class MainDestination(val label: String, val icon: ImageVector) {
+    DESKTOP("桌面", navigationIcon("Desktop") {
+        moveTo(2f, 4f); lineTo(22f, 4f); lineTo(22f, 20f); lineTo(2f, 20f); close()
+        moveTo(2f, 15f); lineTo(22f, 15f)
+        moveTo(5f, 17.5f); lineTo(8f, 17.5f)
+    }),
     DASHBOARD("看板", navigationIcon("Dashboard") {
         for ((x, y) in listOf(3f to 3f, 14f to 3f, 3f to 14f, 14f to 14f)) {
             moveTo(x, y); lineTo(x + 7, y); lineTo(x + 7, y + 7); lineTo(x, y + 7); close()
@@ -47,7 +59,7 @@ internal enum class MainDestination(val label: String, val icon: ImageVector) {
         moveTo(7f, 8f); lineTo(11f, 12f); lineTo(7f, 16f)
         moveTo(13f, 16f); lineTo(17f, 16f)
     }),
-    APPLICATIONS("应用", navigationIcon("Applications") {
+    APPLICATIONS("融合应用", navigationIcon("Applications") {
         moveTo(3f, 3f); lineTo(21f, 3f); lineTo(21f, 16f); lineTo(3f, 16f); close()
         moveTo(12f, 16f); lineTo(12f, 21f)
         moveTo(7f, 21f); lineTo(17f, 21f)

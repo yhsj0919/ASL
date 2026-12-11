@@ -48,6 +48,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -75,7 +79,7 @@ import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreographer.FrameCallback {
+open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreographer.FrameCallback {
     override fun onStart() {
         super.onStart()
         updateNavigationBar(isInMultiWindowMode)
@@ -133,11 +137,27 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         windowControlsObserver = null
         dev.asl.audio.LinuxMicrophone.leave(this)
         dev.asl.camera.LinuxCamera.leave(this)
-        if (!isFinishing && !isChangingConfigurations) maximizeOnResume = true
+        if (!isFinishing && !isChangingConfigurations) {
+            maximizeOnResume = true
+            if ((waylandHosts?.activeHosts ?: 0) == 0) syncHostState("hidden")
+        }
         super.onStop()
     }
 
-    private val displayNumber get() = 100 + taskId
+    private var resumedDesktop: RetainedDesktop? = null
+    private var desktopExitRequested = false
+    private val desktopSession get() = intent.data?.authority == "desktop"
+    private val displayNumber get() = resumedDesktop?.display ?: (100 + taskId)
+
+    private data class RetainedDesktop(
+        val renderer: CompositorSession,
+        val child: Process,
+        val display: Int,
+        val openSocket: String,
+        val ibusSocket: String,
+    )
+
+
     private lateinit var renderer: CompositorSession
     private var compositorStarted = false
     private var waylandHosts: WaylandWindowHosts? = null
@@ -157,9 +177,86 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
     @Volatile private var process: Process? = null
     @Volatile private var disposed = false
     private var launchRequested = false
+    private var trayBackgrounded by mutableStateOf(false)
+    private var trayPanelSize by mutableStateOf<IntSize?>(null)
+    private var trayMenuRequested by mutableStateOf(false)
+    private var trayActivating by mutableStateOf(false)
+    private var trayActivation: kotlinx.coroutines.Job? = null
+    private var hostState = ""
+    private val standaloneApplication get() = intent.data?.authority == "application"
+
+    internal fun syncHostState(state: String) {
+        if (!standaloneApplication || !::runtime.isInitialized || disposed || hostState == state) return
+        val directory = runtime.x11RuntimeDirectory(displayNumber)
+        val pending = java.io.File(directory, "host-window-state.tmp")
+        try {
+            pending.writeText(state)
+            android.system.Os.rename(pending.path, java.io.File(directory, "host-window-state").path)
+            hostState = state
+        } catch (error: Exception) {
+            android.util.Log.w("ASL", "Could not publish Linux window state", error)
+        }
+    }
+
+    internal fun endingLinuxSession(): Boolean = process?.isAlive == false
+
+    internal fun retainUnmappedSession(): Boolean {
+        if (!standaloneApplication || process?.isAlive != true) return false
+        if (!runtime.hasSessionTray(displayNumber)) return false
+        if (!trayBackgrounded) {
+            trayBackgrounded = true
+            if (hasWindowFocus()) moveTaskToBack(true)
+        }
+        return true
+    }
+
+    internal fun updateTrayPanel(): Boolean {
+        val marker = java.io.File(runtime.x11RuntimeDirectory(displayNumber), "tray-panel-visible")
+        trayPanelSize = if (!standaloneApplication || !marker.isFile) null else {
+            try {
+                val (width, height) = marker.readText().trim().split(' ').map(String::toInt)
+                IntSize(width, height)
+            } catch (_: java.io.FileNotFoundException) {
+                null
+            } catch (_: IllegalArgumentException) {
+                null
+            } catch (_: IndexOutOfBoundsException) {
+                null
+            }
+        }
+        return trayPanelSize != null
+    }
+
+    private fun openSessionTray(menu: Boolean = false) {
+        if (!runtime.hasSessionTray(displayNumber)) return
+        trayMenuRequested = menu
+        sendTrayRequest(if (menu) "menu" else "open")
+    }
+
+    private fun sendTrayRequest(operation: String) {
+        val directory = runtime.x11RuntimeDirectory(displayNumber)
+        val pending = java.io.File(directory, "open-tray.tmp")
+        try {
+            pending.writeText("$operation:${SystemClock.elapsedRealtimeNanos()}")
+            android.system.Os.rename(pending.path, java.io.File(directory, "open-tray").path)
+        } catch (error: Exception) {
+            android.util.Log.w("ASL", "Could not open Linux tray", error)
+        }
+    }
+
+    internal fun onLinuxWindowMapped() {
+        if (trayBackgrounded) {
+            trayBackgrounded = false
+            trayActivating = false
+            trayActivation?.cancel()
+            syncHostState(if (hasWindowFocus()) "active" else "inactive")
+        }
+    }
+
     private var drawing = false
     private lateinit var openServer: LocalServerSocket
-    private val openSocketName = "asl-open-${UUID.randomUUID()}"
+    private val newOpenSocket = "asl-open-${UUID.randomUUID()}"
+    private val openSocketName get() = resumedDesktop?.openSocket ?: newOpenSocket
     private val relaunches = Channel<List<String>>(Channel.UNLIMITED)
     private lateinit var ibus: X11TextInput
     private var waylandTextFocused = false
@@ -181,9 +278,23 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         runtime = UbuntuRuntime(applicationContext)
         linuxDarkMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        if (desktopSession && intent.getBooleanExtra("disconnectDesktopDisplay", false)) {
+            finishAndRemoveTask()
+            return
+        }
+        if (desktopSession) {
+            resumedDesktop = detachedDesktop?.takeIf { it.child.isAlive }
+            detachedDesktop?.takeUnless { it.child.isAlive }?.renderer?.close()
+            detachedDesktop = null
+        }
+        if (desktopSession && resumedDesktop == null &&
+            intent.getBooleanExtra("showCloseConfirmation", false)) {
+            finishAndRemoveTask()
+            return
+        }
         val arguments = intent.getStringArrayListExtra("command")
         if (!arguments.isNullOrEmpty()) {
-            startWindow(arguments, intent.getStringExtra("title").orEmpty())
+            startApplicationWindow(arguments, intent.getStringExtra("title").orEmpty())
             return
         }
         val id = intent.data?.takeIf { it.scheme == "asl" && it.authority == "application" }
@@ -196,22 +307,40 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
                 android.widget.Toast.makeText(this@X11WindowActivity, "找不到此 Linux 应用", android.widget.Toast.LENGTH_SHORT).show()
                 finish()
             } else if (!isFinishing) {
-                startWindow(ApplicationLauncher.commandFor(this@X11WindowActivity, application), application.name)
+                startApplicationWindow(ApplicationLauncher.commandFor(this@X11WindowActivity, application), application.name)
             }
         }
+    }
+
+    private fun startApplicationWindow(arguments: List<String>, title: String) {
+        if (intent.data?.authority == "application" && intent.data?.getQueryParameter("window") == null &&
+            ApplicationLauncher.confirmLaunchWithDesktop(this, intent.data?.lastPathSegment.orEmpty(), title) { startWindow(arguments, title) }) return
+        startWindow(arguments, title)
     }
 
     @OptIn(ExperimentalLayoutApi::class)
     private fun startWindow(arguments: List<String>, title: String) {
         command = arguments
-        renderer = CompositorSession(this)
+        renderer = resumedDesktop?.renderer ?: CompositorSession(applicationContext)
+        resumedDesktop?.let {
+            process = it.child
+            compositorStarted = true
+            launchRequested = true
+            showCloseConfirmation = intent.getBooleanExtra("showCloseConfirmation", false)
+            lifecycleScope.launch {
+                kotlinx.coroutines.runInterruptible(Dispatchers.IO) { it.child.waitFor() }
+                finishLinuxTask()
+            }
+        }
         renderer.setServerFrameListener { visible ->
             runOnUiThread { if (!disposed) showSystemControls = visible }
         }
         renderer.setMinimizeListener {
             runOnUiThread { if (!disposed && hasWindowFocus()) moveLinuxToBackground() }
         }
-        clipboard = ClipboardBridge(this, renderer)
+        clipboard = ClipboardBridge(this, renderer) {
+            hasWindowFocus() || waylandHosts?.hasFocusedHost == true
+        }
         if (title.isNotBlank()) {
             setTitle(title)
             setTaskDescription(ActivityManager.TaskDescription.Builder().setLabel(title).build())
@@ -259,7 +388,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             }
         }
         inputSurface = X11Surface().apply { holder.addCallback(this@X11WindowActivity) }
-        ibus = X11TextInput(lifecycleScope, inputSurface::onEditableHit, inputSurface::onIbusCursor) { active ->
+        ibus = X11TextInput(lifecycleScope, inputSurface::onEditableHit, inputSurface::onIbusCursor, resumedDesktop?.ibusSocket) { active ->
             ibusTextFocused = active
             if (!active) inputSurface.clearIbusCursor()
             inputSurface.updateTextFocus(waylandTextFocused || ibusTextFocused)
@@ -278,7 +407,8 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             AslTheme(window, chromeColor) {
                 BackHandler { navigateLinuxBack() }
                 if (showCloseConfirmation) {
-                    LinuxWindowCloseDialog(title, { showCloseConfirmation = false }, ::moveLinuxToBackground, ::requestClose)
+                    LinuxWindowCloseDialog(title, { showCloseConfirmation = false }, ::moveLinuxToBackground,
+                        desktop = intent.data?.authority == "desktop", close = ::requestClose)
                 }
                 // Transient navigation bars overlay the fullscreen surface during task transitions.
                 val contentInsets = if (useWindowInsets) {
@@ -293,7 +423,10 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
                         AndroidView(factory = { inputSurface },
                             modifier = Modifier.fillMaxWidth().weight(1f))
                     }
-                    if (showSystemControls) {
+                    if (trayBackgrounded && failure == null) {
+                        TrayBackground(title.toString(), trayPanelSize, trayMenuRequested, trayActivating)
+                    }
+                    if (showSystemControls && intent.data?.authority != "desktop") {
                         LinuxWindowControls(Modifier.align(Alignment.TopEnd), showFallbackClose,
                             ::moveLinuxToBackground) { showCloseConfirmation = true }
                     }
@@ -316,10 +449,11 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
                 renderer.nativeStartWithSurface(holder.surface, directory.path, null, null, applicationInfo.nativeLibraryDir, true)
                 renderer.nativeSetRenderOnCommit(true)
                 compositorStarted = true
-                waylandHosts = WaylandWindowHosts(this, renderer).also { it.start() }
+
             } else {
                 renderer.nativeSetSurface(holder.surface)
             }
+            if (waylandHosts == null) waylandHosts = WaylandWindowHosts(this, renderer).also { it.start() }
             drawing = true
             Choreographer.getInstance().postFrameCallback(this)
         }
@@ -327,6 +461,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         if (launchRequested) return
         launchRequested = true
         val dark = linuxDarkMode == true
+        syncHostState(if (hasWindowFocus()) "active" else "inactive")
         lifecycleScope.launch {
             try {
                 val status = withContext(Dispatchers.IO) {
@@ -341,20 +476,29 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
                         session.call("ensureRunning", null, null)
                         runtime.awaitSessionBus()
                         runtime.syncColorScheme(dark)
-                        val child = runtime.openX11(command, log, dpi, displayNumber, ibus.socketName, openSocketName, graphicsBackend, dark)
+                        val child = runtime.openX11(command, log, dpi, displayNumber, ibus.socketName, openSocketName, graphicsBackend, dark,
+                            intent.data?.takeIf { it.authority == "application" }?.lastPathSegment,
+                            desktopSize = if (intent.data?.authority == "desktop") "${width}x${height}" else null,
+                        )
                         process = child
                         if (disposed) child.destroy()
                         withContext(Dispatchers.Main) { clipboard.syncFromAndroid() }
-                        child.waitFor()
+                        child.waitFor().also {
+                            if (desktopSession) {
+                                val app = applicationContext
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    detachedDesktop?.takeIf { it.child === child }?.let { session ->
+                                        detachedDesktop = null
+                                        session.renderer.close()
+                                        app.stopService(Intent(app, DesktopSessionService::class.java))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if (status == 0) {
-                    val previous = intent.getIntExtra("returnToTask", -1)
-                    finishAndRemoveTask()
-                    if (previous >= 0) {
-                        getSystemService(android.app.ActivityManager::class.java).appTasks
-                            .firstOrNull { it.taskInfo.taskId == previous }?.moveToFront()
-                    }
+                    finishLinuxTask()
                 }
                 else failure = "X11 exited ($status)\n" + log.readLines().takeLast(8).joinToString("\n")
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -397,6 +541,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
                 backMenuDeadline = 0
                 insetsController.hide(WindowInsetsCompat.Type.ime())
             }
+            intent.data?.authority == "desktop" -> moveLinuxToBackground()
             now < backMenuDeadline || !drawing || process?.isAlive != true || failure != null -> {
                 backMenuDeadline = 0
                 showCloseConfirmation = true
@@ -427,20 +572,35 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         super.onSaveInstanceState(outState)
     }
 
+    internal fun finishLinuxTask() {
+        if (isFinishing || disposed) return
+        if (desktopSession) desktopExitRequested = true
+        val previous = intent.getIntExtra("returnToTask", -1)
+        finishAndRemoveTask()
+        if (previous >= 0) {
+            getSystemService(android.app.ActivityManager::class.java).appTasks
+                .firstOrNull { it.taskInfo.taskId == previous }?.moveToFront()
+        }
+    }
+
     private fun requestClose() {
-        if (process == null || failure != null) {
-            finish()
+        showCloseConfirmation = false
+        if (process == null || failure != null || trayBackgrounded || !renderer.nativeHasMappedToplevels()) {
+            finishLinuxTask()
             return
         }
-        renderer.nativeCloseFocusedToplevel()
+        if (desktopSession) finishLinuxTask()
+        else renderer.nativeCloseFocusedToplevel()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
             backMenuDeadline = 0
+            if ((waylandHosts?.activeHosts ?: 0) == 0 && hostState != "hidden") syncHostState("inactive")
             return
         }
+        syncHostState("active")
         if (::clipboard.isInitialized) clipboard.syncFromAndroid()
         if (!maximizeOnResume) return
         maximizeOnResume = false
@@ -454,11 +614,14 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         }
     }
 
+    protected val desktopStaysRunning get() = desktopSession && !desktopExitRequested && process?.isAlive == true
+
     override fun onDestroy() {
+        val retained = desktopStaysRunning
         disposed = true
         waylandHosts?.stop()
         if (::clipboard.isInitialized) clipboard.close()
-        if (::openServer.isInitialized) openServer.close()
+        if (::openServer.isInitialized) openServer.closeSessionListener()
         relaunches.close()
         if (::ibus.isInitialized) ibus.close()
         if (::renderer.isInitialized) {
@@ -466,14 +629,41 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             renderer.setMinimizeListener(null)
             renderer.setTextFocusListener(null)
         }
-        process?.destroy()
-        if (compositorStarted) renderer.close()
+        if (retained) {
+            renderer.nativeSetSurface(null)
+            detachedDesktop = RetainedDesktop(renderer, checkNotNull(process), displayNumber, openSocketName, ibus.socketName)
+        } else {
+            process?.destroy()
+            if (compositorStarted) renderer.close()
+        }
         super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.getStringArrayListExtra("relaunch")?.let { relaunches.trySend(it) }
+        if (desktopSession && intent.getBooleanExtra("disconnectDesktopDisplay", false)) {
+            finishAndRemoveTask()
+        } else if (intent.getBooleanExtra("showCloseConfirmation", false)) {
+            showCloseConfirmation = true
+        } else if (intent.getBooleanExtra("openTrayMenu", false)) {
+            openSessionTray(menu = true)
+        } else if (intent.getBooleanExtra("openTray", false)) {
+            openSessionTray()
+        } else {
+            if (trayPanelSize != null) sendTrayRequest("close")
+            val launch = intent.getStringArrayListExtra("relaunch")
+            if (launch != null) relaunches.trySend(launch)
+            else if (trayBackgrounded) {
+                trayMenuRequested = false
+                trayActivating = true
+                trayActivation?.cancel()
+                sendTrayRequest("activate")
+                trayActivation = lifecycleScope.launch {
+                    delay(1200)
+                    trayActivating = false
+                }
+            }
+        }
     }
 
     private suspend fun receiveOpenRequests() {
@@ -487,6 +677,17 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
                 if (it.peerCredentials.uid != android.os.Process.myUid()) return@use
                 val line = it.inputStream.bufferedReader().readLine() ?: return@use
                 val request = runCatching { JSONObject(line) }.getOrNull() ?: return@use
+                if (request.optString("action") == "focus-existing") {
+                    val reused = intent.data?.authority == "desktop" && withContext(Dispatchers.Main) {
+                        ApplicationLauncher.focusExistingWindow(this@X11WindowActivity, request.optString("id"))
+                    }
+                    try {
+                        it.outputStream.write(if (reused) 1 else 0)
+                    } catch (error: java.io.IOException) {
+                        android.util.Log.w("ASL", "Could not reply to the desktop launch request", error)
+                    }
+                    return@use
+                }
                 val uri = Uri.parse(request.optString("target"))
                 val scheme = uri.scheme?.lowercase() ?: return@use
                 val type = if (scheme == "file") "inode/directory" else "x-scheme-handler/$scheme"
@@ -499,7 +700,15 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         }
     }
 
+    internal fun syncHostClipboard() {
+        if (::clipboard.isInitialized) clipboard.syncFromAndroid()
+    }
+
+    internal fun handleHostPasteKey(event: KeyEvent, sendKey: (Int, Int) -> Unit): Boolean =
+        ::clipboard.isInitialized && clipboard.handlePasteKey(event, sendKey)
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (drawing && handleHostPasteKey(event, renderer::nativeSendKey)) return true
         if (event.keyCode == KeyEvent.KEYCODE_F4 && event.isAltPressed) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) showCloseConfirmation = true
             return true
@@ -537,13 +746,23 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         private var clickX = 0f
         private var clickY = 0f
 
+        private fun logImeHit(message: String) {
+            if (android.util.Log.isLoggable("AslImeHit", android.util.Log.DEBUG))
+                android.util.Log.d("AslImeHit", message)
+        }
+
         fun updateTextCursor(cursor: Rect?) {
             textCursor = cursor
+            if (cursor != null) scheduleTextFocusRecheck()
         }
 
         fun onIbusCursor(cursor: Rect) {
             ibusCursor = cursor
-            if (!waylandTextFocused && SystemClock.uptimeMillis() <= textFocusDeadline) {
+            if (!waylandTextFocused) scheduleTextFocusRecheck()
+        }
+
+        private fun scheduleTextFocusRecheck() {
+            if (SystemClock.uptimeMillis() <= textFocusDeadline) {
                 removeCallbacks(recheckTextFocus)
                 postDelayed(recheckTextFocus, 30)
             }
@@ -555,6 +774,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
 
         private val recheckTextFocus = Runnable {
             val cursor = activeCursor ?: return@Runnable
+            logImeHit("recheck focus=$textFocused caret=$cursor previous=$cursorBeforeClick")
             if (!textFocused || !hasWindowFocus() || SystemClock.uptimeMillis() > textFocusDeadline)
                 return@Runnable
             val slop = resources.displayMetrics.density * 18
@@ -570,6 +790,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
         private fun recheckTextFocusAfterClick(x: Float, y: Float) {
             clickX = x
             clickY = y
+            logImeHit("tap $x,$y focus=$textFocused wayland=$waylandTextFocused caret=$activeCursor")
             removeCallbacks(recheckTextFocus)
             if (width > 0 && height > 0) ibus.hit(clickSerial, x / width, y / height)
             postDelayed(recheckTextFocus, 220)
@@ -579,6 +800,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
             if (serial != clickSerial || !hasWindowFocus() ||
                 SystemClock.uptimeMillis() > textFocusDeadline) return
             if (result == "yes") {
+            logImeHit("hit $result focus=$textFocused caret=$activeCursor")
                 editableHitConfirmed = true
                 keyboardRequested = true
                 if (textFocused) post(showKeyboard)
@@ -844,6 +1066,7 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
                     if (!held && !scrolling && !cancelledTap && !padHasMoved) {
                         if (twoFingers) {
                             if (event.eventTime - event.downTime <= ViewConfiguration.getLongPressTimeout()) {
+                                if (trayBackgrounded) trayMenuRequested = true
                                 renderer.nativeSendSceneInput(3, 273, 1)
                                 renderer.nativeSendSceneInput(3, 273, 0)
                             }
@@ -888,6 +1111,9 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
 
         private fun setMouseButtons(state: Int) {
             val changed = mouseButtons xor state
+            if (trayBackgrounded && changed and state and MotionEvent.BUTTON_SECONDARY != 0) {
+                trayMenuRequested = true
+            }
             for ((mask, code) in mouseButtonMap) {
                 if (changed and mask != 0) renderer.nativeSendSceneInput(3, code, if (state and mask != 0) 1 else 0)
             }
@@ -926,6 +1152,8 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
     }
 
     companion object {
+        // Accessed on the main thread of the graphical process.
+        private var detachedDesktop: RetainedDesktop? = null
         private val mouseButtonMap = mapOf(
             MotionEvent.BUTTON_PRIMARY to 272, MotionEvent.BUTTON_SECONDARY to 273,
             MotionEvent.BUTTON_TERTIARY to 274, MotionEvent.BUTTON_BACK to 275, MotionEvent.BUTTON_FORWARD to 276,
@@ -933,3 +1161,33 @@ class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreogra
     }
 }
 
+
+@androidx.compose.runtime.Composable
+private fun TrayBackground(title: String, panel: IntSize?, menu: Boolean, activating: Boolean) {
+    val color = MiuixTheme.colorScheme.background
+    Box(Modifier.fillMaxSize()) {
+        Canvas(Modifier.matchParentSize()) {
+            if (panel == null || activating) {
+                drawRect(color)
+            } else if (!menu) {
+                val inset = 14.dp.toPx()
+                val left = ((size.width - panel.width) / 2 - inset).coerceAtLeast(0f)
+                val top = ((size.height - panel.height) / 2 - inset).coerceAtLeast(0f)
+                val right = size.width - left
+                val bottom = size.height - top
+                drawRect(color, size = Size(size.width, top))
+                drawRect(color, Offset(0f, bottom), Size(size.width, top))
+                drawRect(color, Offset(0f, top), Size(left, bottom - top))
+                drawRect(color, Offset(right, top), Size(left, bottom - top))
+            }
+        }
+        if (!activating) Text(
+            when {
+                panel == null -> "$title 仍在后台运行"
+                menu -> "右键或双指轻点托盘图标打开菜单"
+                else -> "轻点托盘图标恢复 $title"
+            },
+            Modifier.align(Alignment.TopCenter).padding(top = 24.dp),
+        )
+    }
+}

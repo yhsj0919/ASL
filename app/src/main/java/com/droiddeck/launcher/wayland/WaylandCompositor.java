@@ -21,8 +21,12 @@ public final class WaylandCompositor {
     public static native void nativeSendKey(int key, int pressed);
     public static native void nativeCloseFocusedToplevel();
 
+    public static native boolean nativeHasMappedToplevels();
     public static native long[] nativeHostIds();
     public static native boolean nativeHostNeedsControls(long id);
+    public static native boolean nativeHostIsDialog(long id);
+    public static native boolean nativeHostPresented(long id);
+    public static native long nativeHostSize(long id, boolean minimum);
     public static native byte[] nativeHostTitle(long id);
     public static native void nativeHostWindow(long id, Surface surface, int width, int height);
     public static native void nativeHostInput(long id, int type, int a, int b, int c);

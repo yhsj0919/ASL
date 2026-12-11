@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.asl.files.DefaultApplicationSettings
 import dev.asl.files.OfflineInstallActivity
+import dev.asl.files.PackageStore
 import dev.asl.files.AssociationRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -27,8 +28,10 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 internal fun HomeScreen(runtime: UbuntuRuntime) {
-    var destination by rememberSaveable { mutableStateOf(MainDestination.DASHBOARD) }
+    var destination by rememberSaveable { mutableStateOf(MainDestination.DESKTOP) }
     var settings by rememberSaveable { mutableStateOf(false) }
+    var packageStore by rememberSaveable { mutableStateOf(false) }
+    var packageStoreBusy by remember { mutableStateOf(false) }
     var performance by rememberSaveable { mutableStateOf(false) }
     var settingsPage by rememberSaveable { mutableStateOf(SettingsPage.MAIN) }
     fun closeSettingsPage() {
@@ -55,11 +58,12 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
     val terminal = remember(shell, context) { shell?.let { UbuntuTerminal(context, it) } }
     DisposableEffect(terminal) { onDispose { terminal?.close() } }
 
-    BackHandler(settings || performance || (destination != MainDestination.DASHBOARD && !keyboardVisible)) {
+    BackHandler(settings || performance || packageStore || (destination != MainDestination.DESKTOP && !keyboardVisible)) {
         when {
+            packageStore -> if (!packageStoreBusy) packageStore = false
             performance -> performance = false
             settings -> closeSettingsPage()
-            else -> destination = MainDestination.DASHBOARD
+            else -> destination = MainDestination.DESKTOP
         }
     }
     val colors = MiuixTheme.colorScheme
@@ -75,12 +79,19 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                 color = pageColor,
                 title = when {
                     performance -> "性能测试"
+                    packageStore -> "软件包商店"
                     settings -> settingsPage.title
                     else -> destination.label
                 },
                 navigationIcon = {
-                    if (settings || performance) IconButton(
-                        onClick = { if (performance) performance = false else closeSettingsPage() },
+                    if (settings || performance || packageStore) IconButton(
+                        onClick = {
+                            when {
+                                packageStore -> if (!packageStoreBusy) packageStore = false
+                                performance -> performance = false
+                                else -> closeSettingsPage()
+                            }
+                        },
                         modifier = Modifier.padding(start = 12.dp),
                         minWidth = 48.dp,
                         minHeight = 48.dp,
@@ -89,22 +100,25 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                     }
                 },
                 actions = {
-                    if (!settings && !performance && destination == MainDestination.APPLICATIONS) {
+                    if (!settings && !performance && !packageStore && destination == MainDestination.APPLICATIONS) {
                         IconButton(onClick = { createTerminalShortcut = true }) {
                             Icon(AddShortcutIcon, contentDescription = "创建命令快捷方式")
                         }
+                    }
+                    if (!settings && !performance && !packageStore &&
+                        (destination == MainDestination.DESKTOP || destination == MainDestination.APPLICATIONS)) {
                         IconButton(onClick = {
                             context.startActivity(android.content.Intent(context, OfflineInstallActivity::class.java))
                         }) { Icon(InstallPackageIcon, contentDescription = "离线安装") }
                     }
-                    if (!settings && !performance) IconButton(onClick = { settings = true }) {
+                    if (!settings && !performance && !packageStore) IconButton(onClick = { settings = true }) {
                         Icon(SettingsIcon, contentDescription = "设置")
                     }
                 },
             )
         },
         bottomBar = {
-            if (!settings && !performance && !keyboardVisible) NavigationBar(color = MiuixTheme.colorScheme.surface) {
+            if (!settings && !performance && !packageStore && !keyboardVisible) NavigationBar(color = MiuixTheme.colorScheme.surface) {
                 MainDestination.entries.forEach { item ->
                     NavigationBarItem(
                         selected = item == destination, onClick = { destination = item },
@@ -118,15 +132,28 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
         val defaultsScroll = rememberScrollState()
         val settingsScroll = if (settingsPage == SettingsPage.DEFAULTS) defaultsScroll else mainSettingsScroll
         val content = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()
-        if (performance) {
+        if (packageStore) {
+            Box(content, contentAlignment = Alignment.TopCenter) {
+                PackageStore(runtime, Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(20.dp)) {
+                    packageStoreBusy = it
+                }
+            }
+        } else if (performance) {
             PerformanceTestPage(content)
         } else if (!settings && destination == MainDestination.TERMINAL) {
             terminal?.let { session -> AndroidView(factory = { session.view }, modifier = content) }
-        } else if (settings && (settingsPage == SettingsPage.RENDERING || settingsPage == SettingsPage.SANDBOX)) {
+        } else if (settings && settingsPage == SettingsPage.APT_SOURCES) {
+            Box(content, contentAlignment = Alignment.TopCenter) {
+                AptSourceSettings(runtime.aptSources, Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(20.dp))
+            }
+        } else if (settings && (settingsPage == SettingsPage.RENDERING || settingsPage == SettingsPage.SANDBOX ||
+            settingsPage == SettingsPage.JAVA_ACCESSIBILITY)) {
             Box(content, contentAlignment = Alignment.TopCenter) {
                 val page = Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(20.dp)
                 if (settingsPage == SettingsPage.RENDERING) ApplicationRenderingSettings(runtime, page)
-                else ApplicationSandboxSettings(runtime, page)
+                else ApplicationCompatibilitySettings(
+                    runtime, settingsPage == SettingsPage.JAVA_ACCESSIBILITY, page,
+                )
             }
         } else if (settings) {
             Box(content, contentAlignment = Alignment.TopCenter) {
@@ -140,6 +167,7 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                         SettingsGroup("设备互通") {
                             dev.asl.clipboard.ClipboardSetting()
                             dev.asl.notifications.NotificationSetting()
+                            dev.asl.window.DesktopTrayOverlaySetting()
                             dev.asl.audio.AudioOutputSetting()
                             dev.asl.camera.CameraSetting()
                             dev.asl.devices.SensorSettings()
@@ -162,6 +190,13 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                                 }
                             }
                         }
+                        SettingsGroup("输入") {
+                            Card(Modifier.fillMaxWidth()) {
+                                AssociationRow(SettingsPage.JAVA_ACCESSIBILITY.title, "›") {
+                                    settingsPage = SettingsPage.JAVA_ACCESSIBILITY
+                                }
+                            }
+                        }
                         SettingsGroup("窗口") {
                             dev.asl.window.WindowControlsSetting()
                             dev.asl.window.WindowDpiSetting()
@@ -179,6 +214,9 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 SettingsInfoRow("Ubuntu ARM64", runtime.installedVersion.orEmpty())
                             }
+                            Card(Modifier.fillMaxWidth()) {
+                                AssociationRow(SettingsPage.APT_SOURCES.title, "›") { settingsPage = SettingsPage.APT_SOURCES }
+                            }
                         }
                     }
                 }
@@ -194,7 +232,16 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                             AssociationRow("性能测试", "›") { performance = true }
                         }
                     }
+                    destination == MainDestination.DESKTOP -> {
+                        DesktopPage(runtime)
+                        Card(Modifier.fillMaxWidth()) {
+                            AssociationRow("软件包商店", "›") { packageStore = true }
+                        }
+                    }
                     else -> {
+                        Card(Modifier.fillMaxWidth()) {
+                            AssociationRow("软件包商店", "›") { packageStore = true }
+                        }
                         ApplicationGrid(runtime, shortcutsVersion)
                     }
                 }
@@ -209,4 +256,6 @@ private enum class SettingsPage(val title: String) {
     DEFAULTS("默认应用"),
     RENDERING("按应用选择渲染方式"),
     SANDBOX("沙箱兼容"),
+    JAVA_ACCESSIBILITY("Java 编辑区键盘兼容"),
+    APT_SOURCES("软件源管理"),
 }

@@ -1,6 +1,8 @@
 # Adapted from ALR app/src/main/assets/guest/alr_integration.py.
 import json
 import os
+import re
+from pathlib import Path
 import sys
 import time
 
@@ -62,6 +64,11 @@ class Notifications:
         elif method == 'GetServerInformation':
             invocation.return_value(GLib.Variant('(ssss)', ('ASL', 'ASL', '1', '1.2')))
 
+    def tray_attention(self, desktop):
+        identifier = self.next_id
+        self.next_id += 1
+        send({'id': identifier, 'desktop': desktop, 'tray': True, 'actions': []})
+
     def invoke(self, identifier, key):
         sender, buttons, expires = self.actions.get(identifier, (None, {}, None))
         if not self.enabled or key not in buttons:
@@ -73,6 +80,193 @@ class Notifications:
                              'ActionInvoked', GLib.Variant('(us)', (identifier, key)))
         return True
 
+
+
+class TrayAttention:
+    watchers = ('org.kde.StatusNotifierWatcher', 'org.freedesktop.StatusNotifierWatcher')
+    items = ('org.kde.StatusNotifierItem', 'org.freedesktop.StatusNotifierItem')
+
+    def __init__(self, bus, attention):
+        self.bus = bus
+        self.attention = attention
+        self.paths = {}
+        self.sessions = {}
+        self.enabled = False
+        self.notified = {}
+        self.bursts = {}
+        xml = """
+        <node><interface name="WATCHER">
+          <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
+          <method name="RegisterStatusNotifierHost"><arg type="s" direction="in"/></method>
+          <property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+          <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+          <property name="ProtocolVersion" type="i" access="read"/>
+          <signal name="StatusNotifierItemRegistered"><arg type="s"/></signal>
+          <signal name="StatusNotifierItemUnregistered"><arg type="s"/></signal>
+        </interface></node>"""
+        self.owners = []
+        for name in self.watchers:
+            interface = Gio.DBusNodeInfo.new_for_xml(xml.replace('WATCHER', name)).interfaces[0]
+            bus.register_object('/StatusNotifierWatcher', interface, self.register, self.property, None)
+            self.owners.append(Gio.bus_own_name_on_connection(
+                bus, name, Gio.BusNameOwnerFlags.NONE, None, None))
+        bridge = Gio.DBusNodeInfo.new_for_xml("""
+        <node><interface name="org.asl.TrayBridge">
+          <method name="IconChanged"><arg type="u" direction="in"/></method>
+          <method name="ActivateSessionItem"><arg type="b" direction="out"/></method>
+          <method name="ContextMenuSessionItem"><arg type="b" direction="out"/></method>
+        </interface></node>""").interfaces[0]
+        bus.register_object('/org/asl/TrayBridge', bridge, self.bridge_call)
+        for interface in self.items:
+            for signal in ('NewIcon', 'NewStatus'):
+                bus.signal_subscribe(None, interface, signal, None, None,
+                                     Gio.DBusSignalFlags.NONE, self.changed)
+        bus.signal_subscribe('org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
+                             '/org/freedesktop/DBus', None, Gio.DBusSignalFlags.NONE, self.disconnected)
+
+    def peer(self, method, name, result):
+        return self.bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
+                                  'org.freedesktop.DBus', method, GLib.Variant('(s)', (name,)),
+                                  GLib.VariantType.new(result), Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+
+    def register(self, _bus, sender, _path, _interface, method, args, reply):
+        if method == 'RegisterStatusNotifierItem':
+            service, = args.unpack()
+            path = service if service.startswith('/') else '/StatusNotifierItem'
+            try:
+                if not service.startswith('/') and self.peer('GetNameOwner', service, '(s)') != sender:
+                    raise ValueError('Tray item belongs to another connection')
+                pid = self.peer('GetConnectionUnixProcessID', sender, '(u)')
+            except (GLib.Error, ValueError) as exc:
+                reply.return_dbus_error('org.freedesktop.DBus.Error.InvalidArgs', str(exc))
+                return
+            key = sender, path
+            if key not in self.paths:
+                desktop, session = self.identity(pid)
+                self.paths[key] = desktop
+                if desktop and session:
+                    self.sessions[key] = (desktop, session, _interface.replace('Watcher', 'Item'))
+                    (Path(session) / 'tray-sni-active').touch()
+                self.emit('StatusNotifierItemRegistered', sender + path)
+        reply.return_value(None)
+
+    def emit(self, signal, name):
+        for interface in self.watchers:
+            self.bus.emit_signal(None, '/StatusNotifierWatcher', interface, signal,
+                                 GLib.Variant('(s)', (name,)))
+
+    def property(self, _bus, _sender, _path, _interface, name):
+        return {
+            'RegisteredStatusNotifierItems': GLib.Variant('as', [s + p for s, p in self.paths]),
+            'IsStatusNotifierHostRegistered': GLib.Variant('b', True),
+            'ProtocolVersion': GLib.Variant('i', 0),
+        }[name]
+
+    def disconnected(self, _bus, _sender, _path, _interface, _signal, args):
+        name, _, owner = args.unpack()
+        if owner or not name.startswith(':'):
+            return
+        for key in [key for key in self.paths if key[0] == name]:
+            self.paths.pop(key)
+            item = self.sessions.pop(key, None)
+            if item and not any(value[1] == item[1] for value in self.sessions.values()):
+                (Path(item[1]) / 'tray-sni-active').unlink(missing_ok=True)
+            self.emit('StatusNotifierItemUnregistered', ''.join(key))
+        for entries in (self.bursts, self.notified):
+            for key in [key for key in entries if key[0] == name]:
+                del entries[key]
+
+    @staticmethod
+    def identity(pid):
+        desktop, session = '', ''
+        try:
+            with open(f'/proc/{pid}/environ', 'rb') as process:
+                for entry in process.read().split(b'\0'):
+                    if entry.startswith(b'ASL_DESKTOP_ID='):
+                        desktop = entry.partition(b'=')[2].decode('utf-8', errors='replace')
+                    elif entry.startswith(b'XDG_RUNTIME_DIR='):
+                        candidate = entry.partition(b'=')[2].decode('ascii', errors='ignore')
+                        if re.fullmatch(r'/run/asl-wayland-[0-9]+', candidate):
+                            session = candidate
+        except OSError:
+            pass
+        return desktop, session
+
+    def bridge_call(self, _bus, sender, _path, _interface, method, args, reply):
+        if method in ('ActivateSessionItem', 'ContextMenuSessionItem'):
+            self.activate_session_item(sender, reply,
+                                       'ContextMenu' if method == 'ContextMenuSessionItem' else 'Activate')
+            return
+        reply.return_value(None)
+        if not self.enabled:
+            return
+        key = sender, args.unpack()[0]
+        now = time.monotonic()
+        if self.icon_burst(key, now):
+            try:
+                pid = self.peer('GetConnectionUnixProcessID', sender, '(u)')
+            except GLib.Error:
+                return
+            desktop, _session = self.identity(pid)
+            if desktop:
+                self.report(key, desktop, now)
+
+    def activate_session_item(self, sender, reply, method):
+        try:
+            pid = self.peer('GetConnectionUnixProcessID', sender, '(u)')
+        except GLib.Error:
+            reply.return_value(GLib.Variant('(b)', (False,)))
+            return
+        desktop, session = self.identity(pid)
+        entry = next(((key, value[2]) for key, value in self.sessions.items()
+                      if desktop and session and value[:2] == (desktop, session)), None)
+        if entry is None:
+            reply.return_value(GLib.Variant('(b)', (False,)))
+            return
+        (owner, path), interface = entry
+
+        def complete(connection, result, remaining=None):
+            try:
+                connection.call_finish(result)
+                reply.return_value(GLib.Variant('(b)', (True,)))
+            except GLib.Error as error:
+                remote = Gio.DBusError.get_remote_error(error)
+                if remaining and remote in ('org.freedesktop.DBus.Error.UnknownInterface',
+                                            'org.freedesktop.DBus.Error.UnknownMethod'):
+                    activate(remaining, None)
+                else:
+                    reply.return_value(GLib.Variant('(b)', (False,)))
+
+        def activate(name, remaining):
+            self.bus.call(owner, path, name, method, GLib.Variant('(ii)', (0, 0)),
+                          None, Gio.DBusCallFlags.NO_AUTO_START, 600, None, complete, remaining)
+
+        alternate = next(name for name in self.items if name != interface)
+        activate(interface, alternate)
+
+    def icon_burst(self, key, now):
+        first, count = self.bursts.get(key, (now, 0))
+        count = count + 1 if now - first <= 4 else 1
+        self.bursts[key] = (now if count == 1 else first, count)
+        return count == 3
+
+    def changed(self, _bus, sender, path, _interface, signal, args):
+        key = sender, path
+        desktop = self.paths.get(key)
+        if not self.enabled or not desktop:
+            return
+        now = time.monotonic()
+        if signal == 'NewStatus':
+            if args.unpack() != ('NeedsAttention',):
+                return
+        elif not self.icon_burst(key, now):
+            return
+        self.report(key, desktop, now)
+
+    def report(self, key, desktop, now):
+        if now - self.notified.get(key, float('-inf')) >= 20:
+            self.notified[key] = now
+            self.attention(desktop)
 
 
 class MediaPlayers:
@@ -186,6 +380,7 @@ class AppearanceSettings:
 
 
 service = Notifications()
+tray = TrayAttention(service.bus, service.tray_attention)
 appearance = AppearanceSettings(service.bus)
 players = MediaPlayers(service.bus)
 media_enabled = False
@@ -213,6 +408,10 @@ def receive(fd, _condition):
             service.enabled = message["enabled"]
             if not service.enabled:
                 service.actions.clear()
+        elif "trayEnabled" in message:
+            tray.enabled = message["trayEnabled"]
+            tray.bursts.clear()
+            tray.notified.clear()
         elif "mediaEnabled" in message:
             media_enabled = message["mediaEnabled"]
             poll_media()

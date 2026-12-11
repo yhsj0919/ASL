@@ -29,7 +29,7 @@
  static Bool
  xwl_present_check_flip(RRCrtcPtr crtc,
                         WindowPtr present_window,
-@@ -746,43 +768,43 @@
+@@ -746,45 +768,45 @@
          *reason = PRESENT_FLIP_REASON_UNKNOWN;
  
      if (!xwl_window)
@@ -52,9 +52,11 @@
 -        return FALSE;
 +        return xwl_present_trace_reject(present_window, toplvl_window, 3, "valid-region");
  
-     /* Flip pixmap must have same dimensions as window */
+     /* Flip pixmap must have same dimensions as the window and its pixmap */
      if (present_window->drawable.width != pixmap->drawable.width ||
-             present_window->drawable.height != pixmap->drawable.height)
+         present_window->drawable.height != pixmap->drawable.height ||
+         pixmap->drawable.width != window_pixmap->drawable.width ||
+         pixmap->drawable.height != window_pixmap->drawable.height)
 -        return FALSE;
 +        return xwl_present_trace_reject(present_window, toplvl_window, 4, "pixmap-size");
  
@@ -76,7 +78,7 @@
       * window's, e.g. because a client redirected this window or one of its
       * parents.
       */
-     if (screen->GetWindowPixmap(xwl_window->surface_window) != screen->GetWindowPixmap(present_window))
+     if (screen->GetWindowPixmap(xwl_window->surface_window) != window_pixmap)
 -        return FALSE;
 +        return xwl_present_trace_reject(present_window, toplvl_window, 8, "redirected-pixmap");
  

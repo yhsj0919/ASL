@@ -7,9 +7,15 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.view.KeyEvent
 import dev.asl.window.CompositorSession
+import dev.asl.window.EvdevKeys
 
-internal class ClipboardBridge(private val activity: Activity, private val renderer: CompositorSession) : AutoCloseable {
+internal class ClipboardBridge(
+    private val activity: Activity,
+    private val renderer: CompositorSession,
+    private val hasWindowFocus: () -> Boolean,
+) : AutoCloseable {
     private val manager = activity.getSystemService(ClipboardManager::class.java)
     private var lastSent: String? = null
     private var closed = false
@@ -19,7 +25,7 @@ internal class ClipboardBridge(private val activity: Activity, private val rende
         manager.addPrimaryClipChangedListener(listener)
         renderer.setClipboardListener { text ->
             activity.runOnUiThread {
-                if (closed || !activity.hasWindowFocus() || !isEnabled(activity)) return@runOnUiThread
+                if (closed || !hasWindowFocus() || !isEnabled(activity)) return@runOnUiThread
                 lastSent = text
                 if (androidText() != text) manager.setPrimaryClip(ClipData.newPlainText("Linux", text))
             }
@@ -27,11 +33,30 @@ internal class ClipboardBridge(private val activity: Activity, private val rende
     }
 
     fun syncFromAndroid() {
-        if (closed || !activity.hasWindowFocus() || !isEnabled(activity)) return
+        if (closed || !hasWindowFocus() || !isEnabled(activity)) return
         val text = androidText() ?: return
         if (text == lastSent) return
         renderer.setClipboardText(text)
         lastSent = text
+    }
+
+    fun handlePasteKey(event: KeyEvent, sendKey: (Int, Int) -> Unit): Boolean {
+        if (event.keyCode != KeyEvent.KEYCODE_PASTE) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_V &&
+                event.isCtrlPressed) syncFromAndroid()
+            return false
+        }
+        if (closed || !hasWindowFocus() || !isEnabled(activity)) return false
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            syncFromAndroid()
+            val control = EvdevKeys.fromKeyCode(KeyEvent.KEYCODE_CTRL_LEFT)
+            val paste = EvdevKeys.fromKeyCode(KeyEvent.KEYCODE_V)
+            if (!event.isCtrlPressed) sendKey(control, 1)
+            sendKey(paste, 1)
+            sendKey(paste, 0)
+            if (!event.isCtrlPressed) sendKey(control, 0)
+        }
+        return true
     }
 
     private fun androidText(): String? {

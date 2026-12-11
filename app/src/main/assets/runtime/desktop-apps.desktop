@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Linux 应用
+Exec=/usr/bin/python3 /opt/asl-x11/desktop-apps.py
+Icon=view-grid-symbolic
+Terminal=false

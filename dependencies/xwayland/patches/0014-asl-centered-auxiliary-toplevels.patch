@@ -1,0 +1,56 @@
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1346,6 +1346,53 @@ asl_x11_owner(struct xwl_window *popup)
+             return owner;
+     }
+ 
++    /* Some clients use a normal X11 window for an auxiliary panel but omit
++     * WM_TRANSIENT_FOR. Only infer ownership for a bounded, centered window
++     * raised above a substantially larger window of the same X11 client. */
++    if (!window->overrideRedirect && window->parent) {
++        int x = window->drawable.x, y = window->drawable.y;
++        int width = window->drawable.width, height = window->drawable.height;
++        PropertyPtr hints_property = NULL;
++        if (dixLookupProperty(&hints_property, window, XA_WM_NORMAL_HINTS,
++                              serverClient, DixReadAccess) == Success &&
++            hints_property && hints_property->type == XA_WM_SIZE_HINTS &&
++            hints_property->format == 32 && hints_property->size >= 7) {
++            const INT32 *hints = hints_property->data;
++            /* A client may publish its intended geometry before the rootless
++             * window itself has received its first configure. */
++            if ((hints[0] & ((1 << 0) | (1 << 2))) &&
++                (hints[0] & (1 << 4)) && hints[5] > 0 && hints[6] > 0 &&
++                hints[5] <= 32767 && hints[6] <= 32767) {
++                x = hints[1];
++                y = hints[2];
++                width = hints[5];
++                height = hints[6];
++            }
++        }
++        for (WindowPtr prior = window->parent->firstChild; prior; prior = prior->nextSib) {
++            if (prior == window || !prior->viewable || prior->overrideRedirect ||
++                wClient(prior) != wClient(window))
++                continue;
++            struct xwl_window *owner = xwl_window_from_window(prior);
++            if (!owner || owner == popup || owner->toplevel != prior ||
++                !owner->xdg_toplevel)
++                continue;
++            int parent_width = prior->drawable.width;
++            int parent_height = prior->drawable.height;
++            ScreenPtr screen = window->drawable.pScreen;
++            if (parent_width * 10 < screen->width * 8 ||
++                parent_height * 10 < screen->height * 8 ||
++                width < 64 || height < 64 ||
++                width >= parent_width || height >= parent_height ||
++                (int64_t)width * height * 4 > (int64_t)parent_width * parent_height * 3)
++                continue;
++            int64_t dx = (int64_t)x * 2 - 2 * prior->drawable.x + width - parent_width;
++            int64_t dy = (int64_t)y * 2 - 2 * prior->drawable.y + height - parent_height;
++            if (llabs(dx) <= parent_width / 25 && llabs(dy) <= parent_height / 25)
++                return owner;
++        }
++    }
++
+     if (!window->overrideRedirect)
+         return NULL;
+ 

@@ -101,13 +101,21 @@ try:
 
     def editable_at(fx, fy):
         desktop = Atspi.get_desktop(0)
+        if desktop is None:
+            return "unknown"
         visible = []
         active = None
         for i in range(desktop.get_child_count()):
             app = desktop.get_child_at_index(i)
+            if app is None:
+                continue
             for j in range(app.get_child_count()):
                 window = app.get_child_at_index(j)
+                if window is None:
+                    continue
                 states = window.get_state_set()
+                if states is None:
+                    continue
                 if states.contains(Atspi.StateType.ACTIVE):
                     active = window
                 if states.contains(Atspi.StateType.SHOWING):
@@ -117,44 +125,77 @@ try:
         window = active if active else visible[0] if len(visible) == 1 else None
         if window is None:
             return "unknown"
-        coords = Atspi.CoordType.WINDOW
-        extent = window.get_extents(coords)
-        if extent.width <= 0 or extent.height <= 0:
-            return "unknown"
-        x, y = int(fx * extent.width), int(fy * extent.height)
-        def hit(node, depth, x, y):
-            if node.get_role() == Atspi.Role.DOCUMENT_WEB:
+
+        def hit(node, depth, x, y, coords, extent):
+            role = node.get_role()
+            if role == Atspi.Role.DOCUMENT_WEB:
                 bounds = node.get_extents(coords)
-                # Embedded web documents can expose device pixels under a
-                # native frame whose bounds are in toolkit logical pixels.
-                if bounds.width > extent.width and bounds.height > extent.height:
+                # Some embedded web trees report device pixels inside a logical native frame.
+                if bounds and bounds.width > extent.width and bounds.height > extent.height:
                     sx = bounds.width / extent.width
                     sy = bounds.height / extent.height
                     if abs(sx - sy) < 0.05:
-                        x = int(x * sx)
-                        y = int(y * sy)
+                        x = extent.x + int((x - extent.x) * sx)
+                        y = extent.y + int((y - extent.y) * sy)
             states = node.get_state_set()
-            if states.contains(Atspi.StateType.EDITABLE) and node.get_role() != Atspi.Role.DOCUMENT_WEB:
-                return node.contains(x, y, coords)
+            if states is None or states.contains(Atspi.StateType.DEFUNCT):
+                return False
+            if role != Atspi.Role.DOCUMENT_WEB:
+                editable = states.contains(Atspi.StateType.EDITABLE)
+                # Custom editors can expose EditableText without the editable
+                # state. Require focus for this path and still hit the editor.
+                focused_editor = (
+                    states.contains(Atspi.StateType.FOCUSED)
+                    and node.get_editable_text_iface() is not None
+                ) if not editable else False
+                if editable or focused_editor:
+                    return node.contains(x, y, coords)
             if depth >= 32:
                 return False
-            # Walk direct children so coordinate changes at web document
-            # boundaries are applied before testing a descendant.
-            # GTK notebook page accessibles can have empty tab bounds while
-            # their visible content occupies the rest of the window.
             for index in range(node.get_child_count()):
                 child = node.get_child_at_index(index)
-                if not child:
+                if child is None:
                     continue
                 page = child.get_role() == Atspi.Role.PAGE_TAB
-                if page and not child.get_state_set().contains(Atspi.StateType.SELECTED):
-                    continue
-                if page or child.contains(x, y, coords):
-                    if hit(child, depth + 1, x, y):
+                if page:
+                    child_states = child.get_state_set()
+                    if child_states is None or not child_states.contains(Atspi.StateType.SELECTED):
+                        continue
+                try:
+                    bounds = child.get_extents(coords)
+                except GLib.Error:
+                    bounds = None
+                # An accessibility container can group editor components
+                # without publishing its own rectangle.
+                if page or not bounds or bounds.width <= 0 or bounds.height <= 0 or child.contains(x, y, coords):
+                    if hit(child, depth + 1, x, y, coords, extent):
                         return True
             return False
 
-        return "yes" if hit(window, 0, x, y) else "no"
+        # Java ATK's WINDOW implementation walks accessible parents on the
+        # event thread. SCREEN avoids that traversal for synthetic Swing nodes.
+        application = window.get_application()
+        toolkit = application.get_toolkit_name().casefold() if application else ""
+        java_toolkit = any(name in toolkit for name in ("java", "j2se", "swing", "atk-wrapper", "atk wrapper"))
+        coordinate_spaces = (Atspi.CoordType.SCREEN,) if java_toolkit else (
+            Atspi.CoordType.WINDOW, Atspi.CoordType.SCREEN
+        )
+        measured = False
+        for coords in coordinate_spaces:
+            try:
+                extent = window.get_extents(coords)
+                if not extent or extent.width <= 0 or extent.height <= 0:
+                    continue
+                x = extent.x + int(fx * extent.width)
+                y = extent.y + int(fy * extent.height)
+                found = hit(window, 0, x, y, coords, extent)
+                measured = True
+                if found:
+                    return "yes"
+            except GLib.Error:
+                # Some toolkits implement only one of the coordinate spaces.
+                continue
+        return "no" if measured else "unknown"
 
     def receive(fd, condition):
         global pending

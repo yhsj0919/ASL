@@ -12,7 +12,9 @@ class LinuxSessionProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         if (method != "ensureRunning") return super.call(method, arg, extras)
-        LinuxNotifications.start(requireNotNull(context))
+        val app = requireNotNull(context)
+        LinuxNotifications.start(app)
+        dev.asl.window.DesktopTrayOverlay.refresh(app)
         return null
     }
 

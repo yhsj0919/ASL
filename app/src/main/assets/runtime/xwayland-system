@@ -1,0 +1,4 @@
+#!/bin/sh
+# Host-restricted SysV segments are emulated in Linux clients. X11
+# MIT-SHM Attach cannot import those IDs, so clients use their normal fallback.
+exec /opt/asl-x11/Xwayland -extension MIT-SHM "$@"

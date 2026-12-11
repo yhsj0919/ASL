@@ -15,9 +15,10 @@ internal class X11TextInput(
     scope: CoroutineScope,
     onHit: (Int, String) -> Unit,
     onCursor: (android.graphics.Rect) -> Unit,
+    reuseSocket: String? = null,
     onFocus: (Boolean) -> Unit,
 ) : Closeable {
-    val socketName = "asl-ibus-${UUID.randomUUID()}"
+    val socketName = reuseSocket ?: "asl-ibus-${UUID.randomUUID()}"
     private val server = LocalServerSocket(socketName)
     private val messages = Channel<String>(Channel.UNLIMITED)
     @Volatile private var socket: LocalSocket? = null
@@ -77,7 +78,17 @@ internal class X11TextInput(
 
     override fun close() {
         socket?.close()
-        server.close()
+        server.closeSessionListener()
         messages.close()
     }
+}
+
+internal fun LocalServerSocket.closeSessionListener() {
+    // Wake a blocked accept before closing the abstract socket so the next display can bind it.
+    try {
+        android.system.Os.shutdown(fileDescriptor, android.system.OsConstants.SHUT_RDWR)
+    } catch (_: android.system.ErrnoException) {
+        // The listener may have already stopped accepting connections.
+    }
+    close()
 }

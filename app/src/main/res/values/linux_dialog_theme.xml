@@ -1,0 +1,8 @@
+<resources>
+    <style name="AslLinuxDialog" parent="android:style/Theme.Material.Dialog.NoActionBar">
+        <item name="android:windowMinWidthMajor">0dp</item>
+        <item name="android:windowMinWidthMinor">0dp</item>
+        <item name="android:windowCloseOnTouchOutside">false</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+    </style>
+</resources>

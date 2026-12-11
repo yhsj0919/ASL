@@ -3,21 +3,25 @@ import ctypes as c
 import os
 from pathlib import Path
 import resource
+import sys
 import time
 
-import gi
+try:
+    import gi
 
-gi.require_version("Gtk", "3.0")
-from gi.repository import GLib, Gtk
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib, Gtk
+except (ImportError, ValueError) as error:
+    raise SystemExit(f"性能测试缺少 GTK3 运行组件：{error}") from error
 
-VERTEX = b"""#version 330 core
+VERTEX = b"""#version 150
 out vec2 uv;
 void main() {
     vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
     uv = p;
     gl_Position = vec4(2.0 * p - 1.0, 0.0, 1.0);
 }"""
-FRAGMENT = b"""#version 330 core
+FRAGMENT = b"""#version 150
 in vec2 uv;
 out vec4 color;
 uniform vec2 extent;
@@ -65,16 +69,22 @@ def bind(gl, name, result, *arguments):
 
 
 class Scene:
-    def __init__(self):
-        gl = c.CDLL("libGL.so.1")
+    def __init__(self, use_es):
+        gl = c.CDLL("libGLESv2.so.2" if use_es else "libGL.so.1")
         uint, integer, floating = c.c_uint, c.c_int, c.c_float
         self.gl = gl
-        self.renderer = bind(gl, "GetString", c.c_char_p, uint)(0x1F01).decode(errors="replace")
+        get_string = bind(gl, "GetString", c.c_char_p, uint)
+        renderer = get_string(0x1F01)
+        if renderer is None:
+            raise RuntimeError("无法读取当前 GL 渲染器")
+        self.renderer = renderer.decode(errors="replace")
+        version = b"#version 300 es\nprecision highp float;" if use_es else b"#version 150"
+        vertex, fragment = (shader.replace(b"#version 150", version, 1) for shader in (VERTEX, FRAGMENT))
         create_program = bind(gl, "CreateProgram", uint)
         attach = bind(gl, "AttachShader", None, uint, uint)
         delete_shader = bind(gl, "DeleteShader", None, uint)
         self.program = create_program()
-        shaders = (self.shader(0x8B31, VERTEX), self.shader(0x8B30, FRAGMENT))
+        shaders = (self.shader(0x8B31, vertex), self.shader(0x8B30, fragment))
         for shader in shaders:
             attach(self.program, shader)
         bind(gl, "LinkProgram", None, uint)(self.program)
@@ -161,15 +171,8 @@ class PerformanceWindow:
         self.extent = (0, 0)
         self.counter = gpu_counter()
 
-        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.area = Gtk.GLArea()
-        self.area.set_required_version(3, 3)
-        self.area.set_auto_render(False)
-        self.area.connect("realize", self.realize)
-        self.area.connect("unrealize", self.unrealize)
-        self.area.connect("render", self.render)
-        self.area.add_tick_callback(self.tick)
-        panel.pack_start(self.area, True, True, 0)
+        self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.use_es = os.environ.get("GDK_GL") == "gles"
 
         self.device = Gtk.Label(label="正在初始化 OpenGL…", xalign=0)
         self.metrics = Gtk.Label(label="等待第一帧…", xalign=0)
@@ -179,23 +182,41 @@ class PerformanceWindow:
         details.set_border_width(12)
         details.pack_start(self.device, False, False, 0)
         details.pack_start(self.metrics, False, False, 0)
-        panel.pack_end(details, False, False, 0)
-        self.window.add(panel)
+        self.panel.pack_end(details, False, False, 0)
+        self.window.add(self.panel)
+        self.area = Gtk.GLArea()
+        self.area.set_use_es(self.use_es)
+        self.area.set_required_version(3, 0 if self.use_es else 2)
+        self.area.set_auto_render(False)
+        self.area.connect("realize", self.realize)
+        self.area.connect("unrealize", self.unrealize)
+        self.area.connect("render", self.render)
+        self.area.add_tick_callback(self.tick)
+        self.panel.pack_start(self.area, True, True, 0)
         self.window.show_all()
         self.sample = GLib.timeout_add(1000, self.update)
+
+    def initialization_failed(self, error):
+        api = "OpenGL ES" if self.use_es else "OpenGL"
+        print(f"ASL benchmark {api} initialization failed: {error}", flush=True)
+        if not self.use_es and os.environ.get("GDK_GL") != "gles":
+            # GTK chooses its GL profile when it opens the display connection.
+            print("ASL benchmark retrying OpenGL ES", flush=True)
+            os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, "GDK_GL": "gles"})
+        self.device.set_text(f"无法初始化 {api}：{error}")
+        self.metrics.set_text("此后端未完成测试。")
 
     def realize(self, area):
         area.make_current()
         error = area.get_error()
         if error:
-            self.device.set_text(f"无法创建 OpenGL 上下文：{error.message}")
-            self.metrics.set_text("此后端未完成测试。")
+            self.initialization_failed(error.message)
             return
         try:
-            self.scene = Scene()
+            self.use_es = area.get_context().get_use_es()
+            self.scene = Scene(self.use_es)
         except (OSError, RuntimeError, AttributeError) as error:
-            self.device.set_text(f"OpenGL 初始化失败：{error}")
-            self.metrics.set_text("此后端未完成测试。")
+            self.initialization_failed(error)
             return
         selected = os.environ.get("ASL_SELECTED_GPU_BACKEND", "未知")
         name = self.scene.renderer
@@ -203,8 +224,9 @@ class PerformanceWindow:
             item in name.lower() for item in ("llvmpipe", "lavapipe", "softpipe", "swiftshader", "swrast")
         )
         mode = "软件渲染" if software else "硬件渲染"
-        self.device.set_text(f"{mode}  ·  {selected}\nOpenGL  ·  {name}")
-        print(f"ASL benchmark renderer={name} backend={selected}", flush=True)
+        api = "OpenGL ES" if self.use_es else "OpenGL"
+        self.device.set_text(f"{mode}  ·  {selected}\n{api}  ·  {name}")
+        print(f"ASL benchmark renderer={name} backend={selected} api={api}", flush=True)
 
     def tick(self, area, clock, *_):
         if self.scene:

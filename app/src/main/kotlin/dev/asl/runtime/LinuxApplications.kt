@@ -65,18 +65,7 @@ internal class LinuxApplications(private val root: File) {
                 }
             }
         }
-        val chromiumBrowser = program.substringAfterLast('/') in setOf(
-            "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",
-            "chromium", "chromium-browser",
-            "brave-browser", "brave-browser-stable", "brave-browser-beta", "brave-browser-nightly",
-            "microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta", "microsoft-edge-dev",
-            "vivaldi", "vivaldi-stable", "vivaldi-snapshot",
-        )
-        // Linux Chromium cannot create its sandbox from the Android app UID.
-        if (chromiumBrowser && "--no-sandbox" !in args.takeWhile { it != "--" }) {
-            return listOf(program, "--no-sandbox") + args
-        }
-        return listOf(program) + args
+        return withDefaultSandboxCompatibility(listOf(program) + args)
     }
 
     private fun executable(name: String): String? {
@@ -119,4 +108,21 @@ internal fun splitLaunchArguments(value: String): List<String>? {
     if (quoted || escaped) return null
     if (started) tokens += token.toString()
     return tokens
+}
+
+internal fun withDefaultSandboxCompatibility(command: List<String>): List<String> {
+    val program = command.firstOrNull() ?: return command
+    val args = command.drop(1)
+    val chromiumBrowser = program.substringAfterLast('/') in setOf(
+        "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",
+        "chromium", "chromium-browser",
+        "brave-browser", "brave-browser-stable", "brave-browser-beta", "brave-browser-nightly",
+        "microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta", "microsoft-edge-dev",
+        "vivaldi", "vivaldi-stable", "vivaldi-snapshot",
+    )
+    // Linux Chromium cannot create its sandbox from the Android app UID.
+    if (chromiumBrowser && "--no-sandbox" !in args.takeWhile { it != "--" }) {
+        return listOf(program, "--no-sandbox") + args
+    }
+    return command
 }

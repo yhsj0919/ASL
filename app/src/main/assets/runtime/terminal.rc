@@ -1,3 +1,10 @@
+# Bash uses this file in place of its normal interactive startup file.
+cd -- "$HOME"
+PS1='\u:\W\$ '
+if [[ -r "$HOME/.bashrc" ]]; then
+    . "$HOME/.bashrc"
+fi
+
 if [[ -r /etc/os-release ]]; then
     . /etc/os-release
 fi

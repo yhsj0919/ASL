@@ -1,0 +1,302 @@
+diff --git a/hw/xwayland/xwayland-dmabuf.c b/hw/xwayland/xwayland-dmabuf.c
+index e485e5b..1266bdb 100644
+--- a/hw/xwayland/xwayland-dmabuf.c
++++ b/hw/xwayland/xwayland-dmabuf.c
+@@ -659,7 +659,7 @@ xwl_screen_set_dmabuf_interface(struct xwl_screen *xwl_screen,
+                                 uint32_t id, uint32_t version)
+ {
+     /* We either support versions 3 or 4. 4 is needed for dmabuf feedback */
+-    int supported_version = version >= 4 ? 4 : 3;
++    int supported_version = version >= 4 && !getenv("ASL_XWAYLAND_MALI_GBM") ? 4 : 3;
+ 
+     if (version < 3)
+         return FALSE;
+@@ -670,7 +670,7 @@ xwl_screen_set_dmabuf_interface(struct xwl_screen *xwl_screen,
+     zwp_linux_dmabuf_v1_add_listener(xwl_screen->dmabuf, &xwl_dmabuf_listener, xwl_screen);
+ 
+     /* If the compositor supports it, request the default feedback hints */
+-    if (version >= 4) {
++    if (supported_version >= 4) {
+         xwl_screen->default_feedback.dmabuf_feedback =
+             zwp_linux_dmabuf_v1_get_default_feedback(xwl_screen->dmabuf);
+         if (!xwl_screen->default_feedback.dmabuf_feedback)
+diff --git a/hw/xwayland/xwayland-glamor-gbm.c b/hw/xwayland/xwayland-glamor-gbm.c
+index 4802148..bcb84bb 100644
+--- a/hw/xwayland/xwayland-glamor-gbm.c
++++ b/hw/xwayland/xwayland-glamor-gbm.c
+@@ -57,6 +57,8 @@
+ 
+ #include "xwayland-glamor.h"
+ #include "xwayland-glamor-gbm.h"
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
+ #include "xwayland-pixmap.h"
+ #include "xwayland-screen.h"
+ #include "xwayland-window-buffers.h"
+@@ -74,6 +76,7 @@ struct xwl_gbm_private {
+     Bool dmabuf_capable;
+     Bool glamor_gles;
+     Bool implicit_sync;
++    Bool asl_mali_gbm;
+     Bool supports_syncobjs;
+ 
+     /* Set if wl_drm is available */
+@@ -274,8 +277,11 @@ xwl_glamor_gbm_create_pixmap_for_bo(ScreenPtr screen, struct gbm_bo *bo,
+                                               xwl_pixmap->bo, NULL);
+     }
+ 
+-    if (xwl_pixmap->image == EGL_NO_IMAGE_KHR)
++    if (xwl_pixmap->image == EGL_NO_IMAGE_KHR) {
++      if (getenv("ASL_XWAYLAND_MALI_GBM"))
++          ErrorF("ASL Mali GBM: EGLImage import failed %#x\n", eglGetError());
+       goto error;
++    }
+ 
+     glGenTextures(1, &xwl_pixmap->texture);
+     glBindTexture(GL_TEXTURE_2D, xwl_pixmap->texture);
+@@ -306,6 +312,30 @@ error:
+     return NULL;
+ }
+ 
++int
++xwl_glamor_gbm_export_mali_release_fence(PixmapPtr pixmap)
++{
++    struct xwl_screen *screen = xwl_screen_get(pixmap->drawable.pScreen);
++    struct xwl_pixmap *xpix;
++    struct dma_buf_export_sync_file request = { .flags = DMA_BUF_SYNC_WRITE, .fd = -1 };
++    int fd, result;
++
++    if (!screen->glamor || !getenv("ASL_XWAYLAND_MALI_GBM") || !xwl_gbm_get(screen)->asl_mali_gbm)
++        return -2;
++
++    xpix = xwl_pixmap_get(pixmap);
++    if (!xpix || !xpix->bo || gbm_bo_get_plane_count(xpix->bo) != 1)
++        return -1;
++    fd = gbm_bo_get_fd(xpix->bo);
++    if (fd < 0)
++        return -1;
++    do {
++        result = ioctl(fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &request);
++    } while (result < 0 && errno == EINTR);
++    close(fd);
++    return result == 0 ? request.fd : -1;
++}
++
+ static PixmapPtr
+ xwl_glamor_gbm_create_pixmap_internal(struct xwl_screen *xwl_screen,
+                                       DrawablePtr drawable,
+@@ -327,7 +357,11 @@ xwl_glamor_gbm_create_pixmap_internal(struct xwl_screen *xwl_screen,
+         Bool implicit = FALSE;
+ 
+ #ifdef GBM_BO_WITH_MODIFIERS
+-        if (xwl_gbm->dmabuf_capable) {
++        if (xwl_gbm->asl_mali_gbm) {
++            const uint64_t linear = DRM_FORMAT_MOD_LINEAR;
++            bo = gbm_bo_create_with_modifiers2(xwl_gbm->gbm, width, height, format,
++                                               &linear, 1, GBM_BO_USE_RENDERING);
++        } else if (xwl_gbm->dmabuf_capable) {
+             Bool supports_scanout = FALSE;
+ 
+             if (drawable) {
+@@ -705,6 +739,9 @@ xwl_dri3_open_client(ClientPtr client,
+     drm_magic_t magic;
+     int fd;
+ 
++    if (xwl_gbm->asl_mali_gbm)
++        return BadMatch;
++
+     fd = open(xwl_gbm->device_name, O_RDWR | O_CLOEXEC);
+     if (fd < 0)
+         return BadAlloc;
+@@ -1656,14 +1693,31 @@ xwl_glamor_gbm_init_egl(struct xwl_screen *xwl_screen)
+     const GLubyte *renderer;
+     const char *gbm_backend_name, *egl_vendor;
+ 
+-    if (!xwl_gbm->drm && !xwl_glamor_gbm_init_main_dev(xwl_screen))
+-        return FALSE;
++    if (!xwl_gbm->drm && (xwl_screen->dmabuf_protocol_version < 4 || !xwl_glamor_gbm_init_main_dev(xwl_screen))) {
++        const char *mali = getenv("ASL_XWAYLAND_MALI_GBM");
++        if (!mali || !xwl_screen->dmabuf ||
++            xwl_gbm->drm_fd > 0)
++            return FALSE;
++        xwl_gbm->drm_fd = open("/dev/mali0", O_RDWR | O_CLOEXEC);
++        if (xwl_gbm->drm_fd < 0)
++            return FALSE;
++        xwl_gbm->fd_render_node = TRUE; /* Skip legacy wl_drm authentication. */
++        xwl_gbm->asl_mali_gbm = TRUE;
++    }
+ 
+     if (!xwl_gbm->fd_render_node && !xwl_gbm->drm_authenticated) {
+         ErrorF("Failed to get wl_drm, disabling Glamor and DRI3\n");
+ 	return FALSE;
+     }
+ 
++    if (xwl_gbm->asl_mali_gbm &&
++        (wl_display_roundtrip(xwl_screen->display) < 0 ||
++         !xwl_glamor_is_modifier_supported(xwl_screen, DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR) ||
++         !xwl_glamor_is_modifier_supported(xwl_screen, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR))) {
++        ErrorF("ASL Mali GBM: compositor lacks linear RGB buffers\n");
++        goto error;
++    }
++
+     xwl_gbm->gbm = gbm_create_device(xwl_gbm->drm_fd);
+     if (!xwl_gbm->gbm) {
+         ErrorF("couldn't create gbm device\n");
+@@ -1725,9 +1779,11 @@ xwl_glamor_gbm_init_egl(struct xwl_screen *xwl_screen)
+         goto error;
+     }
+     /* NVIDIA driver does not support implicit sync */
+-    xwl_gbm->implicit_sync = !strstr(egl_vendor, "NVIDIA");
++    xwl_gbm->implicit_sync = !xwl_gbm->asl_mali_gbm && !strstr(egl_vendor, "NVIDIA");
++    if (xwl_gbm->asl_mali_gbm)
++        ErrorF("ASL Mali GBM: EGL GBM %d.%d renderer=%s\n", major, minor, renderer);
+ #ifdef DRI3
+-    if (xwl_gbm_supports_syncobjs(xwl_screen) &&
++    if (!xwl_gbm->asl_mali_gbm && xwl_gbm_supports_syncobjs(xwl_screen) &&
+         epoxy_has_egl_extension(xwl_screen->egl_display,
+                                 "ANDROID_native_fence_sync"))
+         xwl_gbm->supports_syncobjs = TRUE;
+diff --git a/hw/xwayland/xwayland-glamor-gbm.h b/hw/xwayland/xwayland-glamor-gbm.h
+index b346a0b..4f27a2a 100644
+--- a/hw/xwayland/xwayland-glamor-gbm.h
++++ b/hw/xwayland/xwayland-glamor-gbm.h
+@@ -42,6 +42,9 @@ Bool xwl_glamor_gbm_init_egl(struct xwl_screen *xwl_screen);
+ Bool xwl_glamor_gbm_init_screen(struct xwl_screen *xwl_screen);
+ drmDevice *xwl_gbm_get_main_device(struct xwl_screen *xwl_screen);
+ 
++/* Returns -2 for a regular pixmap, -1 if the Mali fence cannot be exported. */
++int xwl_glamor_gbm_export_mali_release_fence(PixmapPtr pixmap);
++
+ /* Explicit buffer synchronization points */
+ Bool xwl_glamor_gbm_set_syncpts(struct xwl_window *xwl_window, PixmapPtr pixmap);
+ void xwl_glamor_gbm_dispose_syncpts(PixmapPtr pixmap);
+diff --git a/hw/xwayland/xwayland-glamor.c b/hw/xwayland/xwayland-glamor.c
+index 88ced5d..4d31b01 100644
+--- a/hw/xwayland/xwayland-glamor.c
++++ b/hw/xwayland/xwayland-glamor.c
+@@ -122,7 +122,8 @@ static Bool
+ xwl_glamor_has_wl_interfaces(struct xwl_screen *xwl_screen)
+ {
+     if (!xwl_glamor_has_wl_drm(xwl_screen) &&
+-        xwl_screen->dmabuf_protocol_version < 4) {
++        xwl_screen->dmabuf_protocol_version < 4 &&
++        !(xwl_screen->dmabuf_protocol_version == 3 && getenv("ASL_XWAYLAND_MALI_GBM"))) {
+         LogMessageVerb(X_INFO, 3, "glamor: 'wl_drm' not supported and linux-dmabuf v4 not supported\n");
+         return FALSE;
+     }
+diff --git a/hw/xwayland/xwayland-window-buffers.c b/hw/xwayland/xwayland-window-buffers.c
+index a470ef3..92d44dd 100644
+--- a/hw/xwayland/xwayland-window-buffers.c
++++ b/hw/xwayland/xwayland-window-buffers.c
+@@ -38,7 +38,10 @@
+ #endif
+ #include "dri3.h"
+ 
++#include <errno.h>
+ #include <poll.h>
++#include <linux/sync_file.h>
++#include <sys/ioctl.h>
+ #ifdef DRI3
+ #include <sys/eventfd.h>
+ #endif
+@@ -51,6 +54,7 @@ struct xwl_window_buffer {
+     PixmapPtr pixmap;
+     RegionPtr damage_region;
+     int refcnt;
++    int mali_release_fd;
+     uint32_t time;
+     struct xorg_list link_buffer;
+ };
+@@ -88,6 +92,7 @@ xwl_window_buffer_new(struct xwl_window *xwl_window)
+     xwl_window_buffer->damage_region = RegionCreate(NullBox, 1);
+     xwl_window_buffer->pixmap = NullPixmap;
+     xwl_window_buffer->refcnt = 1;
++    xwl_window_buffer->mali_release_fd = -1;
+ 
+     xorg_list_init(&xwl_window_buffer->link_buffer);
+ 
+@@ -107,6 +112,10 @@ xwl_window_buffer_destroy_pixmap(struct xwl_window_buffer *xwl_window_buffer)
+ static void
+ xwl_window_buffer_dispose(struct xwl_window_buffer *xwl_window_buffer)
+ {
++    if (xwl_window_buffer->mali_release_fd >= 0) {
++        RemoveNotifyFd(xwl_window_buffer->mali_release_fd);
++        close(xwl_window_buffer->mali_release_fd);
++    }
+     RegionDestroy(xwl_window_buffer->damage_region);
+ 
+     if (xwl_window_buffer->pixmap) {
+@@ -233,6 +242,61 @@ xwl_window_buffer_release_callback(void *data)
+                  xwl_window);
+ }
+ 
++#ifdef XWL_HAS_GLAMOR
++static void
++xwl_mali_release_fence_ready(int fd, int events, void *data)
++{
++    struct xwl_window_buffer *buffer = data;
++    struct sync_file_info info = {0};
++    struct wl_buffer *wl_buffer = xwl_pixmap_get_wl_buffer(buffer->pixmap);
++    unsigned id = wl_buffer ? wl_proxy_get_id((struct wl_proxy *) wl_buffer) : 0;
++    int ret;
++
++    do {
++        ret = ioctl(fd, SYNC_IOC_FILE_INFO, &info);
++    } while (ret < 0 && errno == EINTR);
++    if (ret == 0 && info.status == 0)
++        return;
++    RemoveNotifyFd(fd);
++    close(fd);
++    buffer->mali_release_fd = -1;
++    if (ret == 0 && info.status > 0) {
++        if (getenv("ASL_XWAYLAND_MALI_TRACE"))
++            ErrorF("ASL Mali GBM: fence signaled id=%u\n", id);
++        xwl_window_buffer_release_callback(buffer);
++    } else if (!xwl_window_buffer_maybe_dispose(buffer)) {
++        xwl_window_buffer_dispose(buffer);
++    }
++}
++
++static void
++xwl_window_buffer_wayland_release(void *data)
++{
++    struct xwl_window_buffer *buffer = data;
++    int fd = xwl_glamor_gbm_export_mali_release_fence(buffer->pixmap);
++    struct wl_buffer *wl_buffer;
++    unsigned id;
++
++    if (fd == -2) {
++        xwl_window_buffer_release_callback(data);
++        return;
++    }
++    if (fd >= 0 && SetNotifyFd(fd, xwl_mali_release_fence_ready, X_NOTIFY_READ, data)) {
++        buffer->mali_release_fd = fd;
++        wl_buffer = xwl_pixmap_get_wl_buffer(buffer->pixmap);
++        id = wl_buffer ? wl_proxy_get_id((struct wl_proxy *) wl_buffer) : 0;
++        if (getenv("ASL_XWAYLAND_MALI_TRACE"))
++            ErrorF("ASL Mali GBM: waiting for release fence id=%u\n", id);
++        return;
++    }
++    if (fd >= 0)
++        close(fd);
++    ErrorF("ASL Mali GBM: dropping buffer whose release fence is unavailable\n");
++    if (!xwl_window_buffer_maybe_dispose(buffer))
++        xwl_window_buffer_dispose(buffer);
++}
++#endif
++
+ void
+ xwl_window_buffer_release(struct xwl_window_buffer *xwl_window_buffer)
+ {
+@@ -458,7 +522,11 @@ xwl_window_swap_pixmap(struct xwl_window *xwl_window, Bool handle_sync)
+     if (handle_sync &&
+         xwl_window_handle_pixmap_sync(xwl_window, window_pixmap, xwl_window_buffer)) {
+         xwl_pixmap_set_buffer_release_cb(xwl_window_buffer->pixmap,
++#ifdef XWL_HAS_GLAMOR
++                                         xwl_window_buffer_wayland_release,
++#else
+                                          xwl_window_buffer_release_callback,
++#endif
+                                          xwl_window_buffer);
+ 
+         if (xwl_window->surface_sync) {

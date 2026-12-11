@@ -1,6 +1,6 @@
 # ASL Xwayland
 
-独立的 Linux ARM64 构建项目。xwayland-24.1.10 保存本地源码和原发布包的 COPYING，source.sha256 记录提取用发布包的 SHA-256。补丁来自相邻的 ASL-Native 验证项目。
+独立的 Linux ARM64 构建项目。xwayland-24.1.15.tar.xz 是固定的上游发布包，构建前使用 source.sha256 校验。旧版 xwayland-24.1.10 源码保留。补丁来自相邻的 ASL-Native 验证项目。
 
 在安装了 Meson、Ninja、C 编译器和 Xwayland 构建依赖的 Linux ARM64 环境执行 `bash build.sh`。它在独立临时目录顺序应用 0001、0003、0004、0005、0006、0007、0008、0009、0010、0011、0012、0013，保留源码基线。0002 为历史对照。产物为 build/Xwayland 和 build/redirect，也可传入自定义输出目录。Windows 下通过 Linux 构建环境执行脚本。
 
@@ -8,7 +8,7 @@
 
 ## APK 预编译包
 
-prebuilt/arm64/opt/asl-x11 取自 ASL-Native 平板验证运行时。Xwayland 24.1.10 已更新为小米平板构建，采用 0001、0003、0004、0005、0006、0007、0008、0009、0010、0011。随附 redirect 和许可证，并用 SHA256SUMS 固定文件内容。它依赖兼容的 Ubuntu ARM64 用户空间。Android 首次启动先解包到 files/guest-overlay/opt/asl-x11，正式 Ubuntu 根目录安装和 X11 会话启动随运行时迁入。
+prebuilt/arm64/opt/asl-x11 取自 ASL-Native 平板验证运行时。Xwayland 24.1.15 在小米平板上构建，应用 0001 和 0003–0016。随附 redirect 和许可证，并用 SHA256SUMS 固定文件内容。它依赖兼容的 Ubuntu ARM64 用户空间。Android 首次启动先解包到 files/guest-overlay/opt/asl-x11，正式 Ubuntu 根目录安装和 X11 会话启动随运行时迁入。
 
 ## 纯 X11 浮层归属
 

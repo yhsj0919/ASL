@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        dev.asl.window.DesktopTrayOverlay.refresh(this)
         dev.asl.audio.LinuxAudioOutput.applySettings(applicationContext)
         dev.asl.notifications.LinuxNotifications.start(applicationContext)
     }
@@ -76,7 +77,7 @@ class MainActivity : ComponentActivity() {
 private fun SetupScreen(runtime: UbuntuRuntime, onReady: () -> Unit) {
     val upgrading = remember { runtime.installed }
     val steps = remember { if (upgrading) runtime.upgradeSteps else runtime.installSteps }
-    var attempt by remember { mutableIntStateOf(if (upgrading && steps.all { it == InstallStep.FFMPEG || it == InstallStep.XWAYLAND }) 1 else 0) }
+    var attempt by remember { mutableIntStateOf(if (upgrading && steps.all { it == InstallStep.FFMPEG || it == InstallStep.XWAYLAND || it == InstallStep.KWIN }) 1 else 0) }
     var step by remember { mutableStateOf(steps.first()) }
     var progress by remember { mutableStateOf<Float?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }

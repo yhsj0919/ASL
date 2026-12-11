@@ -85,7 +85,11 @@ internal fun ApplicationRenderingSettings(runtime: UbuntuRuntime, modifier: Modi
 }
 
 @Composable
-internal fun ApplicationSandboxSettings(runtime: UbuntuRuntime, modifier: Modifier = Modifier) {
+internal fun ApplicationCompatibilitySettings(
+    runtime: UbuntuRuntime,
+    javaAccessibility: Boolean,
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
     val applications by produceState<List<dev.asl.runtime.LinuxApplication>?>(null, runtime) {
         value = withContext(Dispatchers.IO) { runtime.applications() }
@@ -93,15 +97,23 @@ internal fun ApplicationSandboxSettings(runtime: UbuntuRuntime, modifier: Modifi
     Card(modifier) {
         LazyColumn(Modifier.fillMaxWidth()) {
             item {
-                Text("开启后关闭此应用的 Chromium 沙箱。重新打开应用后生效。", Modifier.padding(16.dp))
+                Text(
+                    if (javaAccessibility)
+                        "适用于已提供 Java ATK Wrapper 的 Swing/AWT 应用。应用可能还需开启自身的无障碍支持。重新打开后生效。"
+                    else "开启后关闭此应用的 Chromium 沙箱。重新打开应用后生效。",
+                    Modifier.padding(16.dp),
+                )
             }
             val list = applications
             if (list.isNullOrEmpty()) {
                 item { Text(if (list == null) "正在读取应用" else "暂无 Linux 应用", Modifier.padding(16.dp)) }
             } else {
                 items(list, key = { it.id }) { app ->
-                    var enabled by remember(app.id) {
-                        mutableStateOf(ApplicationLauncher.usesSandboxCompatibility(context, app))
+                    var enabled by remember(app.id, javaAccessibility) {
+                        mutableStateOf(
+                            if (javaAccessibility) ApplicationLauncher.usesJavaAccessibility(context, app.id)
+                            else ApplicationLauncher.usesSandboxCompatibility(context, app),
+                        )
                     }
                     SuperSwitch(
                         title = app.name,
@@ -110,7 +122,8 @@ internal fun ApplicationSandboxSettings(runtime: UbuntuRuntime, modifier: Modifi
                             LinuxApplicationIcon(app, Modifier.padding(end = 12.dp).size(28.dp))
                         },
                         onCheckedChange = {
-                            ApplicationLauncher.saveSandboxCompatibility(context, app.id, it)
+                            if (javaAccessibility) ApplicationLauncher.saveJavaAccessibility(context, app.id, it)
+                            else ApplicationLauncher.saveSandboxCompatibility(context, app.id, it)
                             enabled = it
                         },
                     )

@@ -126,6 +126,19 @@ public final class CompositorSession implements AutoCloseable {
         call(method("nativeSendKey", int.class, int.class), key, pressed);
     }
 
+    public boolean nativeHostPresented(long id) {
+        return Boolean.TRUE.equals(call(method("nativeHostPresented", long.class), id));
+    }
+
+    public long nativeHostSize(long id, boolean minimum) {
+        Object size = call(method("nativeHostSize", long.class, boolean.class), id, minimum);
+        return size instanceof Long ? (Long) size : 0L;
+    }
+
+    public boolean nativeHostIsDialog(long id) {
+        return Boolean.TRUE.equals(call(method("nativeHostIsDialog", long.class), id));
+    }
+
     public boolean nativeHostNeedsControls(long id) {
         return Boolean.TRUE.equals(call(method("nativeHostNeedsControls", long.class), id));
     }
@@ -133,6 +146,10 @@ public final class CompositorSession implements AutoCloseable {
     public String nativeHostTitle(long id) {
         byte[] value = (byte[]) call(method("nativeHostTitle", long.class), id);
         return value != null ? new String(value, java.nio.charset.StandardCharsets.UTF_8) : "";
+    }
+
+    public boolean nativeHasMappedToplevels() {
+        return Boolean.TRUE.equals(call(method("nativeHasMappedToplevels")));
     }
 
     public long[] nativeHostIds() {

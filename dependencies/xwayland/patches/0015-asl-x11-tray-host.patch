@@ -1,0 +1,42 @@
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1454,6 +1454,18 @@
+     }
+ }
+ 
++static Bool
++asl_is_tray_host(WindowPtr window)
++{
++    if (!window->overrideRedirect)
++        return FALSE;
++    Atom atom = MakeAtom("_ASL_X11_TRAY_HOST", strlen("_ASL_X11_TRAY_HOST"), FALSE);
++    PropertyPtr property = NULL;
++    return atom != None &&
++        dixLookupProperty(&property, window, atom, serverClient,
++                          DixReadAccess) == Success && property;
++}
++
+ static struct xwl_window *
+ ensure_surface_for_window(WindowPtr window)
+ {
+@@ -1469,7 +1481,7 @@
+     xwl_screen = xwl_screen_get(screen);
+ 
+     if (xwl_screen->rootless) {
+-        if (window->redirectDraw != RedirectDrawManual)
++        if (asl_is_tray_host(window) || window->redirectDraw != RedirectDrawManual)
+             return NULL;
+     }
+     else {
+@@ -1574,6 +1586,11 @@
+         return FALSE;
+ 
+     if (xwl_screen->rootless) {
++        /* A mapped tray host needs a pixmap, but has no Wayland surface or
++         * compositor damage callback. Its own XDamage client tracks the icon. */
++        if (asl_is_tray_host(window))
++            return TRUE;
++
+         /* We do not want the COW to be mapped when rootless in Xwayland */
+         if (window == comp_screen->pOverlayWin) {
+             window->mapped = FALSE;

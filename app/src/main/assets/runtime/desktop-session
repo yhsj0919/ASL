@@ -1,0 +1,211 @@
+#!/bin/bash
+set -eu
+
+# Run Plasma on a nested Wayland output provided by the ASL compositor.
+if [ -x /usr/bin/kwin_wayland ] && [ -x /usr/bin/startplasma-wayland ]; then
+    (
+    unset WAYLAND_SOCKET DISPLAY XAUTHORITY GDK_BACKEND QT_QPA_PLATFORM
+    unset ASL_XWAYLAND_ROOTLESS_XDG ASL_XWAYLAND_KEEP_HOST_SIZE ASL_XWAYLAND_LINEAR_DRI3 ASL_XWAYLAND_CHILD_FLIP
+    export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
+    export QT_QPA_PLATFORM=wayland
+    export XDG_DATA_DIRS="/opt/asl-desktop/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    export KWIN_COMPOSE=O2 KWIN_RENDER_NODES=/dev/mali0 QT_QUICK_BACKEND=software
+    # KWin has a Mali GBM backend but cannot advertise a DRM render node here.
+    if [ "${ASL_SELECTED_GPU_BACKEND:-}" = malibridge ] && [ -r /dev/mali0 ] && [ -w /dev/mali0 ]; then
+        export ASL_XWAYLAND_MALI_GBM=1
+    fi
+    export __EGL_VENDOR_LIBRARY_FILENAMES="$DDNATV_ROOT/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+    if [ -x /usr/lib/android-sdk/platform-tools/adb ]; then
+        export ANDROID_HOME="${ANDROID_HOME:-/usr/lib/android-sdk}"
+        export PATH="$ANDROID_HOME/platform-tools:$PATH"
+        adb_libraries="$DDNATV_ROOT/usr/lib/aarch64-linux-gnu/android"
+        export LD_LIBRARY_PATH="$adb_libraries${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export DDNATV_LIBRARY_PATH="$adb_libraries${DDNATV_LIBRARY_PATH:+:$DDNATV_LIBRARY_PATH}"
+    fi
+    proxy_lib="$DDNATV_ROOT/usr/lib/aarch64-linux-gnu/libproxy"
+    export LD_LIBRARY_PATH="$proxy_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export DDNATV_LIBRARY_PATH="$proxy_lib${DDNATV_LIBRARY_PATH:+:$DDNATV_LIBRARY_PATH}"
+    export DROIDDECK_NESTED_SCALE="$(awk -v dpi="${ASL_X11_DPI:-96}" 'BEGIN { printf "%.4f", dpi / 96 }')"
+    # Plasma starts KWin itself. Set the nested output scale in KWin's output configuration.
+    python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+path = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "kwinoutputconfig.json"
+scale = float(os.environ["DROIDDECK_NESTED_SCALE"])
+if path.exists():
+    config = json.loads(path.read_text())
+else:
+    config = [
+        {"name": "outputs", "data": [{"connectorName": "WL-0", "scale": scale}]},
+        {"name": "setups", "data": [{"lidClosed": False, "outputs": [
+            {"outputIndex": 0, "enabled": True, "position": {"x": 0, "y": 0}, "priority": 0}
+        ]}]},
+    ]
+for group in config:
+    if group["name"] == "outputs":
+        for output in group["data"]:
+            if output.get("connectorName") == "WL-0":
+                output["scale"] = scale
+path.parent.mkdir(parents=True, exist_ok=True)
+pending = path.with_suffix(".asl-new")
+pending.write_text(json.dumps(config, indent=4) + "\n")
+pending.replace(path)
+
+# GIO-created launchers can become KDE's default application without an Icon.
+# Match the executable and name before borrowing a packaged entry's icon.
+import shlex
+import shutil
+from configparser import ConfigParser, Error
+
+data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+data_dirs = [Path(p) for p in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":") if p]
+def desktop_entry(path):
+    parser = ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read(path, encoding="utf-8")
+        return parser["Desktop Entry"]
+    except (KeyError, Error):
+        return {}
+
+def launcher_identity(entry):
+    try:
+        command = shlex.split(entry.get("Exec", ""))
+    except ValueError:
+        return None
+    executable = shutil.which(command[0]) if command else None
+    if not executable:
+        return None
+    path = Path(executable).resolve()
+    return entry.get("Name"), path.with_name(path.name.removesuffix("-bin"))
+
+missing_icons = {}
+for alias in (data_home / "applications").glob("userapp-*.desktop"):
+    entry = desktop_entry(alias)
+    if entry.get("Icon"):
+        continue
+    identity = launcher_identity(entry)
+    if identity:
+        missing_icons.setdefault(identity, []).append(alias)
+if missing_icons:
+    for directory in data_dirs:
+        for packaged in (directory / "applications").glob("*.desktop"):
+            entry = desktop_entry(packaged)
+            icon = entry.get("Icon")
+            if not icon:
+                continue
+            for alias in missing_icons.pop(launcher_identity(entry), []):
+                original = alias.read_text(encoding="utf-8")
+                updated = original.replace("[Desktop Entry]\n", "[Desktop Entry]\nIcon=" + icon + "\n", 1)
+                if updated != original:
+                    pending = alias.with_suffix(".asl-new")
+                    pending.write_text(updated, encoding="utf-8")
+                    pending.replace(alias)
+
+PY
+    # Android owns device locking for the nested desktop.
+    kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false
+    kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false
+    if [ -n "${ASL_MESA_LIBRARIES:-}" ] && [ -n "${ASL_EGL_VENDOR:-}" ]; then
+        export GBM_BACKENDS_PATH="$ASL_MESA_LIBRARIES" GBM_BACKEND=dri
+        export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES:$LD_LIBRARY_PATH"
+        export DDNATV_LIBRARY_PATH="$ASL_MESA_LIBRARIES:$DDNATV_LIBRARY_PATH"
+        export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_EGL_VENDOR"
+    fi
+    exec dbus-run-session -- /bin/bash -c '
+        (
+            IFS=: read -ra locations <<< "${XDG_DATA_HOME:-$HOME/.local/share}:$XDG_DATA_DIRS"
+            for location in "${locations[@]}"; do
+                [ ! -f "$location/applications/org.kde.discover.desktop" ] || exit 0
+            done
+            # Wait for the default panel to be loaded, including on the first desktop launch.
+            for ((attempt=0; attempt<30; attempt++)); do
+                result=$(qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "
+                    for (var panel of panels()) {
+                        for (var widget of panel.widgets()) {
+                            if (widget.type !== \"org.kde.plasma.icontasks\" &&
+                                widget.type !== \"org.kde.plasma.taskmanager\") continue;
+                            widget.currentConfigGroup = [\"General\"];
+                            var defaults = \"applications:systemsettings.desktop,applications:org.kde.discover.desktop,preferred://filemanager,preferred://browser\";
+                            var launchers = widget.readConfig(\"launchers\", defaults);
+                            if (String(launchers) === defaults)
+                                widget.writeConfig(\"launchers\", defaults.replace(\"applications:org.kde.discover.desktop,\", \"\"));
+                            print(\"ready\");
+                        }
+                    }
+                " 2>/dev/null) || true
+                [[ "$result" == *ready* ]] && break
+                sleep 0.5
+            done
+        ) &
+        exec /usr/bin/startplasma-wayland
+    '
+    ) && exit 0
+fi
+
+
+unset WAYLAND_SOCKET
+export WAYLAND_DISPLAY=asl-desktop-x11-only
+export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=XFCE GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb
+
+# Scale GTK widgets and compensate font scaling so Xft DPI is applied once.
+dpi=${ASL_X11_DPI:-96}
+gtk_scale=$((dpi / 96))
+if [ "$gtk_scale" -lt 1 ]; then gtk_scale=1; fi
+export GDK_SCALE="$gtk_scale"
+export GDK_DPI_SCALE="$(awk -v scale="$gtk_scale" 'BEGIN { printf "%.6f", 1 / scale }')"
+
+if [ ! -e /usr/share/xfce4/backdrops/xubuntu-wallpaper.png ]; then
+    mkdir -p /usr/share/xfce4/backdrops
+    ln -s /usr/share/backgrounds/xfce/xfce-blue.jpg /usr/share/xfce4/backdrops/xubuntu-wallpaper.png
+fi
+
+# XFCE panel sizes are pixels and do not follow Xft.dpi automatically.
+(
+    for ((attempt=0; attempt<100; attempt++)); do
+        if xfconf-query -c xfce4-panel -p /panels/panel-1/size >/dev/null 2>&1; then
+            xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false 2>/dev/null || true
+            dpi=${ASL_X11_DPI:-96}
+            xfconf-query -c xsettings -p /Xft/DPI -n -t int -s "$dpi" 2>/dev/null || true
+            config="${XDG_CONFIG_HOME:-$HOME/.config}/asl/xfce-panel-dpi"
+            read -r previous previous_scale < "$config" || true
+            previous=${previous:-96}
+            previous_scale=${previous_scale:-1}
+            for spec in 'panel-1 26 16' 'panel-2 48 0'; do
+                read -r panel size icon <<< "$spec"
+                current=$(xfconf-query -c xfce4-panel -p "/panels/$panel/size")
+                old=$(( (size * previous + 48 * previous_scale) / (96 * previous_scale) ))
+                if [ "$current" -eq "$old" ]; then
+                    xfconf-query -c xfce4-panel -p "/panels/$panel/size" -s $(( (size * dpi + 48 * gtk_scale) / (96 * gtk_scale) ))
+                    if [ "$icon" -gt 0 ]; then
+                        xfconf-query -c xfce4-panel -p "/panels/$panel/icon-size" -s $(( (icon * dpi + 48 * gtk_scale) / (96 * gtk_scale) ))
+                    fi
+                fi
+            done
+            mkdir -p "${config%/*}"
+            printf '%s %s\n' "$dpi" "$gtk_scale" > "$config"
+            desktop_icon=$(xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size 2>/dev/null || true)
+            old_icon=$(( (48 * previous + 48 * previous_scale) / (96 * previous_scale) ))
+            if [ -z "$desktop_icon" ] || [ "$desktop_icon" -eq "$old_icon" ]; then
+                xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size -n -t int -s $(( (48 * dpi + 48 * gtk_scale) / (96 * gtk_scale) )) 2>/dev/null || true
+            fi
+            theme=$(xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null || true)
+            if [ -z "$theme" ]; then xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s Yaru 2>/dev/null || true; fi
+            for ((desktop_attempt=0; desktop_attempt<100; desktop_attempt++)); do
+                images=$(xfconf-query -c xfce4-desktop -p /backdrop -l 2>/dev/null | grep "/last-image$" || true)
+                if [ -n "$images" ]; then
+                    while IFS= read -r property; do
+                        image=$(xfconf-query -c xfce4-desktop -p "$property" 2>/dev/null || true)
+                        if [ ! -f "$image" ]; then xfconf-query -c xfce4-desktop -p "$property" -s /usr/share/backgrounds/xfce/xfce-blue.jpg; fi
+                    done <<< "$images"
+                    break
+                fi
+                sleep 0.1
+            done
+            break
+        fi
+        sleep 0.1
+    done
+) &
+exec /usr/bin/xfce4-session

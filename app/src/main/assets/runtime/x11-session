@@ -8,7 +8,7 @@ redirect=
 child=
 ibus=
 relauncher=
-application_tmp=
+tray=
 cleanup() {
     for pid in "$child" "$relauncher"; do
         [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
@@ -21,13 +21,13 @@ cleanup() {
         fi
         wait "$ibus" || true
     fi
-    for pid in "$redirect" "$xserver"; do
+    for pid in "$tray" "$redirect" "$xserver"; do
         [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
     done
     wait || true
-    rm -f "$state/auth" "$state/display" "$state/redirect" "$state/ibus-ready" "$state/ibus-ready.tmp" "$state/ibus-pid"
+    rm -f "$state/auth" "$state/display" "$state/redirect" "$state/ibus-ready" "$state/ibus-ready.tmp" "$state/ibus-pid" "$state/tray-ready"
+    if [ -n "$tray" ]; then rm -f "$XDG_RUNTIME_DIR/tray-active"; fi
     rm -f "$state/fonts/fonts.dir" "$state/fonts/DejaVuSansMono.ttf"
-    if [ -n "$application_tmp" ]; then rmdir -- "$application_tmp" 2>/dev/null || true; fi
     rmdir "$state/fonts" "$state"
 }
 trap cleanup EXIT
@@ -50,8 +50,12 @@ cookie=$(mcookie)
 if [[ "${ASL_GPU_MODE:-AUTO}" == MALIBRIDGE ]]; then
     export ASL_XWAYLAND_CHILD_FLIP=1
 fi
+xwayland_mode=(-rootless)
+if [ -n "${ASL_DESKTOP_SIZE:-}" ]; then
+    xwayland_mode=(-geometry "$ASL_DESKTOP_SIZE")
+fi
 ASL_XWAYLAND_LINEAR_DRI3=1 ASL_XWAYLAND_ROOTLESS_XDG=1 ASL_XWAYLAND_KEEP_HOST_SIZE=1 \
-    "$component/Xwayland" "$DISPLAY" -rootless -shm -extension MIT-SHM -noreset -nolisten tcp -dpi "${ASL_X11_DPI:?}" \
+    "$component/Xwayland" "$DISPLAY" "${xwayland_mode[@]}" -shm -extension MIT-SHM -noreset -nolisten tcp -dpi "${ASL_X11_DPI:?}" \
     -auth "$XAUTHORITY" -displayfd 3 3>"$state/display" &
 xserver=$!
 for ((i=0; i<100; i++)); do
@@ -60,14 +64,16 @@ for ((i=0; i<100; i++)); do
     sleep 0.05
 done
 [ -s "$state/display" ] || { echo "Xwayland did not become ready" >&2; exit 69; }
-"$component/redirect" >"$state/redirect" &
-redirect=$!
-for ((i=0; i<100; i++)); do
-    grep -q '^ASL_REDIRECT_READY$' "$state/redirect" && break
-    kill -0 "$redirect" 2>/dev/null || exit 69
-    sleep 0.05
-done
-grep -q '^ASL_REDIRECT_READY$' "$state/redirect" || { echo "X11 redirect did not become ready" >&2; exit 69; }
+if [ -z "${ASL_DESKTOP_SIZE:-}" ]; then
+    "$component/redirect" >"$state/redirect" &
+    redirect=$!
+    for ((i=0; i<100; i++)); do
+        grep -q '^ASL_REDIRECT_READY$' "$state/redirect" && break
+        kill -0 "$redirect" 2>/dev/null || exit 69
+        sleep 0.05
+    done
+    grep -q '^ASL_REDIRECT_READY$' "$state/redirect" || { echo "X11 redirect did not become ready" >&2; exit 69; }
+fi
 xset +fp "$state/fonts"
 pixels=$(( (12 * ASL_X11_DPI + 36) / 72 ))
 font="-dejavu-sans mono-medium-r-normal--$pixels-*-*-*-m-*-iso10646-1"
@@ -100,12 +106,6 @@ if ! grep -qs '/opt/asl-x11/gtk/window.css' "$gtk_config/gtk.css"; then
       if [ -f "$gtk_config/gtk.css" ]; then cat "$gtk_config/gtk.css"; fi; } >"$gtk_config/gtk.css.asl"
     mv -f "$gtk_config/gtk.css.asl" "$gtk_config/gtk.css"
 fi
-if [ "${ASL_WAIT_CAMERA:-}" = 1 ]; then
-    for ((i=0; i<40; i++)); do
-        pw-cli ls Node 2>/dev/null | grep -q 'node.name = "asl_camera"' && break
-        sleep .1
-    done
-fi
 if [ -x /usr/bin/ibus-daemon ] && [ -n "${ASL_IBUS_SOCKET:-}" ]; then
     dbus-run-session -- /usr/bin/python3 "$XDG_RUNTIME_DIR/x11-ibus.py" "$state/ibus-ready" "$state/ibus-pid" &
     ibus=$!
@@ -116,6 +116,7 @@ if [ -x /usr/bin/ibus-daemon ] && [ -n "${ASL_IBUS_SOCKET:-}" ]; then
     done
     if [ -s "$state/ibus-ready" ]; then
         export IBUS_ADDRESS="$(head -n1 "$state/ibus-ready")"
+        export GTK_IM_MODULE="${GTK_IM_MODULE:-ibus}"
         accessibility_bus="$(sed -n '2p' "$state/ibus-ready")"
         if [ -n "$accessibility_bus" ]; then
             export AT_SPI_BUS_ADDRESS="$accessibility_bus" GTK_A11Y=atspi GNOME_ACCESSIBILITY=1
@@ -134,6 +135,8 @@ backend=software
 gpu_mode="${ASL_GPU_MODE:-AUTO}"
 case "$gpu_mode" in
     AUTO)
+        # Use the Android Vulkan driver for the nested KDE compositor on Mali.
+        # Manet can report gigabyte-sized requirements for ordinary desktop textures.
         # The Android VA display carrier needs Manet; ordinary sessions prefer Venus.
         if [[ -n "${ASL_VA_LIBRARIES:-}" ]]; then
             candidates=(manet venus)
@@ -146,6 +149,9 @@ case "$gpu_mode" in
     MALIBRIDGE) candidates=(malibridge) ;;
     *) candidates=() ;;
 esac
+if [[ "${ASL_GPU_MODE:-AUTO}" == AUTO && -n "${ASL_DESKTOP_SIZE:-}" && -n "${ASL_MALIBRIDGE_ICD:-}" ]]; then
+    candidates=(malibridge "${candidates[@]}")
+fi
 for candidate in "${candidates[@]}"; do
     case "$candidate" in
         manet) icd="${ASL_MANET_ICD:-}"; vn_debug="" ;;
@@ -213,10 +219,38 @@ application_preload="$LD_PRELOAD:$ASL_GETTEXT_LIBRARY:/opt/asl-x11/libasl-sysv-s
 if [[ -r "$freetype" ]]; then
     application_preload="$application_preload:$freetype"
 fi
-# Keep temporary application IPC names separate across independent sessions.
-# A short guest path leaves room for the host prefix in sockaddr_un.
-application_tmp=$(mktemp -d /tmp/asl.XXXXXX)
-export TMPDIR="$application_tmp"
+# Concurrent windows share single-instance helpers. After the last session
+# exits, use a fresh namespace instead of reusing crashed helpers' sockets.
+if [[ "${TMPDIR:-/tmp}" == /tmp ]]; then
+    ipc=/run/asl-gui-ipc
+    mkdir -p -m 700 -- "$ipc"
+    exec 8>"$ipc/guard" 9>"$ipc/active"
+    flock -x 8
+    if flock -xn 9; then
+        if [[ -s "$ipc/directory" ]]; then
+            IFS= read -r previous < "$ipc/directory"
+            if [[ "$previous" == /tmp/asl-gui.* ]]; then rmdir -- "$previous" 2>/dev/null || true; fi
+        fi
+        TMPDIR=$(mktemp -d /tmp/asl-gui.XXXXXX)
+        printf '%s\n' "$TMPDIR" > "$ipc/directory"
+    else
+        IFS= read -r TMPDIR < "$ipc/directory"
+    fi
+    flock -s 9
+    exec 8>&-
+    export TMPDIR
+fi
+if [ -n "${ASL_DESKTOP_ID:-}" ]; then
+    rm -f "$XDG_RUNTIME_DIR/tray-active" "$XDG_RUNTIME_DIR/tray-sni-active" \
+        "$XDG_RUNTIME_DIR/tray-panel-visible" "$XDG_RUNTIME_DIR/open-tray"
+    /usr/bin/python3 "$component/x11-tray.py" "$state/tray-ready" </dev/null &
+    tray=$!
+    for ((i=0; i<20; i++)); do
+        [ -f "$state/tray-ready" ] && break
+        kill -0 "$tray" 2>/dev/null || break
+        sleep .025
+    done
+fi
 exec 3<&0
 (
     while IFS= read -r -d '' count; do
@@ -227,10 +261,10 @@ exec 3<&0
         done
         env LD_PRELOAD="$application_preload" "${args[@]}" </dev/null &
     done
-) <&3 &
+) <&3 9>&- &
 relauncher=$!
 exec 3<&-
-LD_PRELOAD="$application_preload" "$@" &
+LD_PRELOAD="$application_preload" "$@" 9>&- &
 child=$!
 status=0
 wait "$child" || status=$?

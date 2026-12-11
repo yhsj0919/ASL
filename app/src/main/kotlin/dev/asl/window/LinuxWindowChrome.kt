@@ -25,7 +25,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.runtime.Composable
 
 @Composable
-internal fun LinuxWindowCloseDialog(title: String, dismiss: () -> Unit, background: () -> Unit, close: () -> Unit) {
+internal fun LinuxWindowCloseDialog(title: String, dismiss: () -> Unit, background: () -> Unit, desktop: Boolean = false, close: () -> Unit) {
     Dialog(onDismissRequest = { dismiss() }) {
         val focus = remember { FocusRequester() }
         val colors = MiuixTheme.colorScheme
@@ -41,8 +41,8 @@ internal fun LinuxWindowCloseDialog(title: String, dismiss: () -> Unit, backgrou
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("关闭 $title？", style = MiuixTheme.textStyles.title3, color = colors.onSurface)
-            Text("回到后台会保留当前窗口和应用状态。", color = colors.onSurface)
+            Text(if (desktop) "结束 Linux 桌面会话？" else "关闭 $title？", style = MiuixTheme.textStyles.title3, color = colors.onSurface)
+            Text(if (desktop) "退出会结束桌面内的任务。返回后台可继续运行。" else "回到后台会保留当前窗口和应用状态。", color = colors.onSurface)
             Spacer(Modifier.height(2.dp))
             Box(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp)
@@ -57,7 +57,7 @@ internal fun LinuxWindowCloseDialog(title: String, dismiss: () -> Unit, backgrou
             Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = {
                 dismiss()
                 close()
-            }) { Text("关闭应用") }
+            }) { Text(if (desktop) "结束桌面会话" else "关闭应用") }
         }
     }
 }

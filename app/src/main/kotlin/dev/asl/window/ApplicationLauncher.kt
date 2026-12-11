@@ -16,6 +16,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import dev.asl.runtime.LinuxApplication
+import dev.asl.runtime.DesktopLaunchSettings
 import dev.asl.runtime.UbuntuRuntime
 import dev.asl.runtime.splitLaunchArguments
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,7 @@ internal object ApplicationLauncher {
         launchPreferences(context).edit().apply {
             if (value.isBlank()) remove(applicationId) else putString(applicationId, value)
         }.apply()
+        DesktopLaunchSettings.settingsChanged(context)
     }
 
     private const val noSandboxArgument = "--no-sandbox"
@@ -53,13 +55,107 @@ internal object ApplicationLauncher {
     fun saveSandboxCompatibility(context: Context, applicationId: String, enabled: Boolean) {
         context.getSharedPreferences("application-sandbox-compatibility", Context.MODE_PRIVATE)
             .edit().putBoolean(applicationId, enabled).apply()
+        DesktopLaunchSettings.settingsChanged(context)
+    }
+
+    private fun javaAccessibilityPreferences(context: Context) =
+        context.getSharedPreferences("application-java-accessibility", Context.MODE_PRIVATE)
+
+    fun usesJavaAccessibility(context: Context, applicationId: String): Boolean =
+        javaAccessibilityPreferences(context).getBoolean(applicationId, false)
+
+    fun saveJavaAccessibility(context: Context, applicationId: String, enabled: Boolean) {
+        javaAccessibilityPreferences(context).edit().putBoolean(applicationId, enabled).apply()
+        DesktopLaunchSettings.settingsChanged(context)
+    }
+
+    private data class RunningApplicationTask(
+        val applicationId: String,
+        val task: ActivityManager.AppTask,
+        val taskId: Int,
+        val uri: Uri,
+    )
+
+    private fun runningApplicationTasks(context: Context) =
+        context.getSystemService(ActivityManager::class.java).appTasks.mapNotNull { task ->
+            val info = task.taskInfo ?: return@mapNotNull null
+            val target = info.baseIntent?.data
+            val id = target?.takeIf { it.scheme == "asl" && it.authority == "application" }
+                ?.pathSegments?.singleOrNull()
+            if (id == null || !info.isRunning) null else RunningApplicationTask(id, task, info.taskId, target)
+        }
+
+    data class ApplicationWindowState(val running: Boolean = false, val tray: Boolean = false)
+
+    fun runningApplications(context: Context, runtime: UbuntuRuntime): Map<String, ApplicationWindowState> =
+        runningApplicationTasks(context).groupBy({ it.applicationId }, { it.taskId }).mapValues { (_, tasks) ->
+            ApplicationWindowState(running = true, tray = tasks.any { runtime.hasSessionTray(100 + it) })
+        }
+
+    fun openTray(context: Context, runtime: UbuntuRuntime, applicationId: String, menu: Boolean = false) =
+        openExisting(context, applicationId, if (menu) "openTrayMenu" else "openTray") {
+            runtime.hasSessionTray(100 + it)
+        }
+
+    fun focusExistingWindow(context: Context, id: String): Boolean {
+        val running = runningApplicationTasks(context).firstOrNull { it.applicationId == id } ?: return false
+        running.task.moveToFront()
+        return true
+    }
+
+    fun confirmLaunchWithDesktop(context: ComponentActivity, id: String, title: String, launch: () -> Unit): Boolean {
+        val desktop = context.getSystemService(ActivityManager::class.java).appTasks.firstOrNull {
+            val info = it.taskInfo
+            info?.isRunning == true && info.baseIntent.data == Uri.parse("asl://desktop/session")
+        } ?: return false
+        val runtime = UbuntuRuntime(context)
+        val display = 100 + desktop.taskInfo.taskId
+        val launches = java.io.File(runtime.x11RuntimeDirectory(display), "desktop-apps")
+        val matches = launches.listFiles()?.any { marker ->
+            val pid = marker.name.toIntOrNull() ?: return@any false
+            try {
+                marker.readText() == id &&
+                    java.io.File("/proc/$pid/environ").readText().split('\u0000')
+                        .contains("ASL_DESKTOP_LAUNCH_ID=$id")
+            } catch (_: java.io.IOException) {
+                false
+            }
+        } == true
+        if (matches) {
+            desktop.moveToFront()
+            context.finishAndRemoveTask()
+            return true
+        }
+        android.app.AlertDialog.Builder(context)
+            .setTitle(title)
+            .setMessage("Linux 桌面仍在运行。如果应用已在桌面打开，可切回桌面继续使用。")
+            .setNegativeButton("切回桌面") { _, _ ->
+                desktop.moveToFront()
+                context.finishAndRemoveTask()
+            }
+            .setOnCancelListener { context.finishAndRemoveTask() }
+            .setPositiveButton("继续打开") { _, _ -> launch() }
+            .show()
+        return true
+    }
+
+    fun requestWindowClose(context: Context, applicationId: String) =
+        openExisting(context, applicationId, "showCloseConfirmation") { true }
+
+    private fun openExisting(context: Context, applicationId: String, action: String, matches: (Int) -> Boolean) {
+        val target = runningApplicationTasks(context)
+            .firstOrNull { it.applicationId == applicationId && matches(it.taskId) } ?: return
+        target.task.startActivity(context, windowIntent(context, applicationId)
+            .setData(target.uri)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(action, true), null)
     }
 
     fun open(context: Context, application: LinuxApplication, file: String? = null, newWindow: Boolean = false) {
         val tasks = context.getSystemService(ActivityManager::class.java).appTasks
         val target = applicationTaskUri(application.id)
         val existing = tasks.firstOrNull {
-            val key = it.taskInfo.baseIntent.data
+            val key = it.taskInfo?.baseIntent?.data
             key == target
         }
         val newCommand = application.newWindowCommand.takeIf { newWindow }
@@ -69,7 +165,7 @@ internal object ApplicationLauncher {
             .putExtra("title", application.name)
             .putExtra("taskIconPath", application.icon?.path)
         if (existing != null && newCommand == null) {
-            launch.data = existing.taskInfo.baseIntent.data
+            launch.data = target
             launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
             if (file != null) launch.putStringArrayListExtra("relaunch", ArrayList(launchCommand))
             existing.startActivity(context, launch, null)
@@ -109,15 +205,22 @@ internal object ApplicationLauncher {
         application: LinuxApplication,
         command: List<String> = application.command,
         file: String? = null,
+        arguments: List<String> = splitLaunchArguments(launchArguments(context, application.id)).orEmpty(),
     ): List<String> {
-        val arguments = splitLaunchArguments(launchArguments(context, application.id)).orEmpty()
         val separator = command.indexOf("--").takeIf { it >= 0 } ?: command.size
         val launch = command.take(separator) + arguments + command.drop(separator) + listOfNotNull(file)
-        val compatibility = sandboxPreference(context, application.id) ?: return launch
-        val optionEnd = launch.indexOf("--").takeIf { it >= 0 } ?: launch.size - if (file == null) 0 else 1
-        val options = launch.subList(1, optionEnd).filterNot { it == noSandboxArgument }
-        return launch.take(1) + listOfNotNull(noSandboxArgument.takeIf { compatibility }) +
-            options + launch.drop(optionEnd)
+        val compatibility = sandboxPreference(context, application.id)
+        val configured = if (compatibility == null) launch else {
+            val optionEnd = launch.indexOf("--").takeIf { it >= 0 } ?: launch.size - if (file == null) 0 else 1
+            val options = launch.subList(1, optionEnd).filterNot { it == noSandboxArgument }
+            launch.take(1) + listOfNotNull(noSandboxArgument.takeIf { compatibility }) +
+                options + launch.drop(optionEnd)
+        }
+        if (!usesJavaAccessibility(context, application.id)) return configured
+
+        // Scope the JVM option to the selected application's process tree.
+        val javaOptions = """export JAVA_TOOL_OPTIONS="${'$'}{JAVA_TOOL_OPTIONS:+${'$'}JAVA_TOOL_OPTIONS }-Djavax.accessibility.assistive_technologies=org.GNOME.Accessibility.AtkWrapper"; exec "${'$'}@" """
+        return listOf("/bin/sh", "-c", javaOptions, "asl-java-accessibility") + configured
     }
 
     fun updatePinnedApplicationTargets(context: Context) {

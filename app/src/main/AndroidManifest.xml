@@ -2,6 +2,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -16,9 +19,22 @@
         <provider android:name=".audio.AudioOutputProvider" android:authorities="${applicationId}.audio" android:exported="false" />
         <provider android:name=".clipboard.ClipboardSettingsProvider" android:authorities="${applicationId}.clipboard" android:exported="false" />
         <activity android:name=".window.X11WindowActivity" android:process=":x11" android:taskAffinity="dev.asl.x11" android:documentLaunchMode="intoExisting" android:exported="false" android:resizeableActivity="true" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode" />
+        <service android:name=".window.DesktopSessionService" android:process=":x11"
+            android:exported="false" android:stopWithTask="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the local Linux desktop and its active applications running in the background" />
+        </service>
+        <activity android:name=".window.DesktopSessionActivity" android:process=":x11"
+            android:taskAffinity="dev.asl.desktop" android:documentLaunchMode="intoExisting"
+            android:excludeFromRecents="true" android:exported="false" android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode" />
         <activity android:name=".window.WaylandToplevelActivity" android:process=":x11"
             android:taskAffinity="dev.asl.x11" android:documentLaunchMode="intoExisting"
             android:exported="false" android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode" />
+        <activity android:name=".window.WaylandDialogActivity" android:process=":x11"
+            android:exported="false" android:resizeableActivity="true"
+            android:theme="@style/AslLinuxDialog"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode" />
         <activity android:name=".window.TerminalShortcutActivity" android:exported="false"
             android:taskAffinity="dev.asl.terminal"

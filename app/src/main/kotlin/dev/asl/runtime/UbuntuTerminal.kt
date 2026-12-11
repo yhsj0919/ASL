@@ -68,7 +68,11 @@ class UbuntuTerminal(private val context: Context, shell: UbuntuRuntime.Shell, c
     override fun shouldUseCtrlSpaceWorkaround() = false
     override fun isTerminalViewSelected() = true
     override fun copyModeChanged(copyMode: Boolean) = Unit
-    override fun onKeyDown(keyCode: Int, event: KeyEvent, session: TerminalSession) = false
+    override fun onKeyDown(keyCode: Int, event: KeyEvent, session: TerminalSession): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_PASTE) return false
+        if (event.repeatCount == 0) onPasteTextFromClipboard(session)
+        return true
+    }
     override fun onKeyUp(keyCode: Int, event: KeyEvent) = false
     override fun onLongPress(event: MotionEvent) = false
     override fun readControlKey() = false

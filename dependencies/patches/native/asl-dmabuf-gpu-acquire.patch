@@ -1,0 +1,205 @@
+diff --git a/app/src/main/cpp/waylandcomp/src/compositor.c b/app/src/main/cpp/waylandcomp/src/compositor.c
+index 04a4811..0f165cf 100644
+--- a/app/src/main/cpp/waylandcomp/src/compositor.c
++++ b/app/src/main/cpp/waylandcomp/src/compositor.c
+@@ -4,6 +4,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
++#include <sys/ioctl.h>
++#include <linux/dma-buf.h>
++#include <linux/sync_file.h>
+ #include <unistd.h>
+ #include <stdint.h>
+ #include <stdatomic.h>
+@@ -3362,6 +3365,43 @@ static void present_hosts(void) {
+     pthread_mutex_unlock(&g_hosts_lock);
+ }
+ 
++extern int vkp_render_with_source_fence(int w, int h, const struct vkp_draw *draws, int n, int fd);
++
++static int render_swapchain_scene(int w, int h, const struct draw_list *dl) {
++    int wait_fd = -1;
++    for (int i = 0; i < dl->n; i++) {
++        struct surface *source = surface_for_image(dl->d[i].img);
++        if (!source || !source->dmabuf_buf) continue;
++        struct dmabuf_buffer *buffer = source->dmabuf_buf;
++        for (int plane = 0; plane < buffer->n_planes; plane++) {
++            struct dma_buf_export_sync_file acquire = {.flags = DMA_BUF_SYNC_READ, .fd = -1};
++            if (ioctl(buffer->fd[plane], DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &acquire) != 0) {
++                if (errno == ENOTTY || errno == EINVAL || errno == ENOSYS) continue;
++                if (wait_fd >= 0) close(wait_fd);
++                return -1;
++            }
++            if (acquire.fd < 0) continue;
++            struct pollfd status = {.fd = acquire.fd, .events = POLLIN};
++            if (poll(&status, 1, 0) > 0 && status.revents == POLLIN) {
++                close(acquire.fd);
++                continue;
++            }
++            if (wait_fd < 0) {
++                wait_fd = acquire.fd;
++                continue;
++            }
++            struct sync_merge_data merge = {.name = "asl-source-acquire", .fd2 = acquire.fd, .fence = -1};
++            const int result = ioctl(wait_fd, SYNC_IOC_MERGE, &merge);
++            close(wait_fd);
++            close(acquire.fd);
++            if (result != 0 || merge.fence < 0) return -1;
++            wait_fd = merge.fence;
++        }
++    }
++    return wait_fd < 0 ? vkp_render(w, h, dl->d, dl->n)
++                       : vkp_render_with_source_fence(w, h, dl->d, dl->n, wait_fd);
++}
++
+ static void render_scene(void) {
+     /* Keep the last presented frame and input map while resize is in flight.
+      * Bound the wait for clients that cannot match the configured size. */
+@@ -3507,7 +3547,7 @@ static void render_scene(void) {
+     }
+     if (hdr_route == 0 && vkp_quest_layer_presentation() && !framegen && !cardboard && !cursor_on &&
+         !ahb_only) {
+-        rendered = vkp_render(w, h, dl.d, dl.n) == 0;
++        rendered = render_swapchain_scene(w, h, &dl) == 0;
+     } else if (hdr_route == 0 || hdr_route == 3) {
+     const int pass_on = fx_on || framegen;
+     tell_overlay_planes();
+@@ -3588,7 +3628,7 @@ static void render_scene(void) {
+             if (ov <= 0) sc_layer_hide_overlay();
+             if (ov < 0) {
+                 sc_layer_hide();
+-                rendered = vkp_render(w, h, dl.d, dl.n) == 0;
++                rendered = render_swapchain_scene(w, h, &dl) == 0;
+                 copy = 1;
+                 hdr_copy = "the overlay layer refused the window above it";
+             } else {
+@@ -3597,13 +3637,13 @@ static void render_scene(void) {
+             }
+         } else {
+             sc_layer_hide();
+-            rendered = vkp_render(w, h, dl.d, dl.n) == 0;
++            rendered = render_swapchain_scene(w, h, &dl) == 0;
+             copy = 1;
+             hdr_copy = "its display layer was unavailable this frame";
+         }
+     } else {
+         sc_layer_hide();
+-        rendered = vkp_render(w, h, dl.d, dl.n) == 0;
++        rendered = render_swapchain_scene(w, h, &dl) == 0;
+         copy = 1;
+         hdr_copy = ov_blocks ? "a window is above it and this display cannot compose a second layer in hardware"
+                  : fx_blocks ? "a window is above it and screen effects need the whole scene"
+diff --git a/app/src/main/cpp/waylandcomp/src/vk_present.c b/app/src/main/cpp/waylandcomp/src/vk_present.c
+index 33bc6ef..cf53952 100644
+--- a/app/src/main/cpp/waylandcomp/src/vk_present.c
++++ b/app/src/main/cpp/waylandcomp/src/vk_present.c
+@@ -2146,6 +2146,34 @@ static int take_wait_fd(int fd) {
+     return r == 0 ? -1 : 0;
+ }
+ 
++static int take_source_wait_fd(int fd) {
++    if (fd < 0) return 0;
++    struct pollfd ready = {.fd = fd, .events = POLLIN};
++    if (poll(&ready, 1, 0) > 0 && ready.revents == POLLIN) {
++        close(fd);
++        return 0;
++    }
++    if (vkp_can_wait_sync_fd()) {
++        VkImportSemaphoreFdInfoKHR ii = {.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
++                                         .semaphore = g_wait_sem, .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
++                                         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, .fd = fd};
++        if (g_import_sem_fd(g_dev, &ii) == VK_SUCCESS) {
++            
++            return 1;
++        }
++        static int said;
++        if (!said) {
++            said = 1;
++            droiddeck_log("perf", "source buffers: importing an acquire fence failed; waiting on the CPU");
++        }
++    }
++    struct pollfd p = {.fd = fd, .events = POLLIN};
++    int r;
++    do { r = poll(&p, 1, 100); } while (r < 0 && errno == EINTR);
++    close(fd);
++    return r > 0 && p.revents == POLLIN ? 0 : -1;
++}
++
+ static void send_hdr_metadata(const struct droiddeck_color *c) {
+     static int said_none, said_nodesc;
+     if (!c) return;
+@@ -2181,7 +2209,7 @@ static void send_hdr_metadata(const struct droiddeck_color *c) {
+ }
+ 
+ static int render_impl(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+-                       const struct vkp_hdr_frame *hf, int *how) {
++                       const struct vkp_hdr_frame *hf, int *how, int *source_fd) {
+     if (how) *how = 0;
+     if (g_dev_state < 0) return -1;
+     vkp_apply_window_request();
+@@ -2401,6 +2429,20 @@ static int render_impl(int scene_w, int scene_h, const struct vkp_draw *draws, i
+     const int presents = 1 + ngen;
+     int fence_submitted = 0, presented_gen = 0;
+     VkResult pr = VK_SUCCESS;
++    int gpu_acquire = 0;
++    if (source_fd && *source_fd >= 0) {
++        gpu_acquire = take_source_wait_fd(*source_fd);
++        *source_fd = -1;
++        if (gpu_acquire < 0) {
++            destroy_swapchain();
++            return -1;
++        }
++        static int logged;
++        if (!logged) {
++            logged = 1;
++            droiddeck_log("dmabuf-acquire", "ordinary composition wait path=%s", gpu_acquire ? "gpu" : "ready or CPU fallback");
++        }
++    }
+     g_vk.ResetFences(g_dev, 1, &g_fence);
+     for (int k = 0; k < presents; k++) {
+         if (k > 0) {
+@@ -2422,9 +2464,12 @@ static int render_impl(int scene_w, int scene_h, const struct vkp_draw *draws, i
+             g_vk.EndCommandBuffer(ck);
+         }
+         const int last = (k + 1 == presents);
+-        VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
+-        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+-                           .pWaitSemaphores = &g_acqs[k], .pWaitDstStageMask = &wait, .commandBufferCount = 1,
++        VkPipelineStageFlags wait[] = {
++            VK_PIPELINE_STAGE_TRANSFER_BIT,
++            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT};
++        VkSemaphore sems[] = {g_acqs[k], g_wait_sem};
++        VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = k == 0 && gpu_acquire ? 2 : 1,
++                           .pWaitSemaphores = sems, .pWaitDstStageMask = wait, .commandBufferCount = 1,
+                            .pCommandBuffers = &g_cmds[k], .signalSemaphoreCount = 1, .pSignalSemaphores = &g_rnds[k]};
+         VkResult qr = g_vk.QueueSubmit(g_queue, 1, &si, last ? g_fence : VK_NULL_HANDLE);
+         if (qr != VK_SUCCESS) {
+@@ -2480,6 +2525,12 @@ static int render_impl(int scene_w, int scene_h, const struct vkp_draw *draws, i
+     return 0;
+ }
+ 
++int vkp_render_with_source_fence(int w, int h, const struct vkp_draw *draws, int n, int fd) {
++    int result = render_impl(w, h, draws, n, NULL, NULL, &fd);
++    if (fd >= 0) close(fd);
++    return result;
++}
++
+ int vkp_render(int scene_w, int scene_h, const struct vkp_draw *draws, int n) {
+     if (vkp_quest_layer_presentation() && !vkp_framegen_active() && !vkp_cardboard_active()) {
+         vkp_apply_window_request();
+@@ -2495,12 +2546,12 @@ int vkp_render(int scene_w, int scene_h, const struct vkp_draw *draws, int n) {
+         }
+         return vkp_base_black(scene_w, scene_h);
+     }
+-    return render_impl(scene_w, scene_h, draws, n, NULL, NULL);
++    return render_impl(scene_w, scene_h, draws, n, NULL, NULL, NULL);
+ }
+ 
+ int vkp_render_hdr(int scene_w, int scene_h, const struct vkp_draw *draws, int n,
+                    const struct vkp_hdr_frame *hf, int *how) {
+-    return render_impl(scene_w, scene_h, draws, n, hf, how);
++    return render_impl(scene_w, scene_h, draws, n, hf, how, NULL);
+ }
+ 
+ 

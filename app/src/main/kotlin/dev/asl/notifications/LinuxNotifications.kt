@@ -27,11 +27,21 @@ internal object LinuxNotifications {
     private const val channel = "linux-events"
     private const val silentChannel = "linux-events-silent"
     private const val tag = "linux-event"
+    private const val trayTag = "linux-tray"
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private var media: LinuxMedia? = null
 
     fun mediaEnabled(context: Context) = settings(context).getBoolean("music", false) &&
         context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+
+    fun trayEnabled(context: Context) = settings(context).getBoolean("tray", false) &&
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED &&
+        context.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+
+    fun setTrayEnabled(context: Context, enabled: Boolean) {
+        settings(context).edit().putBoolean("tray", enabled).apply()
+        start(context)
+    }
 
     fun setMediaEnabled(context: Context, enabled: Boolean) {
         settings(context).edit().putBoolean("music", enabled).apply()
@@ -59,12 +69,14 @@ internal object LinuxNotifications {
             enableVibration(true)
         })
         manager.createNotificationChannel(NotificationChannel(silentChannel, "Linux 静默通知", NotificationManager.IMPORTANCE_LOW))
-        if (!enabled(app)) clear(manager)
+        if (!enabled(app)) clear(manager, tag)
+        if (!trayEnabled(app)) clear(manager, trayTag)
         if (media == null) media = LinuxMedia(app, ::send)
         if (!mediaEnabled(app)) media?.clear()
         if (process?.isAlive == true) {
             send(JSONObject().put("enabled", enabled(app)))
             send(JSONObject().put("mediaEnabled", mediaEnabled(app)))
+            send(JSONObject().put("trayEnabled", trayEnabled(app)))
             return
         }
         val runtime = UbuntuRuntime(app)
@@ -75,6 +87,7 @@ internal object LinuxNotifications {
             output = child.outputStream.bufferedWriter()
             send(JSONObject().put("enabled", enabled(app)))
             send(JSONObject().put("mediaEnabled", mediaEnabled(app)))
+            send(JSONObject().put("trayEnabled", trayEnabled(app)))
             Thread {
                 try {
                     child.inputStream.bufferedReader().useLines { lines ->
@@ -83,7 +96,9 @@ internal object LinuxNotifications {
                             synchronized(this) {
                                 if (process === child && event.has("media")) {
                                     main.post { if (process === child && mediaEnabled(app)) media?.update(event.optJSONObject("media")) }
-                                } else if (process === child && enabled(app)) publish(app, runtime, manager, event)
+                                } else if (process === child && if (event.optBoolean("tray")) trayEnabled(app) else enabled(app)) {
+                                    publish(app, runtime, manager, event)
+                                }
                             }
                         }
                     }
@@ -94,7 +109,8 @@ internal object LinuxNotifications {
                         if (process === child) {
                             process = null
                             output = null
-                            clear(manager)
+                            clear(manager, tag)
+                            clear(manager, trayTag)
                             main.post { if (process == null) media?.clear() }
                         }
                     }
@@ -106,12 +122,13 @@ internal object LinuxNotifications {
         }
     }
 
-    private fun clear(manager: NotificationManager) {
-        manager.activeNotifications.filter { it.tag == tag }.forEach { manager.cancel(tag, it.id) }
+    private fun clear(manager: NotificationManager, notificationTag: String) {
+        manager.activeNotifications.filter { it.tag == notificationTag || it.tag?.startsWith("$notificationTag:") == true }.forEach { manager.cancel(it.tag, it.id) }
     }
 
     private fun publish(context: Context, runtime: UbuntuRuntime, manager: NotificationManager, event: JSONObject) {
         val id = event.getInt("id")
+        val tray = event.optBoolean("tray")
         if (event.optBoolean("close")) {
             manager.cancel(tag, id)
             return
@@ -120,6 +137,7 @@ internal object LinuxNotifications {
         val app = if (desktop.isBlank()) null else runtime.applications().firstOrNull {
             it.id.removeSuffix(".desktop") == desktop
         }
+        if (tray && app == null) return
         fun intent(key: String, open: Boolean): PendingIntent {
             val action = Intent(context, if (open) NotificationOpenActivity::class.java else NotificationActionReceiver::class.java)
                 .setData(Uri.Builder().scheme("asl").authority("notification").appendPath(id.toString()).appendPath(key).build())
@@ -128,10 +146,10 @@ internal object LinuxNotifications {
             return if (open) PendingIntent.getActivity(context, 0, action, flags)
                 else PendingIntent.getBroadcast(context, 0, action, flags)
         }
-        val body = event.optString("body")
+        val body = if (tray) "托盘提示需要关注，轻点打开应用。" else event.optString("body")
         val builder = Notification.Builder(context, if (event.optBoolean("silent")) silentChannel else channel)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle(event.optString("title").ifBlank { app?.name ?: event.optString("app") })
+            .setContentTitle(if (tray) "${app?.name}有新活动" else event.optString("title").ifBlank { app?.name ?: event.optString("app") })
             .setContentText(body)
             .setStyle(Notification.BigTextStyle().bigText(body))
             .setSubText(app?.name ?: event.optString("app"))
@@ -151,7 +169,8 @@ internal object LinuxNotifications {
                 null, action.getString("label"), intent(key, false),
             ).build())
         }
-        manager.notify(tag, id, builder.build())
+        if (tray) manager.notify("$trayTag:$desktop", 0, builder.build())
+        else manager.notify(tag, id, builder.build())
     }
 
     @Synchronized fun invoke(context: Context, intent: Intent) {

@@ -1,6 +1,6 @@
 --- a/hw/xwayland/xwayland-window.c
 +++ b/hw/xwayland/xwayland-window.c
-@@ -869,10 +869,32 @@
+@@ -869,10 +869,45 @@
          xdg_toplevel_set_title(xwl_window->xdg_toplevel, title);
  }
  
@@ -13,15 +13,28 @@
 +        return FALSE;
 +    WindowPtr window = xwl_window->toplevel;
 +    Atom type = MakeAtom("_NET_WM_WINDOW_TYPE", strlen("_NET_WM_WINDOW_TYPE"), TRUE);
-+    Atom dialog = MakeAtom("_NET_WM_WINDOW_TYPE_DIALOG", strlen("_NET_WM_WINDOW_TYPE_DIALOG"), TRUE);
++    const char *floating_types[] = {
++        "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_WINDOW_TYPE_SPLASH",
++        "_NET_WM_WINDOW_TYPE_UTILITY", "_NET_WM_WINDOW_TYPE_TOOLBAR",
++        "_NET_WM_WINDOW_TYPE_MENU", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
++        "_NET_WM_WINDOW_TYPE_POPUP_MENU", "_NET_WM_WINDOW_TYPE_TOOLTIP",
++        "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_WINDOW_TYPE_COMBO",
++        "_NET_WM_WINDOW_TYPE_DND",
++    };
++    Atom normal = MakeAtom("_NET_WM_WINDOW_TYPE_NORMAL", strlen("_NET_WM_WINDOW_TYPE_NORMAL"), FALSE);
 +    PropertyPtr property = NULL;
 +    if (dixLookupProperty(&property, window, type, serverClient, DixReadAccess) != Success ||
 +        !property || property->type != XA_ATOM || property->format != 32)
 +        return FALSE;
 +    const CARD32 *types = property->data;
 +    for (unsigned i = 0; i < property->size; i++) {
-+        if (types[i] == dialog)
-+            return TRUE;
++        if (types[i] == normal && normal != None)
++            return FALSE;
++        for (unsigned j = 0; j < ARRAY_SIZE(floating_types); j++) {
++            Atom floating = MakeAtom(floating_types[j], strlen(floating_types[j]), FALSE);
++            if (floating != None && types[i] == floating)
++                return TRUE;
++        }
 +    }
 +    return FALSE;
 +}

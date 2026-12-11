@@ -6,10 +6,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -19,8 +22,15 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import dev.asl.runtime.decodeApplicationIcon
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -36,6 +46,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.graphics.vector.ImageVector
 import dev.asl.files.FileDialogPanel
@@ -48,9 +59,11 @@ import dev.asl.window.ApplicationLauncher
 import dev.asl.window.TerminalShortcutDialog
 import dev.asl.window.TerminalShortcuts
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -61,12 +74,26 @@ internal fun ApplicationGrid(runtime: UbuntuRuntime, shortcutsVersion: Int) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var refresh by remember { mutableIntStateOf(0) }
+    var menu by remember { mutableStateOf<String?>(null) }
+    var trayMenu by remember { mutableStateOf<String?>(null) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) refresh++
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                menu = null
+                trayMenu = null
+            }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
+    }
+    val runningApps by produceState(emptyMap<String, ApplicationLauncher.ApplicationWindowState>(), lifecycle, runtime) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                value = withContext(Dispatchers.IO) { ApplicationLauncher.runningApplications(context, runtime) }
+                delay(1500)
+            }
+        }
     }
     val apps by produceState<List<LinuxApplication>?>(null, runtime, refresh) {
         value = withContext(Dispatchers.IO) { runtime.applications() }
@@ -75,7 +102,6 @@ internal fun ApplicationGrid(runtime: UbuntuRuntime, shortcutsVersion: Int) {
     val shortcuts = remember(context, shortcutsVersion, shortcutEdits) { TerminalShortcuts.list(context) }
     val installed = apps.orEmpty()
     if (apps != null && installed.isEmpty() && shortcuts.isEmpty()) Text("没有可启动的应用")
-    var menu by remember { mutableStateOf<String?>(null) }
     var editing by remember { mutableStateOf<Pair<String, TerminalShortcuts.Entry>?>(null) }
     var deleting by remember { mutableStateOf<Pair<String, TerminalShortcuts.Entry>?>(null) }
     editing?.let { (id, entry) ->
@@ -109,6 +135,51 @@ internal fun ApplicationGrid(runtime: UbuntuRuntime, shortcutsVersion: Int) {
     val colors = MiuixTheme.colorScheme
     val gap = with(LocalDensity.current) { 8.dp.roundToPx() }
     val menuPosition = remember(gap) { ApplicationMenuPosition(gap) }
+    val trayApps = installed.filter { runningApps[it.id]?.tray == true }
+    if (trayApps.isNotEmpty()) {
+        Card(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("托盘", color = colors.onSurface, style = MiuixTheme.textStyles.body2)
+                trayApps.forEach { application ->
+                    key(application.id) {
+                        val showMenu = {
+                            menu = null
+                            trayMenu = application.id
+                        }
+                        Box {
+                            Box(
+                                Modifier.size(48.dp).clip(RoundedCornerShape(12.dp))
+                                    .semantics { contentDescription = "${application.name} 托盘" }
+                                    .secondaryClick(showMenu)
+                                    .combinedClickable(
+                                        onClick = { ApplicationLauncher.open(context, application) },
+                                        onLongClickLabel = "托盘操作",
+                                        onLongClick = showMenu,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                LinuxApplicationIcon(application, Modifier.size(30.dp))
+                            }
+                            if (trayMenu == application.id) {
+                                ApplicationMenu(menuPosition, onDismiss = { trayMenu = null }) {
+                                    TrayMenuActions(context, runtime, application, onSelected = { trayMenu = null })
+                                    ApplicationMenuAction("关闭运行窗口", CloseIcon) {
+                                        trayMenu = null
+                                        ApplicationLauncher.requestWindowClose(context, application.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     LazyVerticalGrid(
         columns = GridCells.Adaptive(104.dp),
         modifier = Modifier.fillMaxSize(),
@@ -116,19 +187,31 @@ internal fun ApplicationGrid(runtime: UbuntuRuntime, shortcutsVersion: Int) {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         items(installed, key = { it.id }) { application ->
+            val state = runningApps[application.id]
             Box {
                 ApplicationTile(
                     name = application.name,
+                    running = state?.running == true,
+                    tray = state?.tray == true,
                     onClick = { ApplicationLauncher.open(context, application) },
-                    onLongClick = { menu = application.id },
+                    onLongClick = { trayMenu = null; menu = application.id },
                 ) {
                     LinuxApplicationIcon(application, Modifier.size(38.dp))
                 }
                 if (menu == application.id) {
                     ApplicationMenu(menuPosition, onDismiss = { menu = null }) {
-                        ApplicationMenuAction("打开", OpenApplicationIcon) {
+                        ApplicationMenuAction(if (state?.tray == true) "打开窗口" else "打开", OpenApplicationIcon) {
                             menu = null
                             ApplicationLauncher.open(context, application)
+                        }
+                        if (state?.tray == true) {
+                            TrayMenuActions(context, runtime, application, onSelected = { menu = null })
+                        }
+                        if (state?.running == true) {
+                            ApplicationMenuAction("关闭运行窗口", CloseIcon) {
+                                menu = null
+                                ApplicationLauncher.requestWindowClose(context, application.id)
+                            }
                         }
                         if (application.newWindowCommand != null) {
                             ApplicationMenuAction("在新窗口中打开", OpenApplicationIcon) {
@@ -227,11 +310,15 @@ private fun ApplicationTile(
     name: String,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    running: Boolean = false,
+    tray: Boolean = false,
     icon: @Composable () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).combinedClickable(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).semantics {
+            if (running) stateDescription = if (tray) "托盘运行中" else "运行中"
+        }.secondaryClick(onLongClick).combinedClickable(
             onClick = onClick,
             onLongClickLabel = if (onLongClick != null) "应用操作" else null,
             onLongClick = onLongClick,
@@ -245,6 +332,22 @@ private fun ApplicationTile(
             contentAlignment = Alignment.Center,
         ) {
             icon()
+            if (tray) {
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(3.dp).size(21.dp)
+                        .background(colors.error, CircleShape).border(1.dp, colors.surface, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(TrayIcon, contentDescription = null, modifier = Modifier.size(13.dp),
+                        tint = colors.onError)
+                }
+            } else if (running) {
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(4.dp).size(14.dp)
+                        .background(colors.error, CircleShape)
+                        .border(1.dp, colors.surface, CircleShape),
+                )
+            }
         }
         Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center, style = MiuixTheme.textStyles.body2)
@@ -309,6 +412,36 @@ private fun UninstallDialog(
     }
 }
 
+private fun Modifier.secondaryClick(action: (() -> Unit)?): Modifier = pointerInput(action) {
+    if (action == null) return@pointerInput
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                event.changes.forEach { it.consume() }
+                action()
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrayMenuActions(
+    context: android.content.Context,
+    runtime: UbuntuRuntime,
+    application: LinuxApplication,
+    onSelected: () -> Unit,
+) {
+    ApplicationMenuAction("显示托盘", TrayIcon) {
+        onSelected()
+        ApplicationLauncher.openTray(context, runtime, application.id)
+    }
+    ApplicationMenuAction("托盘菜单", TrayIcon) {
+        onSelected()
+        ApplicationLauncher.openTray(context, runtime, application.id, menu = true)
+    }
+}
+
 @Composable
 private fun ApplicationMenu(
     position: PopupPositionProvider,
@@ -317,7 +450,7 @@ private fun ApplicationMenu(
 ) {
     val colors = MiuixTheme.colorScheme
     val shape = RoundedCornerShape(18.dp)
-    Popup(position, onDismissRequest = onDismiss, properties = PopupProperties(focusable = true)) {
+    Popup(position, onDismissRequest = onDismiss, properties = PopupProperties(focusable = true, dismissOnBackPress = true, dismissOnClickOutside = true)) {
         Column(
             Modifier.width(184.dp).shadow(6.dp, shape).clip(shape)
                 .background(Brush.verticalGradient(listOf(

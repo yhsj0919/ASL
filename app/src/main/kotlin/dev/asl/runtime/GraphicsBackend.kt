@@ -23,6 +23,7 @@ internal enum class GraphicsBackend(val label: String, val description: String) 
         fun setSoftware(context: Context, id: String, enabled: Boolean) {
             val file = softwareMarker(context, id)
             if (enabled) file.createNewFile() else file.delete()
+            DesktopLaunchSettings.settingsChanged(context)
         }
 
         fun read(context: Context, applicationId: String? = null): GraphicsBackend {
@@ -48,6 +49,8 @@ internal class SessionGraphics(
     private val context: Context,
     private val runtime: File,
     private val backend: GraphicsBackend,
+    private val preferMaliBridge: Boolean = false,
+    private val desktopSession: Boolean = false,
 ) : AutoCloseable {
     private var venus: Process? = null
     private var maliBridge: Process? = null
@@ -66,11 +69,15 @@ internal class SessionGraphics(
             writeManifest(vendor, egl.path, null)
             put("ASL_EGL_VENDOR", vendor.path)
             put("ASL_MESA_LIBRARIES", assets.path)
+            if (desktopSession) {
+                stageAsset("libgbm.so.1")
+                stageAsset("dri_gbm.so")
+            }
         }
         if (backend == GraphicsBackend.AUTO || backend == GraphicsBackend.MANET) {
             put("ASL_MANET_ICD", stage("manet", "1.1.274"))
         }
-        if (backend == GraphicsBackend.MALIBRIDGE) {
+        if (backend == GraphicsBackend.MALIBRIDGE || preferMaliBridge) {
             val native = context.applicationInfo.nativeLibraryDir
             try {
                 val icd = stage("droidbridge", "1.4.341")

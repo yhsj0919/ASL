@@ -1,0 +1,123 @@
+diff --git a/hw/xwayland/xwayland-window.c b/hw/xwayland/xwayland-window.c
+index 7a1b916..210cc1f 100644
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -872,7 +872,7 @@ xwl_window_rootful_update_title(struct xwl_window *xwl_window)
+ }
+ 
+ static Bool
+-asl_x11_has_fixed_size(WindowPtr window)
++asl_x11_fixed_size(WindowPtr window, int *width, int *height)
+ {
+     PropertyPtr property = NULL;
+     if (dixLookupProperty(&property, window, XA_WM_NORMAL_HINTS,
+@@ -884,9 +884,40 @@ asl_x11_has_fixed_size(WindowPtr window)
+     /* ICCCM WM_SIZE_HINTS wire fields: flags, then min/max width and height. */
+     const INT32 *hints = property->data;
+     const INT32 min_max_size = (1 << 4) | (1 << 5);
+-    return (hints[0] & min_max_size) == min_max_size &&
+-           hints[5] > 0 && hints[6] > 0 &&
+-           hints[5] == hints[7] && hints[6] == hints[8];
++    if ((hints[0] & min_max_size) != min_max_size ||
++        hints[5] <= 0 || hints[6] <= 0 ||
++        hints[5] != hints[7] || hints[6] != hints[8])
++        return FALSE;
++    if (width)
++        *width = hints[5];
++    if (height)
++        *height = hints[6];
++    return TRUE;
++}
++
++/* The KDE override type denotes a window without server decorations.
++ * Require equal minimum and maximum bounds before treating it as fixed. */
++static Bool
++asl_fixed_auxiliary(WindowPtr window, int *width, int *height)
++{
++    if (!asl_x11_fixed_size(window, width, height) ||
++        *width < 64 || *height < 64 || *width > INT16_MAX || *height > INT16_MAX)
++        return FALSE;
++
++    const char *name = "_KDE_NET_WM_WINDOW_TYPE_OVERRIDE";
++    Atom override = MakeAtom(name, strlen(name), FALSE);
++    Atom type = MakeAtom("_NET_WM_WINDOW_TYPE", strlen("_NET_WM_WINDOW_TYPE"), FALSE);
++    PropertyPtr prop = NULL;
++    if (!override || !type ||
++        dixLookupProperty(&prop, window, type, serverClient, DixReadAccess) != Success ||
++        !prop || prop->type != XA_ATOM || prop->format != 32)
++        return FALSE;
++
++    const CARD32 *atoms = prop->data;
++    for (unsigned i = 0; i < prop->size; i++)
++        if (atoms[i] == override)
++            return TRUE;
++    return FALSE;
+ }
+ 
+ static Bool
+@@ -896,7 +927,7 @@ asl_startup_dialog(struct xwl_window *xwl_window)
+     if (!screen->rootless || !getenv("ASL_XWAYLAND_ROOTLESS_XDG"))
+         return FALSE;
+     WindowPtr window = xwl_window->toplevel;
+-    if (asl_x11_has_fixed_size(window))
++    if (asl_x11_fixed_size(window, NULL, NULL))
+         return TRUE;
+     Atom type = MakeAtom("_NET_WM_WINDOW_TYPE", strlen("_NET_WM_WINDOW_TYPE"), TRUE);
+     const char *floating_types[] = {
+@@ -1280,6 +1311,13 @@ xdg_toplevel_handle_configure(void *data,
+         if (!window || window->overrideRedirect)
+             return;
+ 
++        int fixed_width, fixed_height;
++        if (getenv("ASL_XWAYLAND_ROOTLESS_XDG") &&
++            asl_fixed_auxiliary(window, &fixed_width, &fixed_height)) {
++            width = fixed_width;
++            height = fixed_height;
++        }
++
+         XID size[] = {
+             width > 0 && width <= UINT16_MAX ? width : window->drawable.width,
+             height > 0 && height <= UINT16_MAX ? height : window->drawable.height,
+@@ -1430,6 +1468,26 @@ asl_x11_owner(struct xwl_window *popup)
+             return owner;
+     }
+ 
++    int fixed_width, fixed_height;
++    if (!window->overrideRedirect && window->parent &&
++        asl_fixed_auxiliary(window, &fixed_width, &fixed_height)) {
++        struct xwl_window *fixed_owner = NULL;
++        for (WindowPtr sibling = window->parent->firstChild; sibling; sibling = sibling->nextSib) {
++            if (sibling == window || !sibling->viewable || sibling->overrideRedirect ||
++                wClient(sibling) != wClient(window) ||
++                sibling->drawable.width <= fixed_width || sibling->drawable.height <= fixed_height)
++                continue;
++            struct xwl_window *candidate = xwl_window_from_window(sibling);
++            if (!candidate || candidate->toplevel != sibling || !candidate->xdg_toplevel)
++                continue;
++            if (fixed_owner)
++                return NULL; /* Do not guess between multiple document windows. */
++            fixed_owner = candidate;
++        }
++        if (fixed_owner)
++            return fixed_owner;
++    }
++
+     /* Some clients use a normal X11 window for an auxiliary panel but omit
+      * WM_TRANSIENT_FOR. Only infer ownership for a bounded, centered window
+      * raised above a substantially larger window of the same X11 client. */
+@@ -1579,8 +1637,14 @@ xwl_create_root_surface(struct xwl_window *xwl_window)
+             xwl_window->xdg_toplevel = xdg_surface_get_toplevel(xwl_window->xdg_surface);
+             if (!xwl_window->xdg_toplevel)
+                 goto err_surf;
+-            if (owner && owner->xdg_toplevel)
++            if (owner && owner->xdg_toplevel) {
++                int width, height;
+                 xdg_toplevel_set_parent(xwl_window->xdg_toplevel, owner->xdg_toplevel);
++                if (asl_fixed_auxiliary(window, &width, &height)) {
++                    xdg_toplevel_set_min_size(xwl_window->xdg_toplevel, width, height);
++                    xdg_toplevel_set_max_size(xwl_window->xdg_toplevel, width, height);
++                }
++            }
+             xdg_toplevel_add_listener(xwl_window->xdg_toplevel,
+                                       &xdg_toplevel_listener, xwl_window);
+         }
