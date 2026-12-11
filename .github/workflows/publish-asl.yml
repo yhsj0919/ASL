@@ -1,0 +1,40 @@
+name: Publish verified ASL 0.1.8 APK
+on:
+  push:
+    branches: [codex/release-v0.1.8]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -c ASL-v0.1.8.apk.sha256
+          target=$(cat target.txt)
+          [[ "$target" =~ ^[0-9a-f]{40}$ ]]
+          repo="$GITHUB_REPOSITORY"
+          sha=$(sha256sum ASL-v0.1.8.apk | cut -d' ' -f1)
+          sha_file=$(sha256sum ASL-v0.1.8.apk.sha256 | cut -d' ' -f1)
+          if ! gh release view v0.1.8 --repo "$repo" >/dev/null 2>&1; then
+              gh release create v0.1.8 --repo "$repo" --target "$target" \
+                  --title "ASL v0.1.8" --notes-file release-notes.md --draft
+          fi
+          test "$(gh release view v0.1.8 --repo "$repo" --json targetCommitish --jq .targetCommitish)" = "$target"
+          for asset in ASL-v0.1.8.apk ASL-v0.1.8.apk.sha256; do
+              if ! gh release view v0.1.8 --repo "$repo" --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
+                  gh release upload v0.1.8 "$asset" --repo "$repo"
+              fi
+          done
+          release_id=$(gh api "repos/$repo/releases" --paginate --jq '.[] | select(.tag_name == "v0.1.8") | .id')
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          gh api "repos/$repo/releases/$release_id/assets" --jq '.[] | [.name,.digest] | @tsv' > assets.tsv
+          grep -Fx "$(printf 'ASL-v0.1.8.apk\tsha256:%s' "$sha")" assets.tsv
+          grep -Fx "$(printf 'ASL-v0.1.8.apk.sha256\tsha256:%s' "$sha_file")" assets.tsv
+          gh release edit v0.1.8 --repo "$repo" --draft=false --latest
