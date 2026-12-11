@@ -1,13 +1,37 @@
 package dev.asl.runtime
 
 import android.content.Context
+import android.os.FileObserver
 import android.system.Os
 import dev.asl.window.ApplicationLauncher
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 internal object DesktopLaunchSettings {
-    private val updates = Executors.newSingleThreadExecutor()
+    private val updates = Executors.newSingleThreadScheduledExecutor()
+    private var packageStatus: FileObserver? = null
+    private var pendingRefresh: ScheduledFuture<*>? = null
+
+    @Synchronized
+    fun watchPackages(context: Context, runtime: UbuntuRuntime) {
+        if (packageStatus != null) return
+        val directory = File(context.filesDir, "ubuntu/var/lib/dpkg")
+        if (!directory.isDirectory) return
+        packageStatus = object : FileObserver(directory, FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE) {
+            override fun onEvent(event: Int, path: String?) {
+                if (path == "status") scheduleRefresh(runtime)
+            }
+        }.also { it.startWatching() }
+        scheduleRefresh(runtime)
+    }
+
+    @Synchronized
+    private fun scheduleRefresh(runtime: UbuntuRuntime) {
+        pendingRefresh?.cancel(false)
+        pendingRefresh = updates.schedule({ refresh(runtime) }, 500, TimeUnit.MILLISECONDS)
+    }
 
     fun settingsChanged(context: Context) {
         val app = context.applicationContext
@@ -40,7 +64,7 @@ internal object DesktopLaunchSettings {
                 val command = splitLaunchArguments(line.substringAfter('='))?.takeIf { it.isNotEmpty() }
                     ?: return@map line
                 val configured = ApplicationLauncher.commandFor(
-                    context, app, withDefaultSandboxCompatibility(command), arguments = options,
+                    context, app, command, arguments = options,
                 )
                 val result = if (software) listOf(
                     "/usr/bin/env", "-u", "GALLIUM_DRIVER", "-u", "MESA_LOADER_DRIVER_OVERRIDE",

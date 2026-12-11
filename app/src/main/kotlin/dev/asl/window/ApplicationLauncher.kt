@@ -19,6 +19,8 @@ import dev.asl.runtime.LinuxApplication
 import dev.asl.runtime.DesktopLaunchSettings
 import dev.asl.runtime.UbuntuRuntime
 import dev.asl.runtime.splitLaunchArguments
+import dev.asl.runtime.defaultsToSandboxCompatibility
+import dev.asl.runtime.launchExecutableIndex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -47,7 +49,8 @@ internal object ApplicationLauncher {
 
     fun usesSandboxCompatibility(context: Context, application: LinuxApplication): Boolean =
         sandboxPreference(context, application.id) ?: (
-            noSandboxArgument in application.command.drop(1).takeWhile { it != "--" } ||
+            defaultsToSandboxCompatibility(application.command) ||
+                noSandboxArgument in application.command.drop(1).takeWhile { it != "--" } ||
                 noSandboxArgument in splitLaunchArguments(launchArguments(context, application.id))
                     .orEmpty().takeWhile { it != "--" }
         )
@@ -207,15 +210,24 @@ internal object ApplicationLauncher {
         file: String? = null,
         arguments: List<String> = splitLaunchArguments(launchArguments(context, application.id)).orEmpty(),
     ): List<String> {
-        val separator = command.indexOf("--").takeIf { it >= 0 } ?: command.size
-        val launch = command.take(separator) + arguments + command.drop(separator) + listOfNotNull(file)
-        val compatibility = sandboxPreference(context, application.id)
-        val configured = if (compatibility == null) launch else {
-            val optionEnd = launch.indexOf("--").takeIf { it >= 0 } ?: launch.size - if (file == null) 0 else 1
-            val options = launch.subList(1, optionEnd).filterNot { it == noSandboxArgument }
-            launch.take(1) + listOfNotNull(noSandboxArgument.takeIf { compatibility }) +
-                options + launch.drop(optionEnd)
+        if (command.isEmpty()) return emptyList()
+        val executable = launchExecutableIndex(command)
+        val optionStart = (executable ?: 0) + 1
+        val separator = command.indices.firstOrNull { it >= optionStart && command[it] == "--" }
+            ?: command.size
+        val options = command.drop(optionStart).take(separator - optionStart) + arguments
+        val optionEnd = options.indexOf("--").takeIf { it >= 0 } ?: options.size
+        val beforeSeparator = options.take(optionEnd)
+        val preference = sandboxPreference(context, application.id)
+        val enabled = preference ?: (defaultsToSandboxCompatibility(command) ||
+            noSandboxArgument in beforeSeparator)
+        val configuredOptions = if (executable != null) {
+            listOfNotNull(noSandboxArgument.takeIf { enabled }) +
+                beforeSeparator.filterNot { it == noSandboxArgument } + options.drop(optionEnd)
+        } else {
+            options
         }
+        val configured = command.take(optionStart) + configuredOptions + command.drop(separator) + listOfNotNull(file)
         if (!usesJavaAccessibility(context, application.id)) return configured
 
         // Scope the JVM option to the selected application's process tree.

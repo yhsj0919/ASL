@@ -65,7 +65,7 @@ internal class LinuxApplications(private val root: File) {
                 }
             }
         }
-        return withDefaultSandboxCompatibility(listOf(program) + args)
+        return listOf(program) + args
     }
 
     private fun executable(name: String): String? {
@@ -110,19 +110,22 @@ internal fun splitLaunchArguments(value: String): List<String>? {
     return tokens
 }
 
-internal fun withDefaultSandboxCompatibility(command: List<String>): List<String> {
-    val program = command.firstOrNull() ?: return command
-    val args = command.drop(1)
-    val chromiumBrowser = program.substringAfterLast('/') in setOf(
+internal fun launchExecutableIndex(command: List<String>): Int? {
+    val first = command.firstOrNull() ?: return null
+    if (first.substringAfterLast('/') != "env") return 0
+    return (1 until command.size).firstOrNull { !environmentAssignment.matches(command[it]) }
+        ?.takeUnless { command[it].startsWith('-') }
+}
+
+private val environmentAssignment = Regex("[A-Za-z_][A-Za-z0-9_]*=.*", RegexOption.DOT_MATCHES_ALL)
+
+internal fun defaultsToSandboxCompatibility(command: List<String>): Boolean {
+    val index = launchExecutableIndex(command) ?: return false
+    return command[index].substringAfterLast('/') in setOf(
         "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",
         "chromium", "chromium-browser",
         "brave-browser", "brave-browser-stable", "brave-browser-beta", "brave-browser-nightly",
         "microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta", "microsoft-edge-dev",
         "vivaldi", "vivaldi-stable", "vivaldi-snapshot",
     )
-    // Linux Chromium cannot create its sandbox from the Android app UID.
-    if (chromiumBrowser && "--no-sandbox" !in args.takeWhile { it != "--" }) {
-        return listOf(program, "--no-sandbox") + args
-    }
-    return command
 }

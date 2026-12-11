@@ -883,7 +883,7 @@ class UbuntuRuntime(private val context: Context) {
                 "ASL_SENSOR_SOCKET" to "${context.packageName}-motion-sensors",
                 "PULSE_SERVER" to "unix:" + dev.asl.audio.LinuxAudioOutput.socket(context).path,
                 "DBUS_SESSION_BUS_ADDRESS" to "unix:abstract=${context.packageName}-ubuntu-session",
-                "HOME" to "/home/asl", "XDG_CURRENT_DESKTOP" to "ASL", "USER" to "asl", "TERM" to "xterm-256color",
+                "HOME" to "/home/asl", "SHELL" to "/bin/bash", "XDG_CURRENT_DESKTOP" to "ASL", "USER" to "asl", "TERM" to "xterm-256color",
                 "LANG" to (if (chinese) "zh_CN.UTF-8" else "C.UTF-8"), "TMPDIR" to "/tmp",
             ) + if (chinese) mapOf("LANGUAGE" to "zh_CN", "LOCPATH" to File(system, "opt/asl-locale").path) else emptyMap(),
         )

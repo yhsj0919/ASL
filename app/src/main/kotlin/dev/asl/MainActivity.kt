@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import dev.asl.files.FileAssociations
 import dev.asl.runtime.InstallStep
 import dev.asl.runtime.UbuntuDns
+import dev.asl.runtime.DesktopLaunchSettings
 import dev.asl.runtime.UbuntuRuntime
 import dev.asl.runtime.UbuntuDownloadProgress
 import kotlinx.coroutines.CancellationException
@@ -58,7 +59,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         UbuntuDns.watch(applicationContext)
         val runtime = UbuntuRuntime(applicationContext)
-        if (runtime.installed) FileAssociations(this).syncLinuxDefaults()
+        if (runtime.installed) {
+            FileAssociations(this).syncLinuxDefaults()
+            DesktopLaunchSettings.watchPackages(applicationContext, runtime)
+        }
         setContent {
             AslTheme(window) {
                 var ready by remember { mutableStateOf(runtime.installed && runtime.upgradeSteps.isEmpty()) }
@@ -67,6 +71,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                     SetupScreen(runtime) {
                         dev.asl.notifications.LinuxNotifications.start(applicationContext)
+                        DesktopLaunchSettings.watchPackages(applicationContext, runtime)
                         ready = true
                     }
                 }
