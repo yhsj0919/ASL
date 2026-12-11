@@ -34,10 +34,9 @@ try:
     if not bus.is_connected():
         raise RuntimeError("IBus client rejected the configured bus")
 
-    bridge = socket.socket(socket.AF_UNIX)
-    bridge.connect("\0" + os.environ["ASL_IBUS_SOCKET"])
     pending = b""
     focused = None
+    native_focus = False
     component_name = "org.freedesktop.IBus.ASL"
     engine_name = "asl-android"
     loop = GLib.MainLoop()
@@ -50,12 +49,15 @@ try:
     with open(sys.argv[2], "w", encoding="ascii") as pid:
         pid.write(str(os.getpid()))
 
-    def focus(engine):
-        global focused
-        if focused is engine:
+    def focus_message():
+        return b"native-focus\n" if native_focus else b"focus\n" if focused else b"blur\n"
+
+    def focus(engine, native=False):
+        global focused, native_focus
+        if focused is engine and native_focus == native:
             return
-        focused = engine
-        bridge.sendall(b"focus\n" if engine else b"blur\n")
+        focused, native_focus = engine, native
+        send_bridge(focus_message())
 
     class Engine(IBus.Engine):
         def do_focus_in(self):
@@ -65,21 +67,52 @@ try:
             if focused is self:
                 focus(None)
 
+        def do_focus_in_id(self, path, client):
+            self.active_path = path
+            focus(None if client == "fake" else self, client.lower().startswith("wayland"))
+
+        def do_focus_out_id(self, path):
+            if focused is self and self.active_path == path:
+                focus(None)
+
         def do_set_cursor_location(self, x, y, width, height):
             if focused is self and height > 0:
-                bridge.sendall(f"cursor {x} {y} {width} {height}\n".encode("ascii"))
+                send_bridge(f"cursor {x} {y} {width} {height}\n".encode("ascii"))
 
         def do_process_key_event(self, keyval, keycode, state):
             return False
 
-    factory = IBus.Factory.new(bus.get_connection())
-    factory.add_engine(engine_name, Engine.__gtype__)
+    if os.environ.get("ASL_DESKTOP_SIZE"):
+        class DesktopFactory(IBus.Factory):
+            next_id = 0
+
+            def do_create_engine(self, name):
+                if name != engine_name:
+                    return None
+                self.next_id += 1
+                return Engine(connection=bus.get_connection(), engine_name=name,
+                              object_path=f"/org/freedesktop/IBus/Engine/ASL/{self.next_id}",
+                              has_focus_id=True)
+
+        factory = DesktopFactory(connection=bus.get_connection(), object_path="/org/freedesktop/IBus/Factory")
+    else:
+        factory = IBus.Factory.new(bus.get_connection())
+        factory.add_engine(engine_name, Engine.__gtype__)
     component = IBus.Component.new(component_name, "ASL Android text input", "1", "MIT",
                                     "ASL", "", "", "")
     component.add_engine(IBus.EngineDesc.new(engine_name, "Android keyboard", "ASL text input",
                                              "zh", "MIT", "ASL", "", "default"))
     if not bus.register_component(component):
         raise RuntimeError("ASL IBus engine could not be registered")
+
+    focused_accessible = None
+
+    def text_focus(event, _):
+        global focused_accessible
+        if event.detail1:
+            focused_accessible = event.source
+        elif focused_accessible == event.source:
+            focused_accessible = None
 
     # The private session bus keeps accessibility hit tests scoped to this window.
     try:
@@ -92,12 +125,19 @@ try:
         os.environ["AT_SPI_BUS_ADDRESS"] = accessibility_bus
         # Clients may enable their accessibility tree lazily when a focus listener exists.
         Atspi.init()
-        focus_listener = Atspi.EventListener.new(lambda event, data: None, None)
+        focus_listener = Atspi.EventListener.new(text_focus, None)
         focus_listener.register("object:state-changed:focused")
         Atspi.set_timeout(250, 1000)
     except (ImportError, ValueError, GLib.Error) as error:
         print("Accessibility hit testing unavailable:", error, file=sys.stderr, flush=True)
         accessibility_bus = ""
+
+    desktop_size = os.environ.get("ASL_DESKTOP_SIZE")
+    desktop_extent = None
+    if desktop_size:
+        width, height = map(int, desktop_size.split("x"))
+        scale = int(os.environ.get("ASL_X11_DPI", "96")) / 96
+        desktop_extent = (width / scale, height / scale)
 
     def editable_at(fx, fy):
         desktop = Atspi.get_desktop(0)
@@ -113,6 +153,8 @@ try:
                 window = app.get_child_at_index(j)
                 if window is None:
                     continue
+                if desktop_extent:
+                    window.clear_cache_single()
                 states = window.get_state_set()
                 if states is None:
                     continue
@@ -123,10 +165,29 @@ try:
 
         # Wayland clients can expose their editor before marking the frame active.
         window = active if active else visible[0] if len(visible) == 1 else None
+        if desktop_extent and focused_accessible is not None:
+            # KDE can expose several active frames. The client that reported
+            # actual keyboard focus owns the target, including its dialogs.
+            owner = focused_accessible
+            for _ in range(32):
+                if owner is None:
+                    break
+                if owner.get_role() in (Atspi.Role.FRAME, Atspi.Role.DIALOG, Atspi.Role.WINDOW):
+                    owner.clear_cache_single()
+                    states = owner.get_state_set()
+                    if states and states.contains(Atspi.StateType.SHOWING):
+                        window = owner
+                    break
+                owner = owner.get_parent()
         if window is None:
             return "unknown"
 
-        def hit(node, depth, x, y, coords, extent):
+        # A new accessibility client sees the current editor immediately.
+        # Refresh the active tree for this click, including newly focused descendants.
+        if desktop_extent:
+            window.clear_cache()
+
+        def hit(node, depth, x, y, coords, extent, require_focus):
             role = node.get_role()
             if role == Atspi.Role.DOCUMENT_WEB:
                 bounds = node.get_extents(coords)
@@ -146,10 +207,13 @@ try:
                 # state. Require focus for this path and still hit the editor.
                 focused_editor = (
                     states.contains(Atspi.StateType.FOCUSED)
-                    and node.get_editable_text_iface() is not None
+                    and (node.get_editable_text_iface() is not None or role == Atspi.Role.TERMINAL)
                 ) if not editable else False
-                if editable or focused_editor:
-                    return node.contains(x, y, coords)
+                if (editable or focused_editor) and (
+                    not require_focus or states.contains(Atspi.StateType.FOCUSED)
+                ):
+                    if node.contains(x, y, coords):
+                        return True
             if depth >= 32:
                 return False
             for index in range(node.get_child_count()):
@@ -168,7 +232,7 @@ try:
                 # An accessibility container can group editor components
                 # without publishing its own rectangle.
                 if page or not bounds or bounds.width <= 0 or bounds.height <= 0 or child.contains(x, y, coords):
-                    if hit(child, depth + 1, x, y, coords, extent):
+                    if hit(child, depth + 1, x, y, coords, extent, require_focus):
                         return True
             return False
 
@@ -180,28 +244,41 @@ try:
         coordinate_spaces = (Atspi.CoordType.SCREEN,) if java_toolkit else (
             Atspi.CoordType.WINDOW, Atspi.CoordType.SCREEN
         )
+        if desktop_extent:
+            coordinate_spaces = (Atspi.CoordType.SCREEN,)
         measured = False
-        for coords in coordinate_spaces:
-            try:
-                extent = window.get_extents(coords)
-                if not extent or extent.width <= 0 or extent.height <= 0:
+        # Panels can mark themselves active while keyboard focus stays in an
+        # editor. In a desktop, only consider focused editors in other frames.
+        windows = [window] + [other for other in visible if other != window] if desktop_extent else [window]
+        for target in windows:
+            for coords in coordinate_spaces:
+                try:
+                    extent = target.get_extents(coords)
+                    if not extent or extent.width <= 0 or extent.height <= 0:
+                        continue
+                    if desktop_extent:
+                        x, y = int(fx * desktop_extent[0]), int(fy * desktop_extent[1])
+                    else:
+                        x = extent.x + int(fx * extent.width)
+                        y = extent.y + int(fy * extent.height)
+                    found = hit(target, 0, x, y, coords, extent, target != window)
+                    measured = True
+                    if found:
+                        return "yes"
+                except GLib.Error:
+                    # Some toolkits implement only one of the coordinate spaces.
                     continue
-                x = extent.x + int(fx * extent.width)
-                y = extent.y + int(fy * extent.height)
-                found = hit(window, 0, x, y, coords, extent)
-                measured = True
-                if found:
-                    return "yes"
-            except GLib.Error:
-                # Some toolkits implement only one of the coordinate spaces.
-                continue
         return "no" if measured else "unknown"
 
     def receive(fd, condition):
         global pending
-        chunk = bridge.recv(65536)
+        try:
+            chunk = bridge.recv(65536)
+        except OSError:
+            chunk = b""
         if not chunk:
-            loop.quit()
+            disconnect_bridge()
+            GLib.timeout_add(250, connect_bridge)
             return False
         pending += chunk
         while b"\n" in pending:
@@ -214,7 +291,7 @@ try:
                 except GLib.Error as error:
                     print(error, file=sys.stderr, flush=True)
                     result = "unknown"
-                bridge.sendall(b"hit " + serial + b" " + result.encode() + b"\n")
+                send_bridge(b"hit " + serial + b" " + result.encode() + b"\n")
                 continue
             engine = focused
             if engine is None:
@@ -227,7 +304,37 @@ try:
                 engine.update_preedit_text(IBus.Text.new_from_string(text), len(text), bool(text))
         return True
 
-    GLib.io_add_watch(bridge.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, receive)
+    def disconnect_bridge():
+        global bridge, pending
+        if bridge is not None:
+            bridge.close()
+            bridge = None
+        pending = b""
+
+    def send_bridge(message):
+        if bridge is not None:
+            try:
+                bridge.sendall(message)
+            except OSError:
+                # The watch handles EOF and reconnects when the display returns.
+                pass
+
+    def connect_bridge():
+        global bridge
+        client = socket.socket(socket.AF_UNIX)
+        try:
+            client.connect("\0" + os.environ["ASL_IBUS_SOCKET"])
+        except OSError:
+            client.close()
+            return True
+        bridge = client
+        GLib.io_add_watch(client.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, receive)
+        send_bridge(focus_message())
+        return False
+
+    if connect_bridge():
+        GLib.timeout_add(250, connect_bridge)
     def selected(bus, result, _):
         if not bus.set_global_engine_async_finish(result):
             loop.quit()
@@ -235,6 +342,16 @@ try:
         with open(sys.argv[1] + ".tmp", "w", encoding="ascii") as ready:
             ready.write(address + "\n" + accessibility_bus)
         os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+
+    if os.environ.get("ASL_DESKTOP_SIZE"):
+        # The hosted IBus Wayland panel can select a keyboard layout at startup.
+        # Android owns composition in this private bus, so keep its engine selected.
+        def restore_engine(bus, name):
+            if name != engine_name:
+                bus.set_global_engine_async(engine_name, 3000, None, None, None)
+
+        bus.set_watch_ibus_signal(True)
+        bus.connect("global-engine-changed", restore_engine)
 
     bus.set_global_engine_async(engine_name, 3000, None, selected, None)
     loop.run()

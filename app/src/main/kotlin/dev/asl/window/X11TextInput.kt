@@ -16,7 +16,7 @@ internal class X11TextInput(
     onHit: (Int, String) -> Unit,
     onCursor: (android.graphics.Rect) -> Unit,
     reuseSocket: String? = null,
-    onFocus: (Boolean) -> Unit,
+    onFocus: (Boolean, Boolean) -> Unit,
 ) : Closeable {
     val socketName = reuseSocket ?: "asl-ibus-${UUID.randomUUID()}"
     private val server = LocalServerSocket(socketName)
@@ -51,8 +51,8 @@ internal class X11TextInput(
                                         onCursor(android.graphics.Rect(x, y, x + width, y + height))
                                     }
                                 }
-                            } else if (line == "focus" || line == "blur") {
-                                withContext(Dispatchers.Main) { onFocus(line == "focus") }
+                            } else if (line == "focus" || line == "native-focus" || line == "blur") {
+                                withContext(Dispatchers.Main) { onFocus(line != "blur", line == "native-focus") }
                             }
                         }
                     } finally {
@@ -63,7 +63,7 @@ internal class X11TextInput(
                 if (socket != null) android.util.Log.w("ASL", "IBus connection closed", error)
             } finally {
                 socket = null
-                withContext(Dispatchers.Main) { onFocus(false) }
+                withContext(Dispatchers.Main) { onFocus(false, false) }
             }
         }
     }

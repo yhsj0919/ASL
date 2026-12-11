@@ -7,6 +7,7 @@ xserver=
 redirect=
 child=
 ibus=
+desktop_bus=
 relauncher=
 tray=
 cleanup() {
@@ -21,7 +22,7 @@ cleanup() {
         fi
         wait "$ibus" || true
     fi
-    for pid in "$tray" "$redirect" "$xserver"; do
+    for pid in "$tray" "$redirect" "$xserver" "$desktop_bus"; do
         [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
     done
     wait || true
@@ -106,8 +107,16 @@ if ! grep -qs '/opt/asl-x11/gtk/window.css' "$gtk_config/gtk.css"; then
       if [ -f "$gtk_config/gtk.css" ]; then cat "$gtk_config/gtk.css"; fi; } >"$gtk_config/gtk.css.asl"
     mv -f "$gtk_config/gtk.css.asl" "$gtk_config/gtk.css"
 fi
+ibus_launcher=(dbus-run-session --)
+if [ -n "${ASL_DESKTOP_SIZE:-}" ]; then
+    # KDE clients and the input bridge must discover the same accessibility bus.
+    bus_details=$(dbus-daemon --session --fork --print-address --print-pid)
+    export DBUS_SESSION_BUS_ADDRESS="${bus_details%%$'\n'*}"
+    desktop_bus="${bus_details##*$'\n'}"
+    ibus_launcher=()
+fi
 if [ -x /usr/bin/ibus-daemon ] && [ -n "${ASL_IBUS_SOCKET:-}" ]; then
-    dbus-run-session -- /usr/bin/python3 "$XDG_RUNTIME_DIR/x11-ibus.py" "$state/ibus-ready" "$state/ibus-pid" &
+    "${ibus_launcher[@]}" /usr/bin/python3 "$XDG_RUNTIME_DIR/x11-ibus.py" "$state/ibus-ready" "$state/ibus-pid" &
     ibus=$!
     for ((i=0; i<100; i++)); do
         [ -s "$state/ibus-ready" ] && break

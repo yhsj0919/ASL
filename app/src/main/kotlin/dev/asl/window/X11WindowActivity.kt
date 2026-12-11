@@ -261,6 +261,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
     private lateinit var ibus: X11TextInput
     private var waylandTextFocused = false
     private var ibusTextFocused = false
+    private var ibusNativeFocus = false
     private lateinit var inputSurface: X11Surface
     private var failure by mutableStateOf<String?>(null)
     private var showCloseConfirmation by mutableStateOf(false)
@@ -388,7 +389,8 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
             }
         }
         inputSurface = X11Surface().apply { holder.addCallback(this@X11WindowActivity) }
-        ibus = X11TextInput(lifecycleScope, inputSurface::onEditableHit, inputSurface::onIbusCursor, resumedDesktop?.ibusSocket) { active ->
+        ibus = X11TextInput(lifecycleScope, inputSurface::onEditableHit, inputSurface::onIbusCursor, resumedDesktop?.ibusSocket) { active, native ->
+            ibusNativeFocus = native
             ibusTextFocused = active
             if (!active) inputSurface.clearIbusCursor()
             inputSurface.updateTextFocus(waylandTextFocused || ibusTextFocused)
@@ -743,6 +745,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         private var clickSerial = 0
         private var editableHitConfirmed = false
         private var editableHitRetried = false
+        private var desktopHit: String? = null
         private var clickX = 0f
         private var clickY = 0f
 
@@ -782,6 +785,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
             val nearLine = clickY in (cursor.top - slop)..(cursor.bottom + slop)
             val nearCaret = kotlin.math.abs(clickX - cursor.left) <= slop
             if (nearLine && (cursorMoved || nearCaret)) {
+                desktopHit = "yes"
                 keyboardRequested = true
                 post(showKeyboard)
             }
@@ -794,13 +798,28 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
             removeCallbacks(recheckTextFocus)
             if (width > 0 && height > 0) ibus.hit(clickSerial, x / width, y / height)
             postDelayed(recheckTextFocus, 220)
+            if (desktopSession) {
+                val serial = clickSerial
+                postDelayed({
+                    if (serial == clickSerial) {
+                        if (ibusNativeFocus) {
+                            desktopHit = "yes"
+                            keyboardRequested = true
+                        } else if (desktopHit == null) {
+                            desktopHit = "unknown"
+                        }
+                        post(showKeyboard)
+                    }
+                }, 300)
+            }
         }
 
         fun onEditableHit(serial: Int, result: String) {
             if (serial != clickSerial || !hasWindowFocus() ||
                 SystemClock.uptimeMillis() > textFocusDeadline) return
-            if (result == "yes") {
             logImeHit("hit $result focus=$textFocused caret=$activeCursor")
+            if (desktopSession && desktopHit != "yes" && result != "unknown") desktopHit = result
+            if (result == "yes") {
                 editableHitConfirmed = true
                 keyboardRequested = true
                 if (textFocused) post(showKeyboard)
@@ -820,12 +839,15 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
 
         fun expectTextFocus() {
             clickSerial++
+            desktopHit = null
+            if (desktopSession) keyboardRequested = false
             editableHitConfirmed = false
             editableHitRetried = false
             cursorBeforeClick = activeCursor
             textFocusDeadline = SystemClock.uptimeMillis() + 750
         }
         private val showKeyboard = Runnable {
+            if (desktopSession && (desktopHit == null || desktopHit == "no")) return@Runnable
             if (keyboardRequested && textFocused && hasWindowFocus()) {
                 keyboardRequested = false
                 editableHitConfirmed = false
