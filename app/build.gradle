@@ -12,8 +12,8 @@ android {
         applicationId 'dev.asl'
         minSdk 35
         targetSdk 35
-        versionCode 6
-        versionName '0.1.5'
+        versionCode 7
+        versionName '0.1.6'
         ndk { abiFilters 'arm64-v8a' }
     }
 
@@ -73,3 +73,35 @@ tasks.register("rebuildOrdinaryCompositor", Exec) {
 verifyOrdinaryCompositor.configure {
     if (aslNativeSource.isPresent()) dependsOn("rebuildOrdinaryCompositor")
 }
+def guestScripts = fileTree("src/main/assets/runtime") {
+    include "**/*.sh", "**/*.py", "asl-devices", "camera-pipewire", "camera-session",
+            "desktop-session", "restore-chinese-catalogs", "terminal.rc", "x11-session"
+}
+def verifyGuestScripts = tasks.register("verifyGuestScripts") {
+    inputs.files(guestScripts)
+    doLast {
+        guestScripts.each { script ->
+            if (script.getText("UTF-8").contains("\r")) {
+                throw new GradleException("Guest script must use LF: " + script)
+            }
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn verifyGuestScripts }
+
+def nativeGuestManifest = rootProject.file("dependencies/runtime/nativeguest-build.json")
+def nativeGuestHashes = new groovy.json.JsonSlurper().parse(nativeGuestManifest).sha256
+def verifyNativeGuest = tasks.register("verifyNativeGuest") {
+    inputs.file(nativeGuestManifest)
+    inputs.files(nativeGuestHashes.keySet().collect { rootProject.file(it) })
+    doLast {
+        nativeGuestHashes.each { path, expected ->
+            def input = rootProject.file(path)
+            byte[] bytes = path.endsWith(".patch")
+                    ? input.getText("UTF-8").replace("\r\n", "\n").getBytes("UTF-8") : input.bytes
+            def actual = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).encodeHex().toString()
+            if (actual != expected) throw new GradleException("NativeGuest build input changed: " + path)
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn verifyNativeGuest }

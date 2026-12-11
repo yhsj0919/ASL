@@ -62,6 +62,13 @@ class UbuntuRuntime(private val context: Context) {
             File(system, "usr/bin/ffmpeg").canExecute()
     }
 
+    private val sharedRuntimeFiles = mapOf(
+        "camera-stream.py" to "opt/asl-camera/stream.py",
+        "camera-pipewire" to "opt/asl-camera/pipewire",
+        "camera-session" to "opt/asl-camera/session",
+        "camera-demand.py" to "opt/asl-camera/demand.py",
+        "linux-notifications.py" to "opt/asl-x11/linux-notifications.py",
+    )
     private val graphicsBuild get() = context.applicationInfo.sourceDir
     private fun graphicsMarker(system: File) = File(system, ".asl-window-components")
     private fun graphicsReady(system: File): Boolean =
@@ -78,7 +85,8 @@ class UbuntuRuntime(private val context: Context) {
             File(system, "opt/asl-x11/libasl-net-if.so").isFile &&
             File(system, "usr/lib/libddnatv-hook.so").isFile &&
             File(system, "usr/lib/libasl-terminal-compat.so").isFile &&
-            File(system, "usr/lib/libddnatv-graphical.so").isFile
+            File(system, "usr/lib/libddnatv-graphical.so").isFile &&
+            sharedRuntimeFiles.values.all { File(system, it).isFile }
 
     private val kwin = KwinPackages(context.assets)
 
@@ -423,6 +431,7 @@ class UbuntuRuntime(private val context: Context) {
         installVirtualCamera(system)
         installPortalConfiguration(system)
         installX11Asset("libddnatv-graphical.so", File(system, "usr/lib/libddnatv-graphical.so"))
+        sharedRuntimeFiles.forEach { (asset, path) -> installX11Asset(asset, File(system, path)) }
         graphicsMarker(system).writeText(graphicsBuild)
     }
 
@@ -709,7 +718,7 @@ class UbuntuRuntime(private val context: Context) {
             listOf("/usr/sbin/update-locale", "LANG=zh_CN.UTF-8", "LANGUAGE=zh_CN"),
             listOf("/usr/bin/fc-cache", "-f"),
             listOf("/usr/bin/bash", "-c", context.assets.open("runtime/restore-chinese-catalogs")
-                .bufferedReader().use { it.readText() }),
+                .bufferedReader().use { it.readText().replace("\r\n", "\n") }),
             listOf("/usr/bin/bash", "-c", "test \"$(LOCPATH=\"\$1\" LC_ALL=zh_CN.UTF-8 locale charmap)\" = UTF-8 && fc-list :lang=zh-cn | grep -q .", "asl-locale", File(system, "opt/asl-locale").path),
         )
         for (command in commands) {

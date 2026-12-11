@@ -216,6 +216,11 @@ fi
 # Use Ubuntu's FreeType ABI with its Fontconfig and HarfBuzz.
 freetype="$DDNATV_ROOT/usr/lib/aarch64-linux-gnu/libfreetype.so.6"
 application_preload="$LD_PRELOAD:$ASL_GETTEXT_LIBRARY:/opt/asl-x11/libasl-sysv-sem.so:/opt/asl-x11/libasl-net-if.so:/opt/asl-x11/libasl-hostname.so:/opt/asl-x11/gtk/libgdk_pixbuf-2.0.so.0:/opt/asl-x11/libasl-xcb-shm.so"
+# Keep the math library paired with the guest glibc when an application bundles an older copy.
+guest_libm="$DDNATV_ROOT/usr/lib/aarch64-linux-gnu/libm.so.6"
+if [[ -r "$guest_libm" ]]; then
+    application_preload="$application_preload:$guest_libm"
+fi
 if [[ -r "$freetype" ]]; then
     application_preload="$application_preload:$freetype"
 fi

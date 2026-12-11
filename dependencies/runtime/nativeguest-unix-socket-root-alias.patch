@@ -1,0 +1,81 @@
+diff --git a/hook/setup.c b/hook/setup.c
+index efd5e40..fa7b02f 100644
+--- a/hook/setup.c
++++ b/hook/setup.c
+@@ -4,6 +4,8 @@
+ // Start-up (DDNATV_ROOT, certificate and time zone defaults), /proc/self/exe, rewrite_path() and
+ // the short names of Unix sockets.
+ 
++#include "../unix-socket-path.h"
++
+ #ifndef DDNATV_HOST_TEST
+ 
+ static char g_real_exe[PATH_MAX] = {0};
+@@ -858,6 +860,8 @@ static const char *rewrite_unix_socket_path(const char *sun_path, char *out_buf,
+ 
+     char full[PATH_MAX];
+     const char *rw = (sun_path[0] == '/') ? rewrite_path(sun_path, full, sizeof(full)) : sun_path;
++    char key[PATH_MAX];
++    rw = unix_socket_key_path(rw, key, sizeof(key));
+     size_t rw_len = strlen(rw);
+ 
+     // If rewritten path fits safely in sockaddr_un.sun_path (usually 108 bytes)
+@@ -888,8 +892,10 @@ static const char *rewrite_unix_socket_path(const char *sun_path, char *out_buf,
+ 
+ static void unlink_mapped_unix_socket(const char *target) {
+     if (!target) return;
++    char key[PATH_MAX];
++    target = unix_socket_key_path(target, key, sizeof(key));
+     size_t t_len = strlen(target);
+-    if (t_len >= 107) {
++    if (t_len >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+         unsigned long long hash = 14695981039346656037ULL;
+         for (const char *p = target; *p; p++) {
+             hash ^= (unsigned char)(*p);
+diff --git a/gosys/gosys.c b/gosys/gosys.c
+index 4a38cf4..0689da5 100644
+--- a/gosys/gosys.c
++++ b/gosys/gosys.c
+@@ -267,6 +267,8 @@ static i64 unmap_prefix(const struct gosys_hdr *h, char *buf, i64 n, int nul) {
+     return n - (i64)rl;
+ }
+ 
++#include "../unix-socket-path.h"
++
+ // ---- Unix sockets ------------------------------------------------------------------------
+ 
+ static void put_hex16(char *out, u64 v) {
+@@ -291,6 +293,8 @@ static i64 with_sockaddr(const struct gosys_hdr *h, u32 *held, i64 nr, i64 a0, i
+     mcopy(orig, (const char *)sa + 2, max);
+     orig[max] = '\0';
+     const char *rw = rw_path(h, orig, slot + SLOT_PATH_B, SLOT_PATH_CAP);
++    char key[SLOT_PATH_CAP];
++    rw = unix_socket_key_path(rw, key, sizeof(key));
+     u64 rl = slen(rw);
+     char *out = slot + SLOT_ARGV;
+     out[0] = 1;
+diff --git a/unix-socket-path.h b/unix-socket-path.h
+new file mode 100644
+--- /dev/null
++++ b/unix-socket-path.h
+@@ -0,0 +1,20 @@
++#ifndef DDNATV_UNIX_SOCKET_PATH_H
++#define DDNATV_UNIX_SOCKET_PATH_H
++
++/* Both Android user-0 spellings refer to the same app files. Keep /data/data
++ * as the socket key so existing listeners in that namespace remain reachable. */
++static inline const char *unix_socket_key_path(const char *path, char *out, unsigned long capacity) {
++    const char from[] = "/data/user/0/";
++    const char to[] = "/data/data/";
++    unsigned long i = 0, n = sizeof(to) - 1;
++    while (from[i] && path[i] == from[i]) ++i;
++    if (from[i] || capacity <= n) return path;
++    for (unsigned long j = 0; j < n; ++j) out[j] = to[j];
++    do {
++        if (n == capacity) return path;
++        out[n++] = path[i];
++    } while (path[i++]);
++    return out;
++}
++
++#endif

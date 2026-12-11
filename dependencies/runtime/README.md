@@ -81,3 +81,15 @@ WeChat login Wayland readback: the client declares geometry 700x950 with buffer 
 ### V4L2 摄像头兼容
 
 ARM64 的 libasl-camera-v4l2.so 基于 PipeWire 1.6.2 的 pipewire-v4l2/src（MIT），应用槽改动见 pipewire-v4l2-app-slots.patch。配套 camera-v4l2-compat.c 与 xcb-shm-compat.c 编进同一个预载库，供启用摄像头的图形会话打开虚拟 /dev/video0。原版 PipeWire Camera Portal 继续使用同一 ASL 发布源。源码出处 https://github.com/PipeWire/pipewire/tree/1.6.2/pipewire-v4l2/src
+
+### Unix socket 路径别名
+
+两个 NativeGuest hook 共用 nativeguest-unix-socket-root-alias.patch，图形版在普通用户和 exec 路径补丁后应用。补丁让 glibc 和静态 Go 在计算 Unix socket 的长度与短路径之前统一 Android 用户 0 的路径拼写。清理长路径时使用同一规则。新版 GCC 与 glibc 构建基础 hook 时，复用普通用户补丁中的未终止字符串告警选项和 openat2 头文件命名规避，保留基础 hook 的身份行为。
+
+小米平板上，同一个 WPS 内嵌浏览器端点在融合模式服务端实际监听 803b1c471e0e73c9，KDE 客户端则尝试 e2e2366f94244bad 并收到 ENOENT。分别以 /data/data 和 /data/user/0 对同一地址计算得到对应键值。设置页也重复连接同一个端点。隔离补丁改用 803b1c471e0e73c9 后，KDE 客户端连接成功。诊断探针未进入 APK。
+
+### 初始化与图形会话的兼容构件
+
+两个 NativeGuest hook 已从固定源码重建，SHA-256 与 APK 原构件及平板安装文件一致。用 `bash build-nativeguest.sh <ASL-Native 源码目录> <输出目录>` 可复现构建。正式打包校验补丁和构件，Ubuntu 首次初始化及升级使用同一套图形组件安装入口。
+
+KDE 与融合会话优先加载 Ubuntu glibc 配套的 libm。WPS CEF 自带的旧 libm 缺少当前 Ubuntu 的 Cairo、CUPS、ALSA 和 systemd 依赖的符号。平板上的依赖检查在加载系统 libm 后通过，测试期间无需替换应用自带文件。初始安装同时部署相机和通知所需的共享脚本，按原有开关按需启动。

@@ -1,2 +1,15 @@
 dependencies/patches/native/asl-native-verified-baseline.patch text eol=lf
 dependencies/patches/native/asl-dmabuf-gpu-acquire.patch text eol=lf
+
+# Preserve guest script line endings in Windows checkouts and git archives.
+app/src/main/assets/runtime/**/*.sh text eol=lf
+app/src/main/assets/runtime/**/*.py text eol=lf
+app/src/main/assets/runtime/asl-devices text eol=lf
+app/src/main/assets/runtime/camera-pipewire text eol=lf
+app/src/main/assets/runtime/camera-session text eol=lf
+app/src/main/assets/runtime/desktop-session text eol=lf
+app/src/main/assets/runtime/restore-chinese-catalogs text eol=lf
+app/src/main/assets/runtime/terminal.rc text eol=lf
+app/src/main/assets/runtime/x11-session text eol=lf
+dependencies/runtime/nativeguest-unix-socket-root-alias.patch text eol=lf
+dependencies/runtime/build-nativeguest.sh text eol=lf

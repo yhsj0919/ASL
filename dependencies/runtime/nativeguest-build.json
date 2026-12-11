@@ -1,0 +1,10 @@
+{
+  "revision": "c6169cba808d82f4d247b00bf01827506c1db54d",
+  "sha256": {
+    "dependencies/runtime/nativeguest-unix-socket-root-alias.patch": "cf3a0d936bd58e84818e3b82b8b53dfeb19b3a950848f0a89a31de888b1b6ecc",
+    "dependencies/runtime/nativeguest-exec-root-alias.patch": "1db5a29497abf5c467622720ffbc95f922b35405dc22753c41d4aea03c1ed418",
+    "dependencies/runtime/nativeguest-ordinary-user.patch": "4d427c92832c3538487a74f66a361eea4109caf4993903501f1e583e6cd8f417",
+    "app/src/main/assets/runtime/libddnatv-hook.so": "56be1a59ad1340a8447b145dbdcee96e211d3623acd90aab5a77a74cd341155e",
+    "app/src/main/assets/runtime/libddnatv-graphical.so": "da76b1a2fa4f3a7af656bb2098a76fd8c18037a70efbaf85b29d2dc8946dc99c"
+  }
+}
