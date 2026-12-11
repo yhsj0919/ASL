@@ -11,6 +11,7 @@ fi
     unset ASL_XWAYLAND_ROOTLESS_XDG ASL_XWAYLAND_KEEP_HOST_SIZE ASL_XWAYLAND_LINEAR_DRI3 ASL_XWAYLAND_CHILD_FLIP
     export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
     export QT_QPA_PLATFORM=wayland
+    export ASL_NESTED_CLIPBOARD=1
     export XDG_DATA_DIRS="/opt/asl-desktop/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
     export KWIN_COMPOSE=O2 KWIN_RENDER_NODES=/dev/mali0 QT_QUICK_BACKEND=software
     # KWin has a Mali GBM backend but cannot advertise a DRM render node here.

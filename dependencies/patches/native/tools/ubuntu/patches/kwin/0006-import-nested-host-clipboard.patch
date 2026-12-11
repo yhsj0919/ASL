@@ -1,0 +1,254 @@
+--- a/src/backends/wayland/wayland_display.h
++++ b/src/backends/wayland/wayland_display.h
+@@ -11,6 +11,7 @@
+ 
+ #include <memory>
+ 
++struct wl_data_device_manager;
+ struct wl_display;
+ struct wl_registry;
+ struct wl_shm;
+@@ -51,6 +52,7 @@
+ class WaylandEventThread;
+ class WaylandLinuxDmabufFeedbackV1;
+ class ColorManager;
++class HostClipboard;
+ 
+ class WaylandDisplay : public QObject
+ {
+@@ -91,6 +93,8 @@
+ 
+     wl_display *m_display = nullptr;
+     wl_registry *m_registry = nullptr;
++    wl_data_device_manager *m_dataDeviceManager = nullptr;
++    std::unique_ptr<HostClipboard> m_hostClipboard;
+     wl_shm *m_shm = nullptr;
+     wp_presentation *m_presentationTime = nullptr;
+     wp_tearing_control_manager_v1 *m_tearingControl = nullptr;
+--- a/src/backends/wayland/wayland_display.cpp
++++ b/src/backends/wayland/wayland_display.cpp
+@@ -9,6 +9,13 @@
+ #include "wayland-client/linuxdmabuf.h"
+ #include "wayland-client/viewporter.h"
+ #include "wayland_logging.h"
++#include "wayland/abstract_data_source.h"
++#include "wayland/display.h"
++#include "wayland/seat.h"
++#include "wayland_server.h"
++
++#include <QPointer>
++#include <QStringList>
+ 
+ #include <KWayland/Client/compositor.h>
+ #include <KWayland/Client/pointerconstraints.h>
+@@ -54,6 +61,179 @@
+ namespace Wayland
+ {
+ 
++class HostClipboardOffer : public AbstractDataSource
++{
++public:
++    explicit HostClipboardOffer(wl_data_offer *offer)
++        : m_offer(offer)
++    {
++        static constexpr wl_data_offer_listener listener = {
++            .offer = [](void *data, wl_data_offer *, const char *mimeType) {
++                static_cast<HostClipboardOffer *>(data)->m_types.append(QString::fromUtf8(mimeType));
++            },
++        };
++        wl_data_offer_add_listener(m_offer, &listener, this);
++    }
++
++    ~HostClipboardOffer() override
++    {
++        Q_EMIT aboutToBeDestroyed();
++        wl_data_offer_destroy(m_offer);
++    }
++
++    void requestData(const QString &mimeType, FileDescriptor fd) override
++    {
++        wl_data_offer_receive(m_offer, mimeType.toUtf8().constData(), fd.get());
++    }
++
++    void cancel() override
++    {
++    }
++
++    QStringList mimeTypes() const override
++    {
++        return m_types;
++    }
++
++private:
++    wl_data_offer *m_offer;
++    QStringList m_types;
++};
++
++class HostClipboard
++{
++public:
++    HostClipboard(wl_data_device_manager *manager, wl_data_device *device)
++        : m_manager(manager)
++        , m_device(device)
++    {
++        static constexpr wl_data_device_listener listener = {
++            .data_offer = [](void *data, wl_data_device *, wl_data_offer *offer) {
++                auto self = static_cast<HostClipboard *>(data);
++                self->m_pending = std::make_unique<HostClipboardOffer>(offer);
++            },
++            .enter = [](void *data, wl_data_device *, uint32_t, wl_surface *, wl_fixed_t, wl_fixed_t, wl_data_offer *offer) {
++                // Drag offers are independent of the clipboard selection.
++                if (offer) {
++                    static_cast<HostClipboard *>(data)->m_pending.reset();
++                }
++            },
++            .leave = [](void *, wl_data_device *) {},
++            .motion = [](void *, wl_data_device *, uint32_t, wl_fixed_t, wl_fixed_t) {},
++            .drop = [](void *, wl_data_device *) {},
++            .selection = [](void *data, wl_data_device *, wl_data_offer *offer) {
++                static_cast<HostClipboard *>(data)->setSelection(offer);
++            },
++        };
++        wl_data_device_add_listener(m_device, &listener, this);
++    }
++
++    ~HostClipboard()
++    {
++        QObject::disconnect(m_selectionConnection);
++        for (auto it = m_exports.cbegin(); it != m_exports.cend(); ++it) {
++            wl_data_source_destroy(it.key());
++            delete it.value();
++        }
++        wl_data_device_destroy(m_device);
++    }
++
++private:
++    void exportSelection(AbstractDataSource *selection)
++    {
++        if (!selection || selection == m_importing || selection == m_selection.get()) {
++            return;
++        }
++        const auto types = selection->mimeTypes();
++        if (types.contains(QStringLiteral("x-kde-passwordManagerHint"))) {
++            return;
++        }
++        QStringList plain;
++        for (const auto &type : types) {
++            if (type == QStringLiteral("text/plain;charset=utf-8") || type == QStringLiteral("text/plain") || type == QStringLiteral("UTF8_STRING")) {
++                plain.append(type);
++            }
++        }
++        if (plain.isEmpty()) {
++            return;
++        }
++
++        auto source = wl_data_device_manager_create_data_source(m_manager);
++        auto exportOffer = new ExportOffer{this, selection};
++        m_exports.insert(source, exportOffer);
++        static constexpr wl_data_source_listener listener = {
++            .target = [](void *, wl_data_source *, const char *) {},
++            .send = [](void *data, wl_data_source *, const char *type, int32_t fd) {
++                auto offer = static_cast<ExportOffer *>(data);
++                FileDescriptor target(fd);
++                const auto mime = QString::fromUtf8(type);
++                if (offer->selection && mime != echoMime()) {
++                    offer->selection->requestData(mime, std::move(target));
++                }
++            },
++            .cancelled = [](void *data, wl_data_source *source) {
++                auto offer = static_cast<ExportOffer *>(data);
++                offer->owner->m_exports.remove(source);
++                delete offer;
++                wl_data_source_destroy(source);
++            },
++        };
++        wl_data_source_add_listener(source, &listener, exportOffer);
++        for (const auto &type : plain) {
++            wl_data_source_offer(source, type.toUtf8().constData());
++        }
++        wl_data_source_offer(source, echoMime().toUtf8().constData());
++        // ASL's private outer seat accepts synthetic selection updates without an input serial.
++        wl_data_device_set_selection(m_device, source, 0);
++    }
++
++    struct ExportOffer {
++        HostClipboard *owner;
++        QPointer<AbstractDataSource> selection;
++    };
++
++    static QString echoMime()
++    {
++        return QStringLiteral("application/x-asl-nested-clipboard-origin");
++    }
++
++    void setSelection(wl_data_offer *offer)
++    {
++        auto server = waylandServer();
++        auto seat = server ? server->seat() : nullptr;
++        if (seat && !m_seat && qEnvironmentVariableIsSet("ASL_NESTED_CLIPBOARD")) {
++            m_seat = seat;
++            m_selectionConnection = QObject::connect(seat, &SeatInterface::selectionChanged, seat, [this](AbstractDataSource *source) {
++                exportSelection(source);
++            });
++        }
++        if (seat && offer && m_pending) {
++            if (m_pending->mimeTypes().contains(echoMime())) {
++                m_pending.reset();
++                return;
++            }
++            m_importing = m_pending.get();
++            seat->setSelection(m_importing, seat->display()->nextSerial());
++            m_selection = std::move(m_pending);
++            m_importing = nullptr;
++        } else if (!offer && m_selection) {
++            if (seat && seat->selection() == m_selection.get()) {
++                seat->setSelection(nullptr, seat->display()->nextSerial());
++            }
++            m_selection.reset();
++        }
++    }
++
++    wl_data_device_manager *m_manager;
++    wl_data_device *m_device;
++    QPointer<SeatInterface> m_seat;
++    QHash<wl_data_source *, ExportOffer *> m_exports;
++    QMetaObject::Connection m_selectionConnection;
++    AbstractDataSource *m_importing = nullptr;
++    std::unique_ptr<HostClipboardOffer> m_pending;
++    std::unique_ptr<HostClipboardOffer> m_selection;
++};
++
+ class WaylandEventThread : public QThread
+ {
+     Q_OBJECT
+@@ -170,6 +350,11 @@
+ {
+     m_eventThread->stop();
+     m_eventThread.reset();
++
++    m_hostClipboard.reset();
++    if (m_dataDeviceManager) {
++        wl_data_device_manager_destroy(m_dataDeviceManager);
++    }
+ 
+     m_compositor.reset();
+     m_subCompositor.reset();
+@@ -277,6 +462,9 @@
+         qCWarning(KWIN_WAYLAND_BACKEND, "zwp_keyboard_shortcuts_inhibit_manager_v1 isn't supported by the host compositor");
+         // Not fatal, can live without it.
+     }
++    if (m_dataDeviceManager) {
++        m_hostClipboard = std::make_unique<HostClipboard>(m_dataDeviceManager, wl_data_device_manager_get_data_device(m_dataDeviceManager, *m_seat));
++    }
+     return true;
+ }
+ 
+@@ -387,6 +575,8 @@
+         display->m_compositor->setup(static_cast<wl_compositor *>(wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 4u))));
+     } else if (strcmp(interface, wl_shm_interface.name) == 0) {
+         display->m_shm = static_cast<wl_shm *>(wl_registry_bind(registry, name, &wl_shm_interface, std::min(version, 1u)));
++    } else if (strcmp(interface, wl_data_device_manager_interface.name) == 0) {
++        display->m_dataDeviceManager = static_cast<wl_data_device_manager *>(wl_registry_bind(registry, name, &wl_data_device_manager_interface, 1));
+     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
+         display->m_seat = std::make_unique<KWayland::Client::Seat>();
+         display->m_seat->setup(static_cast<wl_seat *>(wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 5u))));

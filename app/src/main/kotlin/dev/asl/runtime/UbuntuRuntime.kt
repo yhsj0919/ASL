@@ -91,7 +91,7 @@ class UbuntuRuntime(private val context: Context) {
     private val kwin = KwinPackages(context.assets)
 
     val upgradeSteps get() = buildList {
-        if (kwin.needsUpgrade(root)) add(InstallStep.KWIN)
+        if (kwin.needsUpgrade(root) || desktopNeedsMedia()) add(InstallStep.KWIN)
         if (!chineseReady) add(InstallStep.CHINESE)
         if (!ffmpegReady) add(InstallStep.FFMPEG)
         if (!graphicsReady(root)) add(InstallStep.XWAYLAND)
@@ -117,6 +117,13 @@ class UbuntuRuntime(private val context: Context) {
             if (kwin.needsUpgrade(root)) {
                 report(InstallStep.KWIN, null)
                 installKwin(root)
+            }
+            if (desktopNeedsMedia()) {
+                report(InstallStep.KWIN, null)
+                val (code, output) = packageCommand(AptPackages(this).installCommand(
+                    desktopMediaPackages, "-o", "DPkg::Lock::Timeout=120",
+                ), root)
+                check(code == 0 && !desktopNeedsMedia()) { "桌面音视频组件安装失败\n$output" }
             }
             prepareTerminalPrompt(root)
             DesktopLaunchSettings.settingsChanged(context)
@@ -464,12 +471,25 @@ class UbuntuRuntime(private val context: Context) {
         listOf("startplasma-wayland", "kwin_wayland", "plasmashell").all { File(root, "usr/bin/$it").canExecute() } &&
             File(root, "usr/lib/aarch64-linux-gnu/qt5/plugins/platforms/libqwayland-generic.so").isFile
 
+    private val desktopMediaPackages = listOf(
+        "pipewire", "wireplumber", "gstreamer1.0-tools", "gstreamer1.0-plugins-good",
+        "gstreamer1.0-plugins-bad", "gstreamer1.0-pipewire", "xdg-desktop-portal",
+    )
+
+    private fun desktopNeedsMedia() = desktopInstalled() && listOf(
+        "usr/bin/pipewire", "usr/bin/wireplumber", "usr/bin/gst-launch-1.0",
+        "usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstpipewire.so",
+        "usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstjpeg.so",
+        "usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstjpegformat.so",
+        "usr/libexec/xdg-desktop-portal",
+    ).any { !File(root, it).isFile }
+
     internal fun installDesktop(onDownloadSize: (Long) -> Unit, onOutput: (String) -> Unit) {
         val packages = listOf(
-            "plasma-desktop", "plasma-workspace", "kwin-wayland", "kscreen", "systemsettings",
+            "plasma-desktop", "plasma-workspace", "kscreen", "systemsettings",
             "plasma-pa", "dolphin", "kio-extras", "konsole", "kate", "ark", "kde-spectacle",
             "xdg-desktop-portal-kde", "xdg-user-dirs", "qtwayland5",
-        )
+        ) + desktopMediaPackages + kwin.stage(root)
         val apt = AptPackages(this)
         val downloads = try {
             apt.preview(packages, "-o", "Debug::NoLocking=1")
@@ -483,7 +503,8 @@ class UbuntuRuntime(private val context: Context) {
             "-o", "DPkg::Options::=--path-exclude=/etc/sudoers.d/README",
         ), root, onOutput = onOutput)
         check(code == 0 && desktopInstalled()) { "桌面组件安装失败\n$output" }
-        if (kwin.needsUpgrade(root)) installKwin(root)
+        kwin.finish(root) { arguments -> packageCommand(arguments, root) }
+        dev.asl.notifications.LinuxNotifications.start(context)
     }
 
     internal fun openX11(
@@ -820,31 +841,45 @@ class UbuntuRuntime(private val context: Context) {
                 coproc BUS { exec dbus-daemon --session --address="${'$'}DBUS_SESSION_BUS_ADDRESS" --nofork --print-address; }
                 bus_pid=${'$'}BUS_PID
                 read -r address <&"${'$'}{BUS[0]}" || exit 1
-                coproc MEDIA {
-                    if command -v pipewire >/dev/null && command -v wireplumber >/dev/null; then
-                        mkdir -p -m 700 "${'$'}PIPEWIRE_RUNTIME_DIR"
-                        export XDG_RUNTIME_DIR="${'$'}PIPEWIRE_RUNTIME_DIR"
-                        pipewire &
-                        pw_pid=${'$'}!
-                        for ((attempt=0; attempt<50; attempt++)); do
-                            if pw-cli info 0 >/dev/null 2>&1; then break; fi
-                            sleep .1
-                        done
-                        wireplumber &
-                        wp_pid=${'$'}!
-                        trap 'kill "${'$'}pw_pid" "${'$'}wp_pid" 2>/dev/null || true; wait || true' EXIT
-                        trap 'exit 0' TERM INT
-                        wait -n
-                    fi
-                }
-                media_pid=${'$'}{MEDIA_PID:-}
-                trap 'if [ -n "${'$'}media_pid" ]; then kill "${'$'}media_pid" 2>/dev/null || true; fi; kill "${'$'}bus_pid" 2>/dev/null || true' EXIT
+                trap 'kill "${'$'}bus_pid" 2>/dev/null || true' EXIT
                 trap 'exit 0' TERM INT
                 /usr/bin/python3 /opt/asl-x11/linux-notifications.py
             """.trimIndent().replace("\\$", "$"),
         )).directory(shell.directory).redirectError(log).also {
             it.environment().putAll(shell.environment)
         }.start()
+    }
+
+    internal fun startSharedMedia(): Process? {
+        if (!File(root, "usr/bin/pipewire").canExecute() ||
+            !File(root, "usr/bin/wireplumber").canExecute()) return null
+        val shell = shell(root)
+        return ProcessBuilder(shell.command + listOf(
+            "-c", """
+                set -e
+                mkdir -p -m 700 "${'$'}PIPEWIRE_RUNTIME_DIR"
+                export XDG_RUNTIME_DIR="${'$'}PIPEWIRE_RUNTIME_DIR"
+                for ((attempt=0; attempt<50; attempt++)); do
+                    if dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null 2>&1; then break; fi
+                    sleep .1
+                done
+                pipewire &
+                pw_pid=${'$'}!
+                trap 'kill "${'$'}pw_pid" ${'$'}{wp_pid:+"${'$'}wp_pid"} 2>/dev/null || true; wait || true' EXIT
+                trap 'exit 0' TERM INT
+                for ((attempt=0; attempt<50; attempt++)); do
+                    if pw-cli info 0 >/dev/null 2>&1; then break; fi
+                    kill -0 "${'$'}pw_pid" || exit 1
+                    sleep .1
+                done
+                pw-cli info 0 >/dev/null
+                wireplumber &
+                wp_pid=${'$'}!
+                wait -n
+            """.trimIndent(),
+        )).directory(shell.directory).redirectErrorStream(true)
+            .redirectOutput(File(context.filesDir, "linux-media.log"))
+            .also { it.environment().putAll(shell.environment) }.start()
     }
 
     private fun terminalPreload(system: File, hook: String): String {

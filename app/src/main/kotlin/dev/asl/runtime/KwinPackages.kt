@@ -5,9 +5,11 @@ import java.io.File
 
 internal class KwinPackages(private val assets: AssetManager) {
     private val packageNames = setOf("kwin-common", "kwin-data", "kwin-wayland", "libkwin6")
-    private val previousVersions = setOf("4:6.6.7-0ubuntu0.1", "4:6.6.7-0ubuntu0.1+droiddeck1")
-    private val version = "4:6.6.7-0ubuntu0.1+droiddeck1+asl1"
+    private val previousVersions = setOf("4:6.6.7-0ubuntu0.1", "4:6.6.7-0ubuntu0.1+droiddeck1", "4:6.6.7-0ubuntu0.1+droiddeck1+asl1")
+    private val version = "4:6.6.7-0ubuntu0.1+droiddeck1+asl2"
     private val assetNames = assets.list("runtime/kwin").orEmpty().filter { it.endsWith(".deb") }.sorted()
+
+    private val cachePath = "var/cache/asl-kwin"
 
     private data class PackageState(val version: String, val status: String)
 
@@ -51,32 +53,35 @@ internal class KwinPackages(private val assets: AssetManager) {
             })
     }
 
-    fun install(system: File, run: (List<String>) -> Pair<Int, String>) {
+    fun stage(system: File): List<String> {
         check(assetNames.map { it.substringBefore('_') }.toSet() == packageNames) { "KWin 更新包不齐全" }
-        val path = "var/cache/asl-kwin"
-        val directory = File(system, path)
-        val installed = versions(system)
-        val needsInstall = installed.keys != packageNames || installed.values.any {
-            it.version != version || !it.status.endsWith(" ok installed")
-        }
-        if (needsInstall) {
-            directory.mkdirs()
-            for (name in assetNames) {
-                assets.open("runtime/kwin/$name").use { input ->
-                    File(directory, name).outputStream().use { input.copyTo(it) }
-                }
+        val directory = File(system, cachePath).apply { mkdirs() }
+        return assetNames.map { name ->
+            assets.open("runtime/kwin/$name").use { input ->
+                File(directory, name).outputStream().use { input.copyTo(it) }
             }
-            val (code, output) = run(
-                listOf("/usr/bin/dpkg", "--force-confold", "-i") + assetNames.map { "/$path/$it" },
-            )
+            "/$cachePath/$name"
+        }
+    }
+
+    fun install(system: File, run: (List<String>) -> Pair<Int, String>) {
+        val installed = versions(system)
+        if (installed.keys != packageNames || installed.values.any {
+                it.version != version || !it.status.endsWith(" ok installed")
+            }) {
+            val (code, output) = run(listOf("/usr/bin/dpkg", "--force-confold", "-i") + stage(system))
             check(code == 0) { "KWin 更新失败\n$output" }
         }
+        finish(system, run)
+    }
+
+    fun finish(system: File, run: (List<String>) -> Pair<Int, String>) {
         val (holdCode, holdOutput) = run(listOf("/usr/bin/apt-mark", "hold") + packageNames.sorted())
         check(holdCode == 0) { "KWin 版本锁定失败\n$holdOutput" }
         val upgraded = versions(system)
         check(upgraded.keys == packageNames && upgraded.values.all {
             it.version == version && it.status == "hold ok installed"
         }) { "KWin 版本校验失败" }
-        for (name in assetNames) File(directory, name).delete()
+        for (name in assetNames) File(system, "$cachePath/$name").delete()
     }
 }

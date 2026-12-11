@@ -48,6 +48,7 @@ internal object LinuxNotifications {
         start(context)
     }
 
+    private var mediaProcess: Process? = null
     private var process: Process? = null
     private var output: java.io.BufferedWriter? = null
 
@@ -73,18 +74,20 @@ internal object LinuxNotifications {
         if (!trayEnabled(app)) clear(manager, trayTag)
         if (media == null) media = LinuxMedia(app, ::send)
         if (!mediaEnabled(app)) media?.clear()
+        val runtime = UbuntuRuntime(app)
+        if (!runtime.installed) return
         if (process?.isAlive == true) {
+            startMedia(runtime)
             send(JSONObject().put("enabled", enabled(app)))
             send(JSONObject().put("mediaEnabled", mediaEnabled(app)))
             send(JSONObject().put("trayEnabled", trayEnabled(app)))
             return
         }
-        val runtime = UbuntuRuntime(app)
-        if (!runtime.installed) return
         try {
             val child = runtime.startNotificationBus(File(app.filesDir, "linux-notifications.log"))
             process = child
             output = child.outputStream.bufferedWriter()
+            startMedia(runtime)
             send(JSONObject().put("enabled", enabled(app)))
             send(JSONObject().put("mediaEnabled", mediaEnabled(app)))
             send(JSONObject().put("trayEnabled", trayEnabled(app)))
@@ -119,6 +122,15 @@ internal object LinuxNotifications {
             }.apply { name = "asl-linux-notifications"; start() }
         } catch (error: java.io.IOException) {
             android.util.Log.e("ASL", "Could not start Linux notification bridge", error)
+        }
+    }
+
+    private fun startMedia(runtime: UbuntuRuntime) {
+        if (mediaProcess?.isAlive == true) return
+        try {
+            mediaProcess = runtime.startSharedMedia()
+        } catch (error: java.io.IOException) {
+            android.util.Log.e("ASL", "Could not start Linux media service", error)
         }
     }
 

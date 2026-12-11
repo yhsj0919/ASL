@@ -4,12 +4,14 @@ ASL 在 Android 上运行 Ubuntu ARM64。Linux 应用可以作为独立 Android 
 
 ## 开始使用
 
-- 当前正式版为 **v0.1.6**，适用于 ARM64 设备，最低支持 Android 15（API 35）。已安装旧版的用户可以覆盖安装。主要真机验证在小米平板上完成。 [下载 APK 与 SHA-256](https://github.com/yhsj0919/ASL/releases/tag/v0.1.6)
+- 当前正式版为 **v0.1.7**，适用于 ARM64 设备，最低支持 Android 15（API 35）。已安装旧版的用户可以覆盖安装。主要真机验证在小米平板上完成。 [下载 APK 与 SHA-256](https://github.com/yhsj0919/ASL/releases/tag/v0.1.7)
 - 首次打开时，ASL 会显示 Ubuntu 镜像的下载量、总大小和进度，完成 SHA-256 校验、基础组件及简体中文支持安装后，检查 Linux 命令执行和文件读写。当前使用 ASL 发布的 Ubuntu ARM64 镜像，内置带 ASL 补丁的 Xwayland 24.1.15。 [Ubuntu 镜像与独立 KDE 包](https://github.com/yhsj0919/ASL-Runtime/releases/tag/ubuntu-r1-asl-kwin1-xwayland1)
 - 初始化后可从「终端」进入 Ubuntu，从「融合应用」启动 Linux 软件或添加桌面快捷方式。「软件包商店」可搜索和安装软件，也可选择本地 `.deb`。离线安装取决于本机是否已具备所需依赖。
 - KDE 是可选组件。在「桌面」页点「安装桌面组件」可按需安装，页面显示预计下载量、下载进度和配置进度。断开桌面显示后，内部任务可继续运行，可以从「桌面」页明确结束会话。
 
-## v0.1.6 兼容性
+## v0.1.7 兼容性
+
+- KDE 使用带双向纯文本剪贴板桥接的 KWin 6.6.7，复用 ASL 的共享存储、音频输出、麦克风和摄像头开关。首次安装桌面和已有环境升级均从 APK 安装配套的 KWin 包。
 
 - 修复首次初始化安装中文支持时的脚本换行错误。首次初始化和已有环境升级均部署共享图形组件、相机和通知所需文件。
 - KDE 与融合模式共用 `/usr/bin/Xwayland`。图形会话加载与 Ubuntu glibc 配套的 `libm`，已在小米平板复测 WPS 登录页和设置页。
