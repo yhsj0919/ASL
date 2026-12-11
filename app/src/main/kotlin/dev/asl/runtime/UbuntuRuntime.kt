@@ -77,6 +77,7 @@ class UbuntuRuntime(private val context: Context) {
             File(system, "opt/asl-x11/libasl-sysv-sem.so").isFile &&
             File(system, "opt/asl-x11/libasl-net-if.so").isFile &&
             File(system, "usr/lib/libddnatv-hook.so").isFile &&
+            File(system, "usr/lib/libasl-terminal-compat.so").isFile &&
             File(system, "usr/lib/libddnatv-graphical.so").isFile
 
     private val kwin = KwinPackages(context.assets)
@@ -399,6 +400,7 @@ class UbuntuRuntime(private val context: Context) {
     private fun installWindowComponents(system: File) {
         if (graphicsReady(system)) return
         installX11Asset("libddnatv-hook.so", File(system, "usr/lib/libddnatv-hook.so"))
+        installX11Asset("libasl-terminal-compat.so", File(system, "usr/lib/libasl-terminal-compat.so"))
         XwaylandPackage.install(context.assets, system) { packageCommand(it, system) }
         val component = File(system, "opt/asl-x11")
         val gtk = File(component, "gtk")
@@ -518,7 +520,7 @@ class UbuntuRuntime(private val context: Context) {
                     it.environment().putAll(graphics.environment())
                     codec?.let { bridge -> it.environment().putAll(bridge.environment()) }
                     it.environment()["DDNATV_REAL_IDENTITY"] = "1"
-                    it.environment()["LD_PRELOAD"] = graphicalHook.path
+                    it.environment()["LD_PRELOAD"] = terminalPreload(root, graphicalHook.path)
                     it.environment()["LOGNAME"] = "asl"
                     val hostname = android.os.Build.MODEL
                         .replace(Regex("[^A-Za-z0-9-]+"), "-").trim('-').take(63).trimEnd('-')
@@ -566,8 +568,15 @@ class UbuntuRuntime(private val context: Context) {
         val bashrc = File(system, "home/asl/.bashrc")
         if (Files.isSymbolicLink(bashrc.toPath())) return
         val customPrompt = Regex("""^\s*(?:(?:export|readonly|declare|local)\s+)?PS1\s*=""")
-        if (bashrc.isFile && bashrc.useLines { lines -> lines.any { customPrompt.containsMatchIn(it) } }) return
-        bashrc.appendText("\nPS1='\\u:\\W\\$ '\n")
+        val defaultPrompt = "PS1='\\u:\\W\\$ '"
+        val homeCheck = """if [[ "." -ef "${'$'}HOME" && "${'$'}PWD" != "${'$'}HOME" ]]; then cd -- "${'$'}HOME"; fi"""
+        val lines = if (bashrc.isFile) bashrc.readLines() else emptyList()
+        if (homeCheck in lines) return
+        if (defaultPrompt in lines) {
+            bashrc.appendText("\n" + homeCheck + "\n")
+        } else if (lines.none { customPrompt.containsMatchIn(it) }) {
+            bashrc.appendText("\n" + homeCheck + "\n" + defaultPrompt + "\n")
+        }
     }
 
     @Synchronized
@@ -829,6 +838,11 @@ class UbuntuRuntime(private val context: Context) {
         }.start()
     }
 
+    private fun terminalPreload(system: File, hook: String): String {
+        val compat = File(system, "usr/lib/libasl-terminal-compat.so")
+        return if (compat.isFile) "$hook:${compat.path}" else hook
+    }
+
     private fun shell(system: File): Shell {
         UbuntuDns.refresh(context, system)
         // Android restricts its /dev/shm. Share an app-private directory across Linux sessions.
@@ -871,7 +885,7 @@ class UbuntuRuntime(private val context: Context) {
                 "DDNATV_EXEC" to exec.path,
                 "DDNATV_REAL_EXE" to shell.path,
                 "DDNATV_BINDS" to binds,
-                "LD_PRELOAD" to File(system, "usr/lib/libddnatv-hook.so").path,
+                "LD_PRELOAD" to terminalPreload(system, File(system, "usr/lib/libddnatv-hook.so").path),
                 // The guest loader must see the private companion libraries used by these distro modules.
                 "LD_LIBRARY_PATH" to listOf("pulseaudio", "libproxy").joinToString(":") {
                     File(system, "usr/lib/aarch64-linux-gnu/$it").path
@@ -883,7 +897,7 @@ class UbuntuRuntime(private val context: Context) {
                 "ASL_SENSOR_SOCKET" to "${context.packageName}-motion-sensors",
                 "PULSE_SERVER" to "unix:" + dev.asl.audio.LinuxAudioOutput.socket(context).path,
                 "DBUS_SESSION_BUS_ADDRESS" to "unix:abstract=${context.packageName}-ubuntu-session",
-                "HOME" to "/home/asl", "SHELL" to "/bin/bash", "XDG_CURRENT_DESKTOP" to "ASL", "USER" to "asl", "TERM" to "xterm-256color",
+                "HOME" to "/home/asl", "PWD" to "/home/asl", "SHELL" to "/bin/bash", "XDG_CURRENT_DESKTOP" to "ASL", "USER" to "asl", "TERM" to "xterm-256color",
                 "LANG" to (if (chinese) "zh_CN.UTF-8" else "C.UTF-8"), "TMPDIR" to "/tmp",
             ) + if (chinese) mapOf("LANGUAGE" to "zh_CN", "LOCPATH" to File(system, "opt/asl-locale").path) else emptyMap(),
         )
