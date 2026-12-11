@@ -1,12 +1,19 @@
 # ASL · Linux 子系统
 
-ASL 在 Android 上运行 Ubuntu ARM64，并把 Linux 应用显示为独立的 Android 窗口。运行时基于 DroidDeck 的原生 Linux 用户空间方案。Android 界面使用 Jetpack Compose 和 Miuix。
+ASL 在 Android 上运行 Ubuntu ARM64。Linux 应用可以作为独立 Android 窗口运行，也可以在按需安装的 KDE Plasma 桌面中使用。运行时基于 DroidDeck 的原生 Linux 用户空间方案。Android 界面使用 Jetpack Compose 和 Miuix。
 
 ## 开始使用
 
-- 当前构建面向 ARM64 设备，最低支持 Android 15（API 35）。主要真机验证在小米平板上完成。
-- 首次打开时，ASL 会下载并校验 Ubuntu 镜像、安装基础组件，然后检查 Ubuntu 的命令执行和文件读写。初始化包内锁定 Ubuntu 镜像版本和 SHA-256，下载走 ASL 发布页。当前镜像为 DroidDeck-Components 的 Ubuntu ARM64 rc7 原件。[ASL 镜像下载](https://github.com/yhsj0919/ASL-Runtime/releases/tag/ubuntu-r1-rc7)
-- 初始化后可从「终端」进入 Ubuntu，从「应用」启动 Linux 软件、添加桌面快捷方式或选择本地 `.deb` 安装。离线安装能否完成取决于本机是否具备软件包所需的依赖。
+- 当前正式版为 **v0.1.6**，适用于 ARM64 设备，最低支持 Android 15（API 35）。已安装旧版的用户可以覆盖安装。主要真机验证在小米平板上完成。 [下载 APK 与 SHA-256](https://github.com/yhsj0919/ASL/releases/tag/v0.1.6)
+- 首次打开时，ASL 会显示 Ubuntu 镜像的下载量、总大小和进度，完成 SHA-256 校验、基础组件及简体中文支持安装后，检查 Linux 命令执行和文件读写。当前使用 ASL 发布的 Ubuntu ARM64 镜像，内置带 ASL 补丁的 Xwayland 24.1.15。 [Ubuntu 镜像与独立 KDE 包](https://github.com/yhsj0919/ASL-Runtime/releases/tag/ubuntu-r1-asl-kwin1-xwayland1)
+- 初始化后可从「终端」进入 Ubuntu，从「融合应用」启动 Linux 软件或添加桌面快捷方式。「软件包商店」可搜索和安装软件，也可选择本地 `.deb`。离线安装取决于本机是否已具备所需依赖。
+- KDE 是可选组件。在「桌面」页点「安装桌面组件」可按需安装，页面显示预计下载量、下载进度和配置进度。断开桌面显示后，内部任务可继续运行，可以从「桌面」页明确结束会话。
+
+## v0.1.6 兼容性
+
+- 修复首次初始化安装中文支持时的脚本换行错误。首次初始化和已有环境升级均部署共享图形组件、相机和通知所需文件。
+- KDE 与融合模式共用 `/usr/bin/Xwayland`。图形会话加载与 Ubuntu glibc 配套的 `libm`，已在小米平板复测 WPS 登录页和设置页。
+- Konsole 和内置终端能够在 Android 拒绝新版终端查询时回退到旧接口。小米平板已验证提示符、命令编辑和执行。 [运行时与补丁说明](dependencies/runtime/README.md)
 
 ## 窗口、图形与设备互通
 
@@ -47,7 +54,7 @@ ASL 在 Android 上运行 Ubuntu ARM64，并把 Linux 应用显示为独立的 A
 
 感谢这些项目的维护者、贡献者，以及参与真机反馈和回归验证的用户。
 
-- Linux 运行时、Wayland 合成器和部分宿主桥接沿用 DroidDeck 的实现，Ubuntu ARM64 镜像沿用 DroidDeck-Components 的发行构件并保留原始校验值。[DroidDeck](https://github.com/Droid-Deck/DroidDeck) · [DroidDeck-Components](https://github.com/Droid-Deck/DroidDeck-Components) · [Ubuntu](https://ubuntu.com/)
+- Linux 运行时、Wayland 合成器和部分宿主桥接沿用 DroidDeck 的实现，Ubuntu 镜像构建借鉴 DroidDeck-Components 的发行流程，ASL 发布自己的 Ubuntu ARM64 镜像与校验值。[DroidDeck](https://github.com/Droid-Deck/DroidDeck) · [DroidDeck-Components](https://github.com/Droid-Deck/DroidDeck-Components) · [Ubuntu](https://ubuntu.com/)
 - 图形链路使用 Xwayland、Mesa 和 virglrenderer。Manet 提供 Mali Vulkan 驱动路径，MaliBridge 提供独立的实验性桥接后端。[X.Org](https://www.x.org/) · [Mesa](https://mesa3d.org/) · [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) · [Manet](https://github.com/DsoTsin/mesa-manet) · [MaliBridge](https://github.com/ASEbrahim/MaliBridge)
 - 内置终端复用 Termux 的终端组件，Android 界面使用 Compose 和 Miuix。初始化和设置的组织参考了 Linuxhub 和旧版 ALR。[Termux](https://github.com/termux/termux-app) · [Jetpack Compose](https://developer.android.com/compose) · [Miuix](https://github.com/compose-miuix-ui/miuix) · [Linuxhub](https://github.com/xishanp/Linuxhub) · [ALR 迁移记录](docs/alr-migration.md)
 - 音视频和设备互通使用 FFmpeg、libva、PulseAudio、PipeWire 等项目提供的接口和组件。[FFmpeg](https://ffmpeg.org/) · [libva](https://github.com/intel/libva) · [PulseAudio](https://www.freedesktop.org/wiki/Software/PulseAudio/) · [PipeWire](https://pipewire.org/)
