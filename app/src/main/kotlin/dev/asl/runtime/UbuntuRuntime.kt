@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Environment
 import android.system.Os
-import dev.asl.setup.XwaylandInstaller
 import java.io.File
 import java.net.URL
 import java.nio.file.Files
@@ -27,6 +26,11 @@ enum class InstallStep(val title: String, val description: String) {
     FFMPEG("安装 FFmpeg", "安装 ASL 维护的 FFmpeg 和配套库"),
     KWIN("更新 KDE 窗口管理器", "安装新版 KWin 和与之配套的库"),
     CHECK("检查运行时", "启动 Ubuntu 命令并验证文件读写"),
+}
+
+data class UbuntuDownloadProgress(val bytes: Long, val totalBytes: Long?) {
+    val fraction: Float?
+        get() = totalBytes?.let { (bytes.toDouble() / it).toFloat().coerceIn(0f, 1f) }
 }
 
 class UbuntuRuntime(private val context: Context) {
@@ -62,7 +66,7 @@ class UbuntuRuntime(private val context: Context) {
     private fun graphicsMarker(system: File) = File(system, ".asl-window-components")
     private fun graphicsReady(system: File): Boolean =
         graphicsMarker(system).takeIf { it.isFile }?.readText() == graphicsBuild &&
-            File(system, "opt/asl-x11/Xwayland").canExecute() &&
+            File(system, "usr/bin/Xwayland").canExecute() &&
             File(system, "opt/asl-x11/gtk/window.css").isFile &&
             File(system, "opt/asl-x11/gtk/libasl-gtk-session-theme.so").isFile &&
             File(system, "usr/share/xdg-desktop-portal/portals/asl-appearance.portal").isFile &&
@@ -90,7 +94,7 @@ class UbuntuRuntime(private val context: Context) {
     val installed get() = File(root, ".asl-ready").isFile
 
     @Synchronized
-    fun install(report: (InstallStep, Float?) -> Unit) {
+    fun install(report: (InstallStep, UbuntuDownloadProgress?) -> Unit) {
         if (installed) {
             if (!chineseReady) {
                 report(InstallStep.CHINESE, null)
@@ -113,33 +117,31 @@ class UbuntuRuntime(private val context: Context) {
         val release = JSONObject(context.assets.open("runtime/ubuntu-image.json").bufferedReader().use { it.readText() })
         val checksum = release.getString("sha256")
         require(checksum.matches(Regex("[0-9a-fA-F]{64}"))) { "发行信息中的 SHA-256 无效" }
-        val size = release.optLong("size")
+        val size = release.optLong("size").takeIf { it > 0 }
         val version = release.getString("version")
         val archive = File(download.parentFile, "ubuntu-$checksum.tar.zst")
 
-        report(InstallStep.DOWNLOAD, null)
+        report(InstallStep.DOWNLOAD, UbuntuDownloadProgress(0, size))
         if (!archive.isFile) {
             url(release.getString("url")).use { input ->
                 download.outputStream().buffered().use { output ->
                     var total = 0L
                     val buffer = ByteArray(128 * 1024)
-                    var last = -1
+                    var lastReported = 0L
                     while (true) {
                         val read = input.read(buffer)
                         if (read < 0) break
                         output.write(buffer, 0, read)
                         total += read
-                        if (size > 0) {
-                            val percent = (total * 100 / size).toInt().coerceAtMost(100)
-                            if (percent != last) {
-                                report(InstallStep.DOWNLOAD, percent / 100f)
-                                last = percent
-                            }
+                        if (total - lastReported >= 1024 * 1024 || total == size) {
+                            report(InstallStep.DOWNLOAD, UbuntuDownloadProgress(total, size))
+                            lastReported = total
                         }
                     }
                 }
             }
             Os.rename(download.path, archive.path)
+            report(InstallStep.DOWNLOAD, UbuntuDownloadProgress(archive.length(), size))
         }
 
         report(InstallStep.VERIFY, null)
@@ -171,7 +173,7 @@ class UbuntuRuntime(private val context: Context) {
         installFfmpeg(staging, report)
         report(InstallStep.CHECK, null)
         val terminal = shell(staging)
-        val probe = ProcessBuilder(terminal.command + listOf("-c", "set -e; p=$(mktemp); trap 'rm -f \"\$p\"' EXIT; printf ASL > \"\$p\"; test \"\$(cat \"\$p\")\" = ASL; test -x /opt/asl-x11/Xwayland; grep -q '^ID=ubuntu' /etc/os-release"))
+        val probe = ProcessBuilder(terminal.command + listOf("-c", "set -e; p=$(mktemp); trap 'rm -f \"\$p\"' EXIT; printf ASL > \"\$p\"; test \"\$(cat \"\$p\")\" = ASL; test -x /usr/bin/Xwayland; grep -q '^ID=ubuntu' /etc/os-release"))
             .directory(terminal.directory)
             .also { it.environment().putAll(terminal.environment) }
             .redirectErrorStream(true)
@@ -184,7 +186,7 @@ class UbuntuRuntime(private val context: Context) {
         DesktopLaunchSettings.settingsChanged(context)
     }
 
-    private fun installFfmpeg(system: File, report: (InstallStep, Float?) -> Unit) {
+    private fun installFfmpeg(system: File, report: (InstallStep, UbuntuDownloadProgress?) -> Unit) {
         val version = ffmpegVersion ?: return
         if (ffmpegReady(system)) return
         report(InstallStep.FFMPEG, null)
@@ -397,8 +399,8 @@ class UbuntuRuntime(private val context: Context) {
     private fun installWindowComponents(system: File) {
         if (graphicsReady(system)) return
         installX11Asset("libddnatv-hook.so", File(system, "usr/lib/libddnatv-hook.so"))
-        val component = XwaylandInstaller.install(context, system)
-        installXwaylandSystemEntry(system)
+        XwaylandPackage.install(context.assets, system) { packageCommand(it, system) }
+        val component = File(system, "opt/asl-x11")
         val gtk = File(component, "gtk")
         for (name in context.assets.list("runtime/gtk").orEmpty()) {
             if (name != "window.css") installX11Asset("gtk/$name", File(gtk, name))
@@ -411,7 +413,7 @@ class UbuntuRuntime(private val context: Context) {
         }
         installX11Asset("x11-session", File(component, "session"))
         installX11Asset("x11-tray.py", File(component, "x11-tray.py"))
-        for (name in listOf("desktop-session", "desktop-apps.py", "desktop-apps.desktop", "desktop-tint2rc")) {
+        for (name in listOf("desktop-session", "desktop-apps.py", "desktop-apps.desktop")) {
             installX11Asset(name, File(component, name))
         }
         installX11Asset("asl-x11-test.py", File(component, "asl-x11-test.py"))
@@ -420,16 +422,6 @@ class UbuntuRuntime(private val context: Context) {
         installPortalConfiguration(system)
         installX11Asset("libddnatv-graphical.so", File(system, "usr/lib/libddnatv-graphical.so"))
         graphicsMarker(system).writeText(graphicsBuild)
-    }
-
-    private fun installXwaylandSystemEntry(system: File) {
-        val (code, output) = packageCommand(listOf(
-            "/usr/bin/dpkg-divert", "--local", "--rename", "--add",
-            "--divert", "/usr/bin/Xwayland.distrib", "/usr/bin/Xwayland",
-        ), system)
-        check(code == 0) { "安装 Xwayland 兼容入口失败\n$output" }
-
-        installX11Asset("xwayland-system", File(system, "usr/bin/Xwayland"), executable = true)
     }
 
     private fun installVirtualCamera(system: File) {
@@ -461,13 +453,24 @@ class UbuntuRuntime(private val context: Context) {
         listOf("startplasma-wayland", "kwin_wayland", "plasmashell").all { File(root, "usr/bin/$it").canExecute() } &&
             File(root, "usr/lib/aarch64-linux-gnu/qt5/plugins/platforms/libqwayland-generic.so").isFile
 
-    internal fun installDesktop() {
+    internal fun installDesktop(onDownloadSize: (Long) -> Unit, onOutput: (String) -> Unit) {
         val packages = listOf(
             "plasma-desktop", "plasma-workspace", "kwin-wayland", "kscreen", "systemsettings",
             "plasma-pa", "dolphin", "kio-extras", "konsole", "kate", "ark", "kde-spectacle",
             "xdg-desktop-portal-kde", "xdg-user-dirs", "qtwayland5",
         )
-        val (code, output) = packageCommand(AptPackages(this).installCommand(packages).let { listOf(it.first(), "-o", "DPkg::Options::=--path-exclude=/etc/sudoers.d/README") + it.drop(1) })
+        val apt = AptPackages(this)
+        val downloads = try {
+            apt.preview(packages, "-o", "Debug::NoLocking=1")
+        } catch (_: IllegalStateException) {
+            // The estimate is optional. The real transaction reports dependency errors.
+            null
+        }
+        downloads?.let { onDownloadSize(it.sumOf { download -> download.bytes }) }
+        val (code, output) = packageCommand(apt.installCommand(
+            packages, "-o", "APT::Status-Fd=1", "-o", "DPkg::Lock::Timeout=120",
+            "-o", "DPkg::Options::=--path-exclude=/etc/sudoers.d/README",
+        ), root, onOutput = onOutput)
         check(code == 0 && desktopInstalled()) { "桌面组件安装失败\n$output" }
         if (kwin.needsUpgrade(root)) installKwin(root)
     }
@@ -732,7 +735,12 @@ class UbuntuRuntime(private val context: Context) {
     internal fun packageCommand(arguments: List<String>, captureAll: Boolean): Pair<Int, String> =
         packageCommand(arguments, root, captureAll)
 
-    private fun packageCommand(arguments: List<String>, system: File, captureAll: Boolean = false): Pair<Int, String> {
+    private fun packageCommand(
+        arguments: List<String>,
+        system: File,
+        captureAll: Boolean = false,
+        onOutput: ((String) -> Unit)? = null,
+    ): Pair<Int, String> {
         val shell = shell(system)
         val process = ProcessBuilder(shell.command + listOf("--noprofile", "--norc", "-c", "exec \"$@\"", "asl-package") + arguments)
             .directory(shell.directory)
@@ -747,6 +755,7 @@ class UbuntuRuntime(private val context: Context) {
         val output = process.inputStream.bufferedReader().useLines { lines ->
             val tail = ArrayDeque<String>()
             lines.forEach { line ->
+                onOutput?.invoke(line)
                 if (!captureAll && tail.size == 40) tail.removeFirst()
                 tail.addLast(line)
             }

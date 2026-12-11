@@ -24,7 +24,6 @@ android {
 
     packaging { jniLibs.useLegacyPackaging = true }
     buildFeatures { compose true }
-    sourceSets.main.assets.srcDir(rootProject.file("dependencies/xwayland/prebuilt/arm64"))
 }
 
 kotlin {

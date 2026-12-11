@@ -55,7 +55,7 @@ if [ -n "${ASL_DESKTOP_SIZE:-}" ]; then
     xwayland_mode=(-geometry "$ASL_DESKTOP_SIZE")
 fi
 ASL_XWAYLAND_LINEAR_DRI3=1 ASL_XWAYLAND_ROOTLESS_XDG=1 ASL_XWAYLAND_KEEP_HOST_SIZE=1 \
-    "$component/Xwayland" "$DISPLAY" "${xwayland_mode[@]}" -shm -extension MIT-SHM -noreset -nolisten tcp -dpi "${ASL_X11_DPI:?}" \
+    /usr/bin/Xwayland "$DISPLAY" "${xwayland_mode[@]}" -shm -noreset -nolisten tcp -dpi "${ASL_X11_DPI:?}" \
     -auth "$XAUTHORITY" -displayfd 3 3>"$state/display" &
 xserver=$!
 for ((i=0; i<100; i++)); do

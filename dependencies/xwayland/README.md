@@ -1,14 +1,12 @@
 # ASL Xwayland
 
-独立的 Linux ARM64 构建项目。xwayland-24.1.15.tar.xz 是固定的上游发布包，构建前使用 source.sha256 校验。旧版 xwayland-24.1.10 源码保留。补丁来自相邻的 ASL-Native 验证项目。
+KDE 和融合模式共用 Debian 包 `xwayland` 提供的 `/usr/bin/Xwayland`。包基于固定的上游 24.1.15 源码，应用 0001 和 0003–0017。构建保留 DRI3、glamor 和 Wayland SHM，编译时禁用旧启动脚本原先禁用的 X11 MIT-SHM。
 
-在安装了 Meson、Ninja、C 编译器和 Xwayland 构建依赖的 Linux ARM64 环境执行 `bash build.sh`。它在独立临时目录顺序应用 0001、0003、0004、0005、0006、0007、0008、0009、0010、0011、0012、0013，保留源码基线。0002 为历史对照。产物为 build/Xwayland 和 build/redirect，也可传入自定义输出目录。Windows 下通过 Linux 构建环境执行脚本。
+在 ASL Ubuntu ARM64 构建环境运行 `bash build.sh build`，然后运行 `strip build/Xwayland` 和 `bash package.sh build dist`。所得 Debian 包同时用于镜像软件包池和 APK 内已有环境升级，版本为 `2:24.1.15-0ubuntu0+droiddeck1+asl1`。升级只迁移已知的 ASL 本地 diversion。包配置成功后才清理 `/usr/bin/Xwayland.distrib` 与 `/opt/asl-x11/Xwayland`。融合模式使用的 redirect 辅助程序仍由新版包提供。
 
-安装到 Linux 运行时的 /opt/asl-x11/ 后，由 ASL 的独立窗口会话启动。当前启动脚本参考 E:/ASL-Native/tools/linuxfs/overlay/usr/local/bin/droiddeck-asl-x11-session。
+2026-12-11 小米平板覆盖安装验证。KDE 的 X11 xclock 显示并出现在任务栏，任务栏可展开应用启动器。融合模式从图标打开 Mousepad 并展开文件菜单。KDE 内外的 Xwayland 均由系统入口启动，dpkg 记录为补丁版且已锁定，旧副本已清理，用户主目录 inode 保持一致。ARM64 镜像流水线校验了包和两份镜像清单的版本。
 
-## APK 预编译包
-
-prebuilt/arm64/opt/asl-x11 取自 ASL-Native 平板验证运行时。Xwayland 24.1.15 在小米平板上构建，应用 0001 和 0003–0016。随附 redirect 和许可证，并用 SHA256SUMS 固定文件内容。它依赖兼容的 Ubuntu ARM64 用户空间。Android 首次启动先解包到 files/guest-overlay/opt/asl-x11，正式 Ubuntu 根目录安装和 X11 会话启动随运行时迁入。
+正式 Ubuntu 镜像 `ubuntu-r1-asl-kwin1-xwayland1`（292,078,287 字节）与可选 KDE 桌面包（890,821,535 字节）独立发布。归档检查确认 Ubuntu 只包含一个 Xwayland ELF，KDE 桌面包无 Xwayland 副本。小米平板隔离实例从空环境完成下载、校验、中文支持、FFmpeg 和初始化检查。未安装 KDE 时已验证融合 X11；通过「桌面」页的 APT 安装 KDE 后验证了 X11 窗口、DRI3 和任务栏菜单。两种模式的进程映射指向同一个 ELF inode。APT 安装过程中切换到看板再返回，界面仍显示原任务，平板上只有一个 apt-get。另一次首装抓到 120 MB / 292 MB，桌面安装抓到了下载与软件包配置百分比。
 
 ## 纯 X11 浮层归属
 

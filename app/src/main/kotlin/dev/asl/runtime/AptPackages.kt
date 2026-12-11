@@ -35,8 +35,8 @@ internal class AptPackages(private val runtime: UbuntuRuntime) {
         }.thenBy { it.name }).take(101).toList()
     }
 
-    fun preview(packages: List<String>): List<AptDownload> {
-        val (code, output) = runtime.packageCommand(installCommand(packages, "--print-uris"), captureAll = true)
+    fun preview(packages: List<String>, vararg options: String): List<AptDownload> {
+        val (code, output) = runtime.packageCommand(installCommand(packages, "--print-uris", *options), captureAll = true)
         check(code == 0) { "当前索引无法解析软件包依赖。可以刷新索引后重试。\n$output" }
         val download = Regex("""^'([^']+)'[ \t]+(\S+)[ \t]+([0-9]+)(?:[ \t]+.*)?$""")
         return output.lineSequence().filter { it.startsWith("'") }.mapNotNull { line ->

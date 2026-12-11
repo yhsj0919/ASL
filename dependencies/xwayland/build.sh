@@ -20,8 +20,8 @@ done
 
 if [[ "${ASL_PATCH_CHECK_ONLY:-0}" == 1 ]]; then exit 0; fi
 
-meson setup "$stage/build" "$stage/source" -Dglamor=true -Ddri3=true
+meson setup "$stage/build" "$stage/source" -Dglamor=true -Ddri3=true -Dmitshm=false
 ninja -C "$stage/build" hw/xwayland/Xwayland
-cc "$root/tools/x11-redirect-probe.c" -o "$stage/redirect" $(pkg-config --cflags --libs x11 xcomposite)
-install -s -m 755 "$stage/build/hw/xwayland/Xwayland" "$out/"
+"${CC:-cc}" "$root/tools/x11-redirect-probe.c" -o "$stage/redirect" $(pkg-config --cflags --libs x11 xcomposite)
+install -m 755 "$stage/build/hw/xwayland/Xwayland" "$out/"
 install -m 755 "$stage/redirect" "$out/"

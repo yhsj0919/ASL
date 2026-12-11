@@ -2,7 +2,10 @@
 set -eu
 
 # Run Plasma on a nested Wayland output provided by the ASL compositor.
-if [ -x /usr/bin/kwin_wayland ] && [ -x /usr/bin/startplasma-wayland ]; then
+if [ ! -x /usr/bin/kwin_wayland ] || [ ! -x /usr/bin/startplasma-wayland ]; then
+    printf '%s\n' 'KDE Plasma is missing. Install the desktop components in ASL.' >&2
+    exit 127
+fi
     (
     unset WAYLAND_SOCKET DISPLAY XAUTHORITY GDK_BACKEND QT_QPA_PLATFORM
     unset ASL_XWAYLAND_ROOTLESS_XDG ASL_XWAYLAND_KEEP_HOST_SIZE ASL_XWAYLAND_LINEAR_DRI3 ASL_XWAYLAND_CHILD_FLIP
@@ -141,71 +144,4 @@ PY
         ) &
         exec /usr/bin/startplasma-wayland
     '
-    ) && exit 0
-fi
-
-
-unset WAYLAND_SOCKET
-export WAYLAND_DISPLAY=asl-desktop-x11-only
-export XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=XFCE GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb
-
-# Scale GTK widgets and compensate font scaling so Xft DPI is applied once.
-dpi=${ASL_X11_DPI:-96}
-gtk_scale=$((dpi / 96))
-if [ "$gtk_scale" -lt 1 ]; then gtk_scale=1; fi
-export GDK_SCALE="$gtk_scale"
-export GDK_DPI_SCALE="$(awk -v scale="$gtk_scale" 'BEGIN { printf "%.6f", 1 / scale }')"
-
-if [ ! -e /usr/share/xfce4/backdrops/xubuntu-wallpaper.png ]; then
-    mkdir -p /usr/share/xfce4/backdrops
-    ln -s /usr/share/backgrounds/xfce/xfce-blue.jpg /usr/share/xfce4/backdrops/xubuntu-wallpaper.png
-fi
-
-# XFCE panel sizes are pixels and do not follow Xft.dpi automatically.
-(
-    for ((attempt=0; attempt<100; attempt++)); do
-        if xfconf-query -c xfce4-panel -p /panels/panel-1/size >/dev/null 2>&1; then
-            xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false 2>/dev/null || true
-            dpi=${ASL_X11_DPI:-96}
-            xfconf-query -c xsettings -p /Xft/DPI -n -t int -s "$dpi" 2>/dev/null || true
-            config="${XDG_CONFIG_HOME:-$HOME/.config}/asl/xfce-panel-dpi"
-            read -r previous previous_scale < "$config" || true
-            previous=${previous:-96}
-            previous_scale=${previous_scale:-1}
-            for spec in 'panel-1 26 16' 'panel-2 48 0'; do
-                read -r panel size icon <<< "$spec"
-                current=$(xfconf-query -c xfce4-panel -p "/panels/$panel/size")
-                old=$(( (size * previous + 48 * previous_scale) / (96 * previous_scale) ))
-                if [ "$current" -eq "$old" ]; then
-                    xfconf-query -c xfce4-panel -p "/panels/$panel/size" -s $(( (size * dpi + 48 * gtk_scale) / (96 * gtk_scale) ))
-                    if [ "$icon" -gt 0 ]; then
-                        xfconf-query -c xfce4-panel -p "/panels/$panel/icon-size" -s $(( (icon * dpi + 48 * gtk_scale) / (96 * gtk_scale) ))
-                    fi
-                fi
-            done
-            mkdir -p "${config%/*}"
-            printf '%s %s\n' "$dpi" "$gtk_scale" > "$config"
-            desktop_icon=$(xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size 2>/dev/null || true)
-            old_icon=$(( (48 * previous + 48 * previous_scale) / (96 * previous_scale) ))
-            if [ -z "$desktop_icon" ] || [ "$desktop_icon" -eq "$old_icon" ]; then
-                xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size -n -t int -s $(( (48 * dpi + 48 * gtk_scale) / (96 * gtk_scale) )) 2>/dev/null || true
-            fi
-            theme=$(xfconf-query -c xsettings -p /Net/ThemeName 2>/dev/null || true)
-            if [ -z "$theme" ]; then xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s Yaru 2>/dev/null || true; fi
-            for ((desktop_attempt=0; desktop_attempt<100; desktop_attempt++)); do
-                images=$(xfconf-query -c xfce4-desktop -p /backdrop -l 2>/dev/null | grep "/last-image$" || true)
-                if [ -n "$images" ]; then
-                    while IFS= read -r property; do
-                        image=$(xfconf-query -c xfce4-desktop -p "$property" 2>/dev/null || true)
-                        if [ ! -f "$image" ]; then xfconf-query -c xfce4-desktop -p "$property" -s /usr/share/backgrounds/xfce/xfce-blue.jpg; fi
-                    done <<< "$images"
-                    break
-                fi
-                sleep 0.1
-            done
-            break
-        fi
-        sleep 0.1
-    done
-) &
-exec /usr/bin/xfce4-session
+    )

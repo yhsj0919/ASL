@@ -1,5 +1,6 @@
 package dev.asl
 
+import android.text.format.Formatter
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
@@ -18,6 +19,7 @@ import dev.asl.files.FileAssociations
 import dev.asl.runtime.InstallStep
 import dev.asl.runtime.UbuntuDns
 import dev.asl.runtime.UbuntuRuntime
+import dev.asl.runtime.UbuntuDownloadProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -79,7 +81,8 @@ private fun SetupScreen(runtime: UbuntuRuntime, onReady: () -> Unit) {
     val steps = remember { if (upgrading) runtime.upgradeSteps else runtime.installSteps }
     var attempt by remember { mutableIntStateOf(if (upgrading && steps.all { it == InstallStep.FFMPEG || it == InstallStep.XWAYLAND || it == InstallStep.KWIN }) 1 else 0) }
     var step by remember { mutableStateOf(steps.first()) }
-    var progress by remember { mutableStateOf<Float?>(null) }
+    var download by remember { mutableStateOf<UbuntuDownloadProgress?>(null) }
+    val context = androidx.compose.ui.platform.LocalContext.current
     var failure by remember { mutableStateOf<String?>(null) }
     var running by remember { mutableStateOf(false) }
 
@@ -89,10 +92,10 @@ private fun SetupScreen(runtime: UbuntuRuntime, onReady: () -> Unit) {
         running = true
         try {
             withContext(Dispatchers.IO) {
-                runtime.install { current, fraction ->
+                runtime.install { current, transfer ->
                     Snapshot.withMutableSnapshot {
                         step = current
-                        progress = fraction
+                        download = transfer
                     }
                 }
             }
@@ -122,7 +125,7 @@ private fun SetupScreen(runtime: UbuntuRuntime, onReady: () -> Unit) {
                 val status = when {
                     done -> "已完成"
                     active && failure != null -> "失败"
-                    active -> progress?.let { "${(it * 100).toInt()}%" } ?: "进行中"
+                    active -> download?.fraction?.let { "${(it * 100).toInt()}%" } ?: "进行中"
                     else -> "待安装"
                 }
                 Column(
@@ -137,7 +140,17 @@ private fun SetupScreen(runtime: UbuntuRuntime, onReady: () -> Unit) {
                         Text(status, style = MiuixTheme.textStyles.body2)
                     }
                     Text(item.description, color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.72f), style = MiuixTheme.textStyles.body2)
-                    val fraction = if (active) progress else null
+                    if (active && item == InstallStep.DOWNLOAD) {
+                        download?.let { transfer ->
+                            val received = Formatter.formatFileSize(context, transfer.bytes)
+                            val total = transfer.totalBytes?.let { Formatter.formatFileSize(context, it) }
+                            Text(
+                                if (total == null) "已下载 $received" else "已下载 $received / $total",
+                                style = MiuixTheme.textStyles.body2,
+                            )
+                        }
+                    }
+                    val fraction = if (active) download?.fraction else null
                     if (fraction != null) {
                         Box(Modifier.fillMaxWidth().height(4.dp).background(MiuixTheme.colorScheme.surface, RoundedCornerShape(2.dp))) {
                             Box(Modifier.fillMaxWidth(fraction).height(4.dp).background(MiuixTheme.colorScheme.primary, RoundedCornerShape(2.dp)))

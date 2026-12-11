@@ -1,6 +1,6 @@
 {
-  "version": "ubuntu-r1-asl-kwin1",
-  "url": "https://github.com/yhsj0919/ASL-Runtime/releases/download/ubuntu-r1-asl-kwin1/ubuntu-r1-asl-kwin1.tar.zst",
-  "sha256": "bd86a808c0a7370c81cd68c2cd2b33a17622f608de9b98d912372b8ed1d51851",
-  "size": 291389497
+  "version": "ubuntu-r1-asl-kwin1-xwayland1",
+  "url": "https://github.com/yhsj0919/ASL-Runtime/releases/download/ubuntu-r1-asl-kwin1-xwayland1/ubuntu-r1-asl-kwin1-xwayland1.tar.zst",
+  "sha256": "2e98b552e159910ee19d3211ac713ffc87ae605ff9434c4a1722dcaff96b8e06",
+  "size": 292078287
 }
