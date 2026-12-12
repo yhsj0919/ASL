@@ -8,6 +8,7 @@
 #include "experiments/p010-gralloc/IMapper.h"
 #include <dirent.h>
 #include <jni.h>
+#include <poll.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <sys/ioctl.h>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include "venc_proto.h"
+#include "decode_readiness.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "DroidDeckVenc", __VA_ARGS__)
 
@@ -64,6 +66,7 @@ constexpr unsigned long kDmaBufIoctlSync = _IOW('b', 0, DmaBufSync);
 constexpr uint64_t kDmaBufSyncWrite = 2, kDmaBufSyncStart = 0, kDmaBufSyncEnd = 4;
 constexpr int32_t kColorFormatYuv420Planar = 19;
 constexpr int32_t kColorFormatYuvP010 = 54;
+std::atomic_bool hevc_nv12_surface_failed{false};
 std::atomic_bool p010_surface_failed{false};
 
 
@@ -235,6 +238,8 @@ public:
     ~Decoder() { release(); }
 
     void release() {
+        for (auto &capture : captures_) finish_capture_write(capture);
+        readiness_.reset();
         pending_output_ = -1;
         if (codec_) {
             AMediaCodec_stop(codec_);
@@ -265,9 +270,9 @@ public:
         }
         bitstream_ = (const uint8_t *)p;
         config_ = c;
-        if (c.type == VDEC_CONFIG_SURFACE && c.codec == VENC_H264 &&
+        if (c.type == VDEC_CONFIG_SURFACE && (c.codec == VENC_H264 || c.codec == VENC_HEVC) &&
             c.width % 4 == 0 && c.height % 2 == 0 && c.stride % 4 == 0 &&
-            c.rows % 2 == 0 && !surface_failed_.load()) {
+            c.rows % 2 == 0 && !(c.codec == VENC_H264 ? surface_failed_ : hevc_nv12_surface_failed).load()) {
             gpu_ = std::make_unique<GpuYuvTransfer>();
             if (gpu_->available() &&
                 AImageReader_newWithUsage(c.width, c.height, AIMAGE_FORMAT_PRIVATE,
@@ -321,6 +326,7 @@ public:
 
     void release_capture(uint32_t index) {
         if (index >= VDEC_MAX_SURFACES) return;
+        finish_capture_write(captures_[index]);
         release_raw(index);
         if (gpu_) gpu_->release_target(captures_[index].fd);
         drop(captures_[index]);
@@ -360,9 +366,44 @@ public:
         cap = {fd, (uint8_t *)p, c.size};
     }
 
+    bool supports_capture_fence(uint32_t index) {
+        if (index >= VDEC_MAX_SURFACES || captures_[index].fd < 0) return false;
+        dma_buf_export_sync_file probe{DMA_BUF_SYNC_READ, -1};
+        if (ioctl(captures_[index].fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &probe) < 0) return false;
+        if (probe.fd >= 0) close(probe.fd);
+        if (readiness_) return true;
+        auto helper = std::make_unique<DecodeReadiness>();
+        if (!helper->initialize()) return false;
+        readiness_ = std::move(helper);
+        return true;
+    }
+
     int submit(const vdec_packet &p) {
+        const bool tracing = ATrace_isEnabled();
+        const bool fenced = p.type == VDEC_SUBMIT_FENCED;
+        if (fenced && (p.capture >= VDEC_MAX_SURFACES || captures_[p.capture].fd < 0))
+            return -1;
+        if (fenced && !readiness_) {
+            auto helper = std::make_unique<DecodeReadiness>();
+            if (!helper->initialize()) {
+                LOG("ASL decode write fence unavailable");
+                return -1;
+            }
+            readiness_ = std::move(helper);
+        }
         if (!codec_ || eos_ || p.input >= config_.bitstreams || !p.bytes || p.bytes > config_.bitstream_size)
             return -1;
+        if (fenced && !gpu_) {
+            // Check prior readers before entering CPU cache sync or taking a
+            // codec input slot. A retry lets the client drain earlier output.
+            pollfd reservation{captures_[p.capture].fd, POLLOUT, 0};
+            int ready;
+            do { ready = poll(&reservation, 1, 0); }
+            while (ready < 0 && errno == EINTR);
+            if (ready == 0) return 1;
+            if (ready < 0 || !(reservation.revents & POLLOUT) ||
+                (reservation.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+        }
         // Let the client drain ready output before retrying a full input queue.
         ssize_t in = AMediaCodec_dequeueInputBuffer(codec_, 0);
         if (in == AMEDIACODEC_INFO_TRY_AGAIN_LATER) return 1;
@@ -374,7 +415,32 @@ public:
             return -1;
         }
         memcpy(dst, bitstream_ + (size_t)p.input * config_.bitstream_size, p.bytes);
-        return AMediaCodec_queueInputBuffer(codec_, (size_t)in, 0, p.bytes, p.pts_us, 0) == AMEDIA_OK ? 0 : -1;
+        bool armed = true;
+        if (fenced) {
+            if (tracing) {
+                char label[64];
+                std::snprintf(label, sizeof(label), "ASL decode arm %lld", static_cast<long long>(p.pts_us));
+                ATrace_beginSection(label);
+            }
+            armed = arm_capture_write(captures_[p.capture], p.pts_us);
+            if (tracing) ATrace_endSection();
+        }
+        if (!armed) {
+            LOG("ASL could not arm decode write fence, token=%lld", static_cast<long long>(p.pts_us));
+            AMediaCodec_queueInputBuffer(codec_, (size_t)in, 0, 0, 0, 0);
+            return -1;
+        }
+        if (tracing) {
+            char label[64];
+            std::snprintf(label, sizeof(label), "ASL decode input %lld", static_cast<long long>(p.pts_us));
+            ATrace_beginSection(label);
+        }
+        const auto queued = AMediaCodec_queueInputBuffer(codec_, (size_t)in, 0, p.bytes, p.pts_us, 0);
+        if (tracing) ATrace_endSection();
+        if (queued == AMEDIA_OK)
+            return 0;
+        if (fenced) finish_capture_write(captures_[p.capture]);
+        return -1;
     }
 
     int drain() {
@@ -390,15 +456,19 @@ public:
     }
 
     int flush() {
+        bool fences_released = true;
+        for (auto &capture : captures_) {
+            if (!finish_capture_write(capture)) fences_released = false;
+        }
         if (!codec_ || AMediaCodec_flush(codec_) != AMEDIA_OK) return -1;
         pending_output_ = -1;
         eos_ = false;
         shown_ = false;
-        return 0;
+        return fences_released ? 0 : -1;
     }
 
     vdec_event receive(uint32_t capture, bool peek = false, ssize_t *deferred_release = nullptr,
-                       bool keep_backing = false) {
+                       bool keep_backing = false, int64_t timeout_us = 20000) {
         vdec_event event{VDEC_EVENT, -1, 0, 0, 0};
         if (!codec_ || (!peek && (capture >= VDEC_MAX_SURFACES || !captures_[capture].data)))
             return event;
@@ -410,7 +480,7 @@ public:
             else {
                 const bool trace = ATrace_isEnabled();
                 if (trace) ATrace_beginSection("ASL decode dequeue");
-                out = AMediaCodec_dequeueOutputBuffer(codec_, &info, 20000);
+                out = AMediaCodec_dequeueOutputBuffer(codec_, &info, timeout_us);
                 if (trace) {
                     ATrace_endSection();
                     if (out >= 0 && info.size > 0) {
@@ -467,6 +537,7 @@ public:
                     // Once packets have been submitted, the current decoder's
                     // references cannot be carried to a byte-buffer decoder.
                     if (config_.codec == VENC_H264) surface_failed_.store(true);
+                    else if (config_.codec == VENC_HEVC) hevc_nv12_surface_failed.store(true);
                     else p010_surface_failed.store(true);
                     event.status = -1;
                     LOG("ASL %s delivery failed", gpu_ ? (decoder_p010(config_.codec) ? "Mali P010" : "Mali NV12") : "P010 surface");
@@ -501,11 +572,30 @@ public:
     }
 
     vdec_event receive_pending(const vdec_receive_pending &request, ssize_t *deferred_release) {
-        auto output = receive(0, true);
+        auto output = receive(0, true, nullptr, false, request.type == VDEC_TRY_RECEIVE_PENDING ? 0 : 20000);
         if (output.status || !(output.flags & VDEC_EVENT_FRAME)) return output;
         for (uint32_t slot = 0; slot < VDEC_MAX_SURFACES; ++slot) {
-            if (request.tokens[slot] && request.tokens[slot] == output.pts_us)
-                return receive(slot, false, deferred_release, request.keep_backing[slot]);
+            if (request.tokens[slot] && request.tokens[slot] == output.pts_us) {
+                auto event = receive(slot, false, deferred_release, request.keep_backing[slot]);
+                const bool tracing = ATrace_isEnabled();
+                if (tracing && captures_[slot].fenced_token) {
+                    char label[64];
+                    struct stat backing{};
+                    if (fstat(captures_[slot].fd, &backing) == 0) {
+                        std::snprintf(label, sizeof(label), "ASL decode publish %lld inode=%llu",
+                                      static_cast<long long>(output.pts_us),
+                                      static_cast<unsigned long long>(backing.st_ino));
+                    } else {
+                        std::snprintf(label, sizeof(label), "ASL decode publish %lld",
+                                      static_cast<long long>(output.pts_us));
+                    }
+                    ATrace_beginSection(label);
+                }
+                const bool has_fence = captures_[slot].fenced_token != 0;
+                if (!finish_capture_write(captures_[slot])) event.status = -1;
+                if (tracing && has_fence) ATrace_endSection();
+                return event;
+            }
         }
         output.status = -1;
         return output;
@@ -557,9 +647,43 @@ private:
         AImage *image = nullptr;
         int raw_fd = -1;
         LinearYuvLayout layout{};
+        int64_t fenced_token = 0;
+        bool cpu_write = false;
     };
+    std::unique_ptr<DecodeReadiness> readiness_;
     unsigned held_images_ = 0;
     bool raw_started_ = false;
+
+    bool arm_capture_write(Capture &capture, int64_t token) {
+        // A CPU writer must enter the cache-coherency interval before installing
+        // its reservation fence, or DMA_BUF_SYNC_START waits for that same fence.
+        if (!gpu_) {
+            DmaBufSync sync{kDmaBufSyncStart | kDmaBufSyncWrite};
+            const bool tracing = ATrace_isEnabled();
+            if (tracing) ATrace_beginSection("ASL fence CPU sync start");
+            const bool writable = sync_capture(capture.fd, sync);
+            if (tracing) ATrace_endSection();
+            if (!writable) return false;
+            capture.cpu_write = true;
+        }
+        capture.fenced_token = token;
+        if (readiness_->arm(capture.fd, token)) return true;
+        finish_capture_write(capture);
+        return false;
+    }
+
+    bool finish_capture_write(Capture &capture) {
+        if (!capture.fenced_token) return true;
+        bool published = true;
+        if (capture.cpu_write) {
+            DmaBufSync sync{kDmaBufSyncEnd | kDmaBufSyncWrite};
+            published = sync_capture(capture.fd, sync);
+            capture.cpu_write = false;
+        }
+        const bool released = readiness_->signal(capture.fenced_token);
+        if (released) capture.fenced_token = 0;
+        return published && released;
+    }
 
     static void drop(Capture &c) {
         if (c.data) munmap(c.data, c.size);
@@ -648,7 +772,7 @@ private:
     bool write_surface(AHardwareBuffer *buffer, unsigned width, unsigned height, const Capture &capture) {
         if (gpu_ && gpu_->write(buffer, capture.fd, width, height, config_.stride, config_.rows))
             return true;
-        if (!decoder_p010(config_.codec)) return false;
+        if (!decoder_p010(config_.codec) || (capture.fenced_token && !capture.cpu_write)) return false;
         if (gpu_) {
             LOG("Mali P010 transfer unavailable, using CPU copy");
             gpu_.reset();
@@ -745,7 +869,7 @@ private:
             static_cast<uint8_t *>(planes.planes[1].data) + 2 == planes.planes[2].data &&
             planes.planes[0].rowStride >= width * 2 && planes.planes[1].rowStride >= width * 2) {
             ATrace_beginSection("ASL P010 sync start");
-            const bool writable = sync_capture(cap.fd, sync);
+            const bool writable = cap.cpu_write || sync_capture(cap.fd, sync);
             ATrace_endSection();
             if (!writable) {
                 AHardwareBuffer_unlock(buffer, nullptr);
@@ -762,7 +886,7 @@ private:
             ATrace_endSection();
             sync.flags = kDmaBufSyncEnd | kDmaBufSyncWrite;
             ATrace_beginSection("ASL P010 sync end");
-            copied = sync_capture(cap.fd, sync);
+            copied = cap.cpu_write || sync_capture(cap.fd, sync);
             ATrace_endSection();
         }
         ATrace_beginSection("ASL P010 unlock");
@@ -781,7 +905,7 @@ private:
         uint32_t h = std::min<uint32_t>((uint32_t)src_height_, config_.rows);
         if ((size_t)config_.stride * config_.rows * 3 / 2 > cap.size) return false;
         DmaBufSync sync = {kDmaBufSyncStart | kDmaBufSyncWrite};
-        if (!sync_capture(cap.fd, sync)) return false;
+        if (!cap.cpu_write && !sync_capture(cap.fd, sync)) return false;
         uint8_t *y = cap.data, *uv = cap.data + (size_t)config_.stride * config_.rows;
         for (uint32_t row = 0; row < h; row++)
             memcpy(y + (size_t)row * config_.stride, src + (size_t)row * src_stride_, w * bytes_per_sample);
@@ -800,7 +924,7 @@ private:
             }
         }
         sync.flags = kDmaBufSyncEnd | kDmaBufSyncWrite;
-        return sync_capture(cap.fd, sync);
+        return cap.cpu_write || sync_capture(cap.fd, sync);
     }
 
     AMediaCodec *codec_ = nullptr;
@@ -883,7 +1007,11 @@ public:
                 bool ok = decoder_.decode(p, &frame);
                 for (int i = 0; i < nfds; i++) close(fds[i]);
                 decoded(ok ? 0 : -1, frame);
-            } else if (nfds == 0 && type == VDEC_SUBMIT && n == (ssize_t)sizeof(vdec_packet)) {
+            } else if (nfds == 0 && type == VDEC_CHECK_FENCES && n == (ssize_t)sizeof(vdec_receive)) {
+                vdec_receive query;
+                memcpy(&query, buf, sizeof query);
+                send_event({VDEC_EVENT, decoder_.supports_capture_fence(query.capture) ? 0 : 1, 0, 0, 0});
+            } else if (nfds == 0 && (type == VDEC_SUBMIT || type == VDEC_SUBMIT_FENCED) && n == (ssize_t)sizeof(vdec_packet)) {
                 vdec_packet p;
                 memcpy(&p, buf, sizeof p);
                 send_event({VDEC_EVENT, decoder_.submit(p), 0, 0, 0});
@@ -891,7 +1019,7 @@ public:
                 vdec_receive request;
                 memcpy(&request, buf, sizeof request);
                 send_event(decoder_.receive(request.capture));
-            } else if (nfds == 0 && type == VDEC_RECEIVE_PENDING && n == (ssize_t)sizeof(vdec_receive_pending)) {
+            } else if (nfds == 0 && (type == VDEC_RECEIVE_PENDING || type == VDEC_TRY_RECEIVE_PENDING) && n == (ssize_t)sizeof(vdec_receive_pending)) {
                 vdec_receive_pending request;
                 memcpy(&request, buf, sizeof request);
                 ssize_t deferred_release = -1;

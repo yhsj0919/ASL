@@ -1,6 +1,7 @@
 #ifndef ASL_DECODE_CLIENT_H
 #define ASL_DECODE_CLIENT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -30,11 +31,12 @@ int asl_nv12_allocate(uint32_t width, uint32_t height, uint32_t stride, uint32_t
 int asl_decoder_bind_surface(asl_decoder *decoder, uint32_t index, const struct asl_nv12_surface *surface);
 int asl_decoder_unbind_surface(asl_decoder *decoder, uint32_t index);
 int asl_decoder_surface(asl_decoder *decoder, uint32_t index, struct asl_nv12_surface *surface);
-int asl_decoder_submit(asl_decoder *decoder, const void *data, size_t size, int64_t pts_us);
+int asl_decoder_check_fences(asl_decoder *decoder, uint32_t index);
+int asl_decoder_submit(asl_decoder *decoder, const void *data, size_t size, int64_t pts_us, int fenced_slot);
 /* Inspect the next frame before choosing its capture surface. */
 int asl_decoder_peek(asl_decoder *decoder, struct asl_decode_frame *frame);
 int asl_decoder_receive(asl_decoder *decoder, uint32_t index, struct asl_decode_frame *frame);
-int asl_decoder_receive_pending(asl_decoder *decoder, const int64_t *tokens, const uint8_t *keep_backing,
+int asl_decoder_receive_pending(asl_decoder *decoder, const int64_t *tokens, const uint8_t *keep_backing, bool nonblocking,
                                 struct asl_decode_frame *frame);
 int asl_decoder_get_raw(asl_decoder *, uint32_t, struct asl_nv12_surface *);
 int asl_decoder_release_raw(asl_decoder *, uint32_t);

@@ -10,6 +10,7 @@ internal class VideoCodecBridge private constructor(private val socket: File, pr
     fun environment() = mapOf(
         "DD_VENC_SOCKET" to socket.path,
         "LIBVA_DRIVER_NAME" to "asl",
+        "ASL_VA_DECODE_FENCES" to "1",
         "LIBVA_DRIVERS_PATH" to libraries.path,
         "ASL_VA_LIBRARIES" to libraries.path,
     ) + HostVideoCodecs.vaProfileEnvironment()

@@ -174,10 +174,18 @@ int asl_decoder_surface(asl_decoder *decoder, uint32_t index, struct asl_nv12_su
     return 0;
 }
 
-int asl_decoder_submit(asl_decoder *decoder, const void *data, size_t size, int64_t pts_us) {
+int asl_decoder_check_fences(asl_decoder *decoder, uint32_t index) {
+    const struct vdec_receive query = { VDEC_CHECK_FENCES, index };
+    struct vdec_event event;
+    return request(decoder, &query, sizeof(query), &event);
+}
+int asl_decoder_submit(asl_decoder *decoder, const void *data, size_t size, int64_t pts_us, int fenced_slot) {
     if (!data || !size || size > decoder->config.bitstream_size) return invalid(EINVAL);
     memcpy(decoder->bitstream, data, size);
-    const struct vdec_packet packet = { VDEC_SUBMIT, 0, size, 0, pts_us };
+    const struct vdec_packet packet = {
+        fenced_slot < 0 ? VDEC_SUBMIT : VDEC_SUBMIT_FENCED, 0, size,
+        fenced_slot < 0 ? 0 : (uint32_t)fenced_slot, pts_us
+    };
     struct vdec_event event;
     return request(decoder, &packet, sizeof(packet), &event);
 }
@@ -200,9 +208,9 @@ int asl_decoder_receive(asl_decoder *decoder, uint32_t index, struct asl_decode_
     return result;
 }
 
-int asl_decoder_receive_pending(asl_decoder *decoder, const int64_t *tokens, const uint8_t *keep_backing,
+int asl_decoder_receive_pending(asl_decoder *decoder, const int64_t *tokens, const uint8_t *keep_backing, bool nonblocking,
                                 struct asl_decode_frame *frame) {
-    struct vdec_receive_pending message = {.type = VDEC_RECEIVE_PENDING};
+    struct vdec_receive_pending message = {.type = nonblocking ? VDEC_TRY_RECEIVE_PENDING : VDEC_RECEIVE_PENDING};
     memcpy(message.tokens, tokens, sizeof(message.tokens));
     memcpy(message.keep_backing, keep_backing, sizeof(message.keep_backing));
     struct vdec_event event;

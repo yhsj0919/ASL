@@ -75,12 +75,12 @@ VAStatus asl_h264_append_slices(struct asl_h264_access_unit *unit,
     return VA_STATUS_SUCCESS;
 }
 
-int asl_h264_submit(asl_decoder *decoder, struct asl_h264_access_unit *unit, int64_t pts_us) {
+int asl_h264_submit(asl_decoder *decoder, struct asl_h264_access_unit *unit, int64_t pts_us, int fenced_slot) {
     if (unit->partial_slice) {
         errno = EINVAL;
         return -1;
     }
-    int result = asl_decoder_submit(decoder, unit->data, unit->size, pts_us);
+    int result = asl_decoder_submit(decoder, unit->data, unit->size, pts_us, fenced_slot);
     if (result == 0) asl_h264_reset(unit);
     return result;
 }

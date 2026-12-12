@@ -29,6 +29,6 @@ VAStatus asl_h264_append_nal(struct asl_h264_access_unit *unit, const void *data
 VAStatus asl_h264_append_slices(struct asl_h264_access_unit *unit,
                                const VASliceParameterBufferH264 *slices, size_t count,
                                const void *data, size_t size);
-int asl_h264_submit(asl_decoder *decoder, struct asl_h264_access_unit *unit, int64_t pts_us);
+int asl_h264_submit(asl_decoder *decoder, struct asl_h264_access_unit *unit, int64_t pts_us, int fenced_slot);
 
 #endif

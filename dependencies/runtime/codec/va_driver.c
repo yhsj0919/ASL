@@ -51,8 +51,10 @@ struct surface {
     int state;
     unsigned owner, slot;
     int64_t token;
+    unsigned generation;
     int raw_fd;
     bool keep_backing;
+    bool fenced;
     bool av1_undisplayed;
     struct asl_nv12_surface allocation;
     struct asl_nv12_surface raw_allocation;
@@ -78,6 +80,7 @@ struct context {
     VAPictureParameterBufferH264 picture;
     VAPictureParameterBufferHEVC hevc_picture;
     int have_picture;
+    bool fences_checked, fences_supported;
     bool av1_original_obus;
     bool av1_show_frame;
     struct av1_reference_syntax av1_reference_syntax;
@@ -97,12 +100,30 @@ struct buffer {
 };
 struct driver {
     pthread_mutex_t mutex;
+    pthread_cond_t pending;
+    pthread_t receiver;
+    bool use_fences, receiver_started, stopping;
     int trace_raw;
+    bool trace_surface;
     struct surface surfaces[MAX_SURFACES];
     struct context contexts[MAX_CONTEXTS];
     struct buffer buffers[MAX_BUFFERS];
     VAImage images[MAX_BUFFERS];
 };
+
+static void trace_surface(struct driver *drv, const char *event, VASurfaceID id) {
+    if (!drv->trace_surface) return;
+    const struct surface *s = &drv->surfaces[id];
+    if (s->format != VA_RT_FORMAT_YUV420) return;
+    struct stat backing = {0};
+    struct timespec now;
+    fstat(s->raw_fd >= 0 ? s->raw_fd : s->allocation.fd, &backing);
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    fprintf(stderr, "ASL VA ns=%lld event=%s pid=%ld context=%u surface=%u token=%lld gen=%u inode=%llu retained=%d state=%d\n",
+            (long long)now.tv_sec * 1000000000LL + now.tv_nsec, event, (long)getpid(),
+            s->owner, id, (long long)s->token, s->generation,
+            (unsigned long long)backing.st_ino, s->keep_backing, s->state);
+}
 
 /* libva callers can submit pictures while a filter downloads a preceding frame.
  * Nested VA operations share the same context and decoder socket. */
@@ -388,7 +409,12 @@ VAStatus vaASLDrainDecodeV1(VADisplay display, VAContextID id) {
     if (c->target != VA_INVALID_ID) return VA_STATUS_ERROR_OPERATION_FAILED;
     c->drain_requested = 1;
     c->drain_status = drain_context(drv, c, 1);
-    if (c->drain_status) discard_pending_surfaces(drv, c);
+    if (c->drain_status) {
+        // Failed surfaces are no longer collected by the receiver. Release
+        // their outstanding write fences before dropping the pending state.
+        (void)asl_decoder_flush(c->decoder);
+        discard_pending_surfaces(drv, c);
+    }
     return c->drain_status;
 }
 
@@ -897,7 +923,7 @@ static VAStatus render(VADriverContextP ctx,VAContextID id,VABufferID *ids,int c
     }
     return VA_STATUS_SUCCESS;
 }
-static int receive_frame(struct driver *drv,struct context *c) {
+static int receive_frame_mode(struct driver *drv,struct context *c,bool nonblocking) {
     int64_t tokens[VDEC_MAX_SURFACES] = {0};
     uint8_t keep_backing[VDEC_MAX_SURFACES] = {0};
     for (unsigned i=0;i<VDEC_MAX_SURFACES;i++) {
@@ -909,7 +935,7 @@ static int receive_frame(struct driver *drv,struct context *c) {
         }
     }
     struct asl_decode_frame frame;
-    int result=asl_decoder_receive_pending(c->decoder,tokens,keep_backing,&frame);
+    int result=asl_decoder_receive_pending(c->decoder,tokens,keep_backing,nonblocking,&frame);
     if (result || !(frame.flags&VDEC_EVENT_FRAME))
         return result ? result : ((frame.flags & VDEC_EVENT_EOS) ? -1 : 1);
     for (unsigned i=0;i<VDEC_MAX_SURFACES;i++) {
@@ -922,11 +948,54 @@ static int receive_frame(struct driver *drv,struct context *c) {
                 if (drv->trace_raw) fprintf(stderr,"ASL RAW lease slot=%u token=%lld\n",i,(long long)s->token);
             }
             s->state=SURFACE_READY;
+            trace_surface(drv,"ready",c->surfaces[i]-1);
             return 0;
         }
     }
     return -1;
 }
+static int receive_frame(struct driver *drv, struct context *c) {
+    return receive_frame_mode(drv, c, false);
+}
+
+static void *receive_fenced_frames(void *argument) {
+    struct driver *drv=argument;
+    pthread_mutex_lock(&drv->mutex);
+    while (!drv->stopping) {
+        bool pending=false;
+        for (unsigned i=0;i<MAX_CONTEXTS;i++) {
+            struct context *c=&drv->contexts[i];
+            if (!c->decoder) continue;
+            for (unsigned slot=0;slot<VDEC_MAX_SURFACES;slot++) {
+                if (!c->surfaces[slot]) continue;
+                const struct surface *s=&drv->surfaces[c->surfaces[slot]-1];
+                if (s->state!=SURFACE_PENDING || !s->fenced) continue;
+                pending=true;
+                if (receive_frame_mode(drv,c,true)<0) {
+                    // Unblock consumers of canceled work and report failure through VA.
+                    (void)asl_decoder_flush(c->decoder);
+                    discard_pending_surfaces(drv,c);
+                }
+                break;
+            }
+        }
+        if (!pending) {
+            pthread_cond_wait(&drv->pending,&drv->mutex);
+        } else {
+            struct timespec deadline;
+            clock_gettime(CLOCK_REALTIME,&deadline);
+            deadline.tv_nsec+=2000000;
+            if (deadline.tv_nsec>=1000000000) {
+                deadline.tv_sec++;
+                deadline.tv_nsec-=1000000000;
+            }
+            pthread_cond_timedwait(&drv->pending,&drv->mutex,&deadline);
+        }
+    }
+    pthread_mutex_unlock(&drv->mutex);
+    return NULL;
+}
+
 /* Isolated experiment: the index is generated from the same test fixture. */
 static size_t vvc_start_code(const uint8_t *data, size_t size, size_t from,
                              size_t *header) {
@@ -1059,21 +1128,40 @@ static VAStatus end(VADriverContextP ctx,VAContextID id) {
             dlsym(RTLD_DEFAULT, "asl_vvc_register");
         if (bind) bind(c->vvc_owner, vvc_reset, ctx, id);
     }
+    struct surface *s=&drv->surfaces[c->target];
+    const bool undisplayed=c->profile==VAProfileAV1Profile0 && !c->av1_original_obus &&
+        !c->av1_show_frame && !av1_requested_reference;
+    const bool needs_fence=drv->use_fences && s->keep_backing && !reference_only && !undisplayed;
+    if (needs_fence && !c->fences_checked) {
+        const int support=asl_decoder_check_fences(c->decoder,s->slot);
+        if (support<0) return VA_STATUS_ERROR_OPERATION_FAILED;
+        c->fences_supported=support==0;
+        c->fences_checked=true;
+    }
+    const bool fenced=needs_fence && c->fences_supported;
+    if (fenced && !drv->receiver_started) {
+        if (pthread_create(&drv->receiver,NULL,receive_fenced_frames,drv))
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        drv->receiver_started=true;
+    }
     int64_t token=++c->sequence;
     for (unsigned attempt=0;attempt<100;attempt++) {
-        int rc=asl_h264_submit(c->decoder,&c->unit,token);
+        int rc=asl_h264_submit(c->decoder,&c->unit,token,fenced ? (int)s->slot : -1);
         if (!rc) {
-            struct surface *s=&drv->surfaces[c->target];
             s->state=reference_only ? SURFACE_REFERENCE_ONLY : SURFACE_PENDING;
-            s->av1_undisplayed=c->profile==VAProfileAV1Profile0 && !c->av1_original_obus && !c->av1_show_frame && !av1_requested_reference;
+            s->av1_undisplayed=undisplayed;
+            s->fenced=fenced;
             s->token=token;
             const VASurfaceID submitted=c->target;
+            ++s->generation;
+            trace_surface(drv,"submit",submitted);
             c->target=VA_INVALID_ID;
             // A client can sample a previously exported DMA-BUF without calling
             // back into VA. Complete AV1 display outputs in that backing before
             // the caller can publish them. Hidden reference-only frames cannot
             // produce an output until requested and must stay asynchronous.
-            if (c->profile==VAProfileAV1Profile0 && s->keep_backing &&
+            if (fenced) pthread_cond_signal(&drv->pending);
+            if (!fenced && c->profile==VAProfileAV1Profile0 && s->keep_backing &&
                 !c->av1_original_obus && s->state==SURFACE_PENDING &&
                 !s->av1_undisplayed)
                 return sync2(ctx,submitted,UINT64_C(2000000000));
@@ -1134,7 +1222,10 @@ static VAStatus export_surface(VADriverContextP ctx,VASurfaceID id,uint32_t type
     VAStatus status=asl_va_export_surface_format(s->raw_fd>=0 ? &s->raw_allocation : &s->allocation,
                                                 pixel_format(s->format),type,flags,desc);
     // A client can import the allocated buffer before decoding and cache that import.
-    if (status==VA_STATUS_SUCCESS && s->raw_fd<0) s->keep_backing=true;
+    if (status==VA_STATUS_SUCCESS) {
+        if (s->raw_fd<0) s->keep_backing=true;
+        trace_surface(drv,"export",id);
+    }
     return status;
 }
 static const VAImageFormat nv12_format = {
@@ -1269,6 +1360,14 @@ static VAStatus get_image(VADriverContextP ctx, VASurfaceID surface, int x, int 
 
 static VAStatus terminate(VADriverContextP ctx) {
     struct driver *drv=ctx->pDriverData;
+    if (drv->receiver_started) {
+        pthread_mutex_lock(&drv->mutex);
+        drv->stopping=true;
+        pthread_cond_signal(&drv->pending);
+        pthread_mutex_unlock(&drv->mutex);
+        pthread_join(drv->receiver,NULL);
+    }
+    pthread_cond_destroy(&drv->pending);
     for (unsigned i=0;i<MAX_CONTEXTS;i++) if (drv->contexts[i].unit.data) destroy_context(ctx,i);
     for (unsigned i=0;i<MAX_SURFACES;i++) {
         struct surface *s=&drv->surfaces[i];
@@ -1293,8 +1392,13 @@ VAStatus DRIVER_SYMBOL(VA_MAJOR_VERSION, VA_MINOR_VERSION)(VADriverContextP ctx)
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
     struct driver *drv=ctx->pDriverData;
     pthread_mutex_init(&drv->mutex, &attr);
+    pthread_cond_init(&drv->pending,NULL);
+    const char *fences=getenv("ASL_VA_DECODE_FENCES");
+    drv->use_fences=fences && !strcmp(fences,"1");
     const char *trace=getenv("ASL_VA_TRACE_RAW");
     drv->trace_raw=trace && !strcmp(trace,"1");
+    trace=getenv("ASL_VA_TRACE_SURFACE");
+    drv->trace_surface=trace && !strcmp(trace,"1");
     pthread_mutexattr_destroy(&attr);
     ctx->version_major=VA_MAJOR_VERSION; ctx->version_minor=VA_MINOR_VERSION;
     ctx->max_profiles=sizeof(profiles)/sizeof(*profiles); ctx->max_entrypoints=1;
