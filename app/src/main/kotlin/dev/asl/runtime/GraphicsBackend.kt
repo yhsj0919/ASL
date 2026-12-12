@@ -85,6 +85,13 @@ internal class SessionGraphics(
                 maliBridge = ProcessBuilder("$native/libvkbridge_server.so", "--socket", socket.path)
                     .directory(context.cacheDir).redirectErrorStream(true)
                     .redirectOutput(File(runtime, "malibridge.log"))
+                    .also { process ->
+                        if (desktopSession) {
+                            // KDE's nested EGL path can import an AFBC export as LINEAR.
+                            // Negotiate the bridge's linear-only modifiers for this desktop session.
+                            process.environment()["VKBRIDGE_SERVER_HIDE_EXTS"] = "VK_EXT_image_drm_format_modifier"
+                        }
+                    }
                     .start()
                 put("ASL_MALIBRIDGE_ICD", icd)
                 put("ASL_MALIBRIDGE_MESA_LIBRARIES", gallium.parentFile!!.path)

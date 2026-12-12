@@ -180,18 +180,26 @@ static int linear_yuv_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned h
     }
     if (reader.length || offset[0] || offset[1]<size[0] || pitch[0]!=pitch[1] || offset[1]%pitch[0])
         return -1;
+    // Mapper reports the pixel allocation. The DMA heap can page-align its FD size.
+    const uint64_t page_size = getpagesize();
+    const uint64_t padded_size = (allocation + page_size - 1) / page_size * page_size;
     int unique = -1;
+    uint32_t fd_size = 0;
     for (int i=0; i<handle->numFds; ++i) {
         int fd=handle->data[i];
-        if (lseek(fd,0,SEEK_END)!=static_cast<off_t>(allocation)) continue;
+        const off_t size = lseek(fd,0,SEEK_END);
+        if (size < 0 || static_cast<uint64_t>(size)>UINT32_MAX) continue;
+        const auto bytes = static_cast<uint64_t>(size);
+        if (bytes!=allocation && (!p010 || bytes!=padded_size)) continue;
         DmaBufSync sync={kDmaBufSyncStart | 1};
         if (ioctl(fd,kDmaBufIoctlSync,&sync)) continue;
         sync.flags=kDmaBufSyncEnd | 1;
         if (ioctl(fd,kDmaBufIoctlSync,&sync) || unique>=0) return -1;
         unique=fd;
+        fd_size=static_cast<uint32_t>(size);
     }
     if (unique<0) return -1;
-    layout={static_cast<uint32_t>(pitch[0]),static_cast<uint32_t>(offset[1]),static_cast<uint32_t>(allocation)};
+    layout={static_cast<uint32_t>(pitch[0]),static_cast<uint32_t>(offset[1]),fd_size};
     return unique;
 }
 
@@ -202,6 +210,24 @@ static int linear_yuv_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned h
 constexpr unsigned kNv12DirectLeaseLimit = 8;
 constexpr unsigned kP010DirectLeaseLimit = 3;
 
+static const char *decoder_mime(uint32_t codec) {
+    switch (codec) {
+    case VENC_H264: return "video/avc";
+    case VENC_HEVC:
+    case VDEC_HEVC_MAIN10: return "video/hevc";
+    case VDEC_VP9_PROFILE0:
+    case VDEC_VP9_PROFILE2: return "video/x-vnd.on2.vp9";
+    case VDEC_AV1_MAIN8:
+    case VDEC_AV1_MAIN10: return "video/av01";
+    case VDEC_VVC_MAIN10: return "video/vvc";
+    default: return nullptr;
+    }
+}
+
+static bool decoder_p010(uint32_t codec) {
+    return codec == VDEC_HEVC_MAIN10 || codec == VDEC_VP9_PROFILE2 || codec == VDEC_AV1_MAIN10 ||
+           codec == VDEC_VVC_MAIN10;
+}
 class Decoder {
 public:
     explicit Decoder(std::atomic_bool &surface_failed) : surface_failed_(surface_failed) {}
@@ -222,8 +248,8 @@ public:
 
     bool configure(const vdec_config &c, int fd) {
         release();
-        const uint32_t bytes_per_sample = c.codec == VDEC_HEVC_MAIN10 ? 2 : 1;
-        if (c.codec > VDEC_HEVC_MAIN10 || c.width < 16 || c.height < 16 ||
+        const uint32_t bytes_per_sample = decoder_p010(c.codec) ? 2 : 1;
+        if (!decoder_mime(c.codec) || c.width < 16 || c.height < 16 ||
             (uint64_t)c.width * bytes_per_sample > c.stride || c.rows < c.height || c.bitstreams == 0 ||
             c.bitstreams > VENC_MAX_BUFFERS || c.bitstream_size == 0) {
             LOG("bad decoder config: %ux%u stride %u rows %u, %u bitstreams", c.width, c.height, c.stride, c.rows,
@@ -251,7 +277,7 @@ public:
             }
             if (!codec_) release_surface();
         }
-        if (!codec_ && c.type == VDEC_CONFIG_SURFACE && c.codec == VDEC_HEVC_MAIN10 &&
+        if (!codec_ && c.type == VDEC_CONFIG_SURFACE && decoder_p010(c.codec) &&
             !p010_surface_failed.load()) {
             if (c.width % 4 == 0 && c.height % 2 == 0 && c.stride % 4 == 0 && c.rows % 2 == 0) {
                 gpu_ = std::make_unique<GpuYuvTransfer>(true);
@@ -267,7 +293,7 @@ public:
             if (!codec_) codec_ = create(c, false);
         }
         if (!codec_) {
-            LOG("no %s decoder for %ux%u", c.codec == VENC_H264 ? "H.264" : "HEVC", c.width, c.height);
+            LOG("no %s decoder for %ux%u", decoder_mime(c.codec), c.width, c.height);
             release();
             return false;
         }
@@ -285,10 +311,10 @@ public:
         static auto release_name = (ReleaseName)dlsym(RTLD_DEFAULT, "AMediaCodec_releaseName");
         char *name = nullptr;
         if (get_name && get_name(codec_, &name) != AMEDIA_OK) name = nullptr;
-        LOG("decoding %s %ux%u with %s", c.codec == VENC_H264 ? "H.264" : "HEVC", c.width, c.height,
+        LOG("decoding %s %ux%u with %s", decoder_mime(c.codec), c.width, c.height,
             name ? name : "MediaCodec");
         if (name && release_name) release_name(codec_, name);
-        LOG("ASL decode output configured: %s", surface_ ? (gpu_ ? (config_.codec == VDEC_HEVC_MAIN10 ? "Mali P010" : "Mali NV12") : "P010 surface") : "byte buffer");
+        LOG("ASL decode output configured: %s", surface_ ? (gpu_ ? (decoder_p010(config_.codec) ? "Mali P010" : "Mali NV12") : "P010 surface") : "byte buffer");
         return true;
     }
 
@@ -417,7 +443,7 @@ public:
             }
             pending_output_ = -1;
             if (surface_ && info.size > 0) {
-                const bool trace_p010 = config_.codec == VDEC_HEVC_MAIN10 && ATrace_isEnabled();
+                const bool trace_p010 = decoder_p010(config_.codec) && ATrace_isEnabled();
                 if (trace_p010) {
                     char label[96];
                     struct stat capture_stat{};
@@ -433,7 +459,7 @@ public:
                     event.reserved = captures_[capture].image ? 1 : 0;
                     event.flags |= VDEC_EVENT_FRAME;
                     if (!surface_confirmed_) {
-                        LOG("ASL %s first frame delivered", gpu_ ? (config_.codec == VDEC_HEVC_MAIN10 ? "Mali P010" : "Mali NV12") : "P010 surface");
+                        LOG("ASL %s first frame delivered", gpu_ ? (decoder_p010(config_.codec) ? "Mali P010" : "Mali NV12") : "P010 surface");
                         surface_confirmed_ = true;
                     }
                 } else {
@@ -442,7 +468,7 @@ public:
                     if (config_.codec == VENC_H264) surface_failed_.store(true);
                     else p010_surface_failed.store(true);
                     event.status = -1;
-                    LOG("ASL %s delivery failed", gpu_ ? (config_.codec == VDEC_HEVC_MAIN10 ? "Mali P010" : "Mali NV12") : "P010 surface");
+                    LOG("ASL %s delivery failed", gpu_ ? (decoder_p010(config_.codec) ? "Mali P010" : "Mali NV12") : "P010 surface");
                 }
                 return event;
             }
@@ -541,7 +567,7 @@ private:
     }
 
     AMediaCodec *create(const vdec_config &c, bool low_latency) {
-        const char *mime = c.codec == VENC_H264 ? "video/avc" : "video/hevc";
+        const char *mime = decoder_mime(c.codec);
         AMediaCodec *codec = AMediaCodec_createDecoderByType(mime);
         if (!codec) return nullptr;
         AMediaFormat *f = AMediaFormat_new();
@@ -549,7 +575,7 @@ private:
         AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_WIDTH, (int32_t)c.width);
         AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_HEIGHT, (int32_t)c.height);
         AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_COLOR_FORMAT,
-            c.codec == VDEC_HEVC_MAIN10 ? kColorFormatYuvP010 : kColorFormatYuv420SemiPlanar);
+            decoder_p010(c.codec) ? kColorFormatYuvP010 : kColorFormatYuv420SemiPlanar);
         AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, (int32_t)c.bitstream_size);
         if (low_latency) {
             AMediaFormat_setInt32(f, "low-latency", 1);
@@ -621,7 +647,7 @@ private:
     bool write_surface(AHardwareBuffer *buffer, unsigned width, unsigned height, const Capture &capture) {
         if (gpu_ && gpu_->write(buffer, capture.fd, width, height, config_.stride, config_.rows))
             return true;
-        if (config_.codec != VDEC_HEVC_MAIN10) return false;
+        if (!decoder_p010(config_.codec)) return false;
         if (gpu_) {
             LOG("Mali P010 transfer unavailable, using CPU copy");
             gpu_.reset();
@@ -651,12 +677,13 @@ private:
             capture.size >= (size_t)config_.stride * config_.rows * 3 / 2;
         // Keep decoder output buffers available when the VA client retains reference surfaces.
         // Frames above this budget use the existing copy path and immediately return the AImage.
-        const bool p010 = config_.codec == VDEC_HEVC_MAIN10;
+        const bool p010 = decoder_p010(config_.codec);
         const unsigned lease_limit = p010 ? kP010DirectLeaseLimit : kNv12DirectLeaseLimit;
         if (valid && !keep_backing && held_images_ < lease_limit && !capture.image) {
             LinearYuvLayout layout{};
             const int fd=linear_yuv_dmabuf(buffer,crop.right,crop.bottom,p010,layout);
-            if (fd>=0) {
+            if (fd>=0 && (!p010 || (gpu_ && gpu_->can_sample_linear_p010(
+                    crop.right,crop.bottom,layout.stride,layout.uv_offset,layout.size)))) {
                 capture.image=image;
                 capture.raw_fd=fd;
                 capture.layout=layout;
@@ -744,7 +771,7 @@ private:
     }
 
     bool copy(const uint8_t *src, size_t size, const Capture &cap) {
-        if (src_p010_ != (config_.codec == VDEC_HEVC_MAIN10)) return false;
+        if (src_p010_ != (decoder_p010(config_.codec))) return false;
         const uint32_t bytes_per_sample = src_p010_ ? 2 : 1;
         size_t luma = (size_t)src_stride_ * src_rows_;
         size_t chroma = src_planar_ ? 2 * (size_t)(src_stride_ / 2) * (src_rows_ / 2) : (size_t)src_stride_ * (src_rows_ / 2);
@@ -1011,7 +1038,7 @@ private:
         codec_ = create(c, true);
         if (!codec_) codec_ = create(c, false);
         if (!codec_) {
-            LOG("no %s encoder for %ux%u", c.codec == VENC_H264 ? "H.264" : "HEVC", c.width, c.height);
+            LOG("no %s encoder for %ux%u", decoder_mime(c.codec), c.width, c.height);
             release();
             return false;
         }

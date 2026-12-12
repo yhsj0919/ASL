@@ -1,8 +1,11 @@
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <dlfcn.h>
 #include <stdbool.h>
 #include <va/va_backend.h>
 #include <va/va_dec_hevc.h>
+#include <va/va_dec_vp9.h>
+#include <va/va_dec_av1.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -20,10 +23,19 @@
 #include "venc_proto.h"
 
 enum { MAX_SURFACES = VDEC_MAX_SURFACES, MAX_CONTEXTS = 8, MAX_BUFFERS = 256, MIN_DIMENSION = 16, MAX_DIMENSION = 4096, PACKET_CAPACITY = 8 * 1024 * 1024 };
-enum { SURFACE_FREE, SURFACE_IDLE, SURFACE_PENDING, SURFACE_READY, SURFACE_FAILED };
-static const VAProfile profiles[] = {VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High, VAProfileHEVCMain, VAProfileHEVCMain10};
+enum { SURFACE_FREE, SURFACE_IDLE, SURFACE_PENDING, SURFACE_READY, SURFACE_FAILED, SURFACE_REFERENCE_ONLY };
+static const VAProfile profiles[] = {VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High, VAProfileHEVCMain, VAProfileHEVCMain10, VAProfileVP9Profile0, VAProfileVP9Profile2, VAProfileAV1Profile0, VAProfileVVCMain10};
+enum { AV1_MAIN10_CONFIG = sizeof(profiles)/sizeof(*profiles), AV1_AUTO_CONFIG };
+
+static VAProfile config_profile(VAConfigID id) {
+    return id>=AV1_MAIN10_CONFIG ? VAProfileAV1Profile0 : profiles[id];
+}
 static unsigned rt_format(VAProfile p) {
-    return p == VAProfileHEVCMain10 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+    return (p == VAProfileHEVCMain10 || p == VAProfileVP9Profile2 || p == VAProfileVVCMain10) ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+}
+static unsigned config_rt_format(VAConfigID id) {
+    if (id==AV1_AUTO_CONFIG) return VA_RT_FORMAT_YUV420|VA_RT_FORMAT_YUV420_10;
+    return id==AV1_MAIN10_CONFIG ? VA_RT_FORMAT_YUV420_10 : rt_format(config_profile(id));
 }
 static unsigned pixel_format(unsigned rt) {
     return rt == VA_RT_FORMAT_YUV420_10 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
@@ -41,15 +53,23 @@ struct surface {
     int64_t token;
     int raw_fd;
     bool keep_backing;
+    bool av1_undisplayed;
     struct asl_nv12_surface allocation;
     struct asl_nv12_surface raw_allocation;
 };
-enum { ASL_HEVC_PARAMETER_BUFFER = 0x41534c01 };
+enum { ASL_HEVC_PARAMETER_BUFFER = 0x41534c01, ASL_AV1_OBU_BUFFER = 0x41534c02 };
 unsigned vaASLHEVCParameterBufferV1(void) { return ASL_HEVC_PARAMETER_BUFFER; }
 
+struct av1_reference_syntax {
+    unsigned order_hint_bits, screen_tools, integer_mv;
+    bool supported;
+};
+
 struct context {
+    void *vvc_owner;
     asl_decoder *decoder;
     VAProfile profile;
+    unsigned format;
     VASurfaceID surfaces[VDEC_MAX_SURFACES];
     unsigned width, height;
     VASurfaceID target;
@@ -58,6 +78,10 @@ struct context {
     VAPictureParameterBufferH264 picture;
     VAPictureParameterBufferHEVC hevc_picture;
     int have_picture;
+    bool av1_original_obus;
+    bool av1_show_frame;
+    struct av1_reference_syntax av1_reference_syntax;
+    size_t av1_data_before_slices;
     unsigned hevc_parameters;
     int drain_requested;
     VAStatus drain_status;
@@ -84,22 +108,50 @@ struct driver {
  * Nested VA operations share the same context and decoder socket. */
 static void unlock_driver(pthread_mutex_t **lock) { pthread_mutex_unlock(*lock); }
 #define LOCK_DRIVER()     pthread_mutex_t *lock __attribute__((cleanup(unlock_driver))) =         &((struct driver *)ctx->pDriverData)->mutex;     pthread_mutex_lock(lock)
-static unsigned profile_count(void) {
-    const char *experimental=getenv("ASL_EXPERIMENTAL_HEVC_VA");
-    return experimental && !strcmp(experimental,"1") ? sizeof(profiles)/sizeof(*profiles) : 3;
+static bool profile_enabled(VAProfile profile) {
+    const char *option;
+    switch (profile) {
+    case VAProfileVVCMain10: {
+        unsigned (*version)(void) = dlsym(RTLD_DEFAULT, "asl_vvc_bridge_version");
+        if (!version || version() != 1) return false;
+        option=getenv("ASL_VVC_VA_MAIN10");
+        break;
+    }
+    case VAProfileHEVCMain:
+        option=getenv("ASL_HEVC_VA_MAIN");
+        break;
+    case VAProfileHEVCMain10:
+        option=getenv("ASL_HEVC_VA_MAIN10");
+        break;
+    case VAProfileAV1Profile0:
+        option=getenv("ASL_EXPERIMENTAL_AV1_VA");
+        break;
+    case VAProfileVP9Profile0:
+        option=getenv("ASL_VP9_VA_PROFILE0");
+        break;
+    case VAProfileVP9Profile2:
+        option=getenv("ASL_VP9_VA_PROFILE2");
+        break;
+    default:
+        return true;
+    }
+    return option && !strcmp(option,"1");
 }
 static VAStatus query_profiles(VADriverContextP ctx, VAProfile *out, int *count) {
     (void)ctx;
-    *count = profile_count();
-    memcpy(out, profiles, *count * sizeof(*profiles));
+    *count=0;
+    for (size_t i=0;i<sizeof(profiles)/sizeof(*profiles);i++)
+        if (profile_enabled(profiles[i])) out[(*count)++]=profiles[i];
     return VA_STATUS_SUCCESS;
 }
+static bool valid_config(VAConfigID id) {
+    return id<=AV1_AUTO_CONFIG && profile_enabled(config_profile(id));
+}
 static int config_for(VAProfile profile) {
-    for (unsigned i = 0; i < profile_count(); ++i)
-        if (profiles[i] == profile) return i;
+    for (VAConfigID i=0;i<sizeof(profiles)/sizeof(*profiles);i++)
+        if (profiles[i]==profile && valid_config(i)) return i;
     return -1;
 }
-static int valid_config(VAConfigID id) { return id < profile_count(); }
 static VAStatus query_entries(VADriverContextP ctx, VAProfile p, VAEntrypoint *out, int *count) {
     (void)ctx;
     if (config_for(p)<0) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
@@ -112,7 +164,9 @@ static VAStatus get_attrs(VADriverContextP ctx, VAProfile p, VAEntrypoint e, VAC
     if (e!=VAEntrypointVLD) return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
     for (int i=0;i<count;i++) {
         switch (a[i].type) {
-        case VAConfigAttribRTFormat: a[i].value=rt_format(p); break;
+                case VAConfigAttribRTFormat:
+            a[i].value=p==VAProfileAV1Profile0 ? VA_RT_FORMAT_YUV420|VA_RT_FORMAT_YUV420_10 : rt_format(p);
+            break;
         case VAConfigAttribMaxPictureWidth:
         case VAConfigAttribMaxPictureHeight: a[i].value=MAX_DIMENSION; break;
         default: a[i].value=VA_ATTRIB_NOT_SUPPORTED; break;
@@ -125,10 +179,14 @@ static VAStatus create_config(VADriverContextP ctx, VAProfile p, VAEntrypoint e,
     int config=config_for(p);
     if (config<0) return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
     if (e!=VAEntrypointVLD) return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
-    for (int i=0;i<count;i++)
-        if (a[i].type!=VAConfigAttribRTFormat || a[i].value!=rt_format(p))
+    for (int i=0;i<count;i++) {
+        if (a[i].type!=VAConfigAttribRTFormat) return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+        if (p==VAProfileAV1Profile0 && a[i].value==VA_RT_FORMAT_YUV420_10)
+            config=AV1_MAIN10_CONFIG;
+        else if (a[i].value!=rt_format(p))
             return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
-    *id=config;
+    }
+    *id=p==VAProfileAV1Profile0 && !count ? AV1_AUTO_CONFIG : config;
     return VA_STATUS_SUCCESS;
 }
 static VAStatus destroy_config(VADriverContextP ctx, VAConfigID id) {
@@ -138,8 +196,8 @@ static VAStatus destroy_config(VADriverContextP ctx, VAConfigID id) {
 static VAStatus query_config(VADriverContextP ctx, VAConfigID id, VAProfile *p, VAEntrypoint *e, VAConfigAttrib *a, int *count) {
     (void)ctx;
     if (!valid_config(id)) return VA_STATUS_ERROR_INVALID_CONFIG;
-    *p=profiles[id]; *e=VAEntrypointVLD; *count=1;
-    a[0]=(VAConfigAttrib){VAConfigAttribRTFormat,rt_format(*p)};
+    *p=config_profile(id); *e=VAEntrypointVLD; *count=1;
+    a[0]=(VAConfigAttrib){VAConfigAttribRTFormat,config_rt_format(id)};
     return VA_STATUS_SUCCESS;
 }
 static VAStatus query_surfaces(VADriverContextP ctx, VAConfigID id, VASurfaceAttrib *a, unsigned *count) {
@@ -147,15 +205,17 @@ static VAStatus query_surfaces(VADriverContextP ctx, VAConfigID id, VASurfaceAtt
     if (!valid_config(id)) return VA_STATUS_ERROR_INVALID_CONFIG;
     const VASurfaceAttrib supported[] = {
         {VASurfaceAttribPixelFormat,VA_SURFACE_ATTRIB_GETTABLE|VA_SURFACE_ATTRIB_SETTABLE,
-            {.type=VAGenericValueTypeInteger,.value.i=pixel_format(rt_format(profiles[id]))}},
+            {.type=VAGenericValueTypeInteger,.value.i=pixel_format(config_rt_format(id))}},
         {VASurfaceAttribMinWidth,VA_SURFACE_ATTRIB_GETTABLE,{.type=VAGenericValueTypeInteger,.value.i=MIN_DIMENSION}},
         {VASurfaceAttribMinHeight,VA_SURFACE_ATTRIB_GETTABLE,{.type=VAGenericValueTypeInteger,.value.i=MIN_DIMENSION}},
         {VASurfaceAttribMaxWidth,VA_SURFACE_ATTRIB_GETTABLE,{.type=VAGenericValueTypeInteger,.value.i=MAX_DIMENSION}},
         {VASurfaceAttribMaxHeight,VA_SURFACE_ATTRIB_GETTABLE,{.type=VAGenericValueTypeInteger,.value.i=MAX_DIMENSION}},
+        {VASurfaceAttribPixelFormat,VA_SURFACE_ATTRIB_GETTABLE|VA_SURFACE_ATTRIB_SETTABLE,
+            {.type=VAGenericValueTypeInteger,.value.i=VA_FOURCC_P010}},
     };
-    unsigned n=sizeof(supported)/sizeof(*supported);
+    unsigned n=sizeof(supported)/sizeof(*supported)-(id!=AV1_AUTO_CONFIG);
     if (a && *count<n) { *count=n; return VA_STATUS_ERROR_MAX_NUM_EXCEEDED; }
-    if (a) memcpy(a,supported,sizeof(supported));
+    if (a) memcpy(a,supported,n*sizeof(*a));
     *count=n;
     return VA_STATUS_SUCCESS;
 }
@@ -227,7 +287,7 @@ static VAStatus destroy_surfaces(VADriverContextP ctx, VASurfaceID *ids, int cou
     return VA_STATUS_SUCCESS;
 }
 static struct context *find_context(struct driver *drv, VAContextID id) {
-    return id < MAX_CONTEXTS && drv->contexts[id].decoder ? &drv->contexts[id] : NULL;
+    return id < MAX_CONTEXTS && drv->contexts[id].unit.data ? &drv->contexts[id] : NULL;
 }
 static VAStatus create_context(VADriverContextP ctx, VAConfigID config, int w, int h, int flags,
                                VASurfaceID *ids, int count, VAContextID *id) {
@@ -240,7 +300,7 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config, int w, i
     const char *socket=getenv("DD_VENC_SOCKET");
     if (!socket || !*socket) return VA_STATUS_ERROR_OPERATION_FAILED;
     unsigned i=0;
-    while (i<MAX_CONTEXTS && drv->contexts[i].decoder) i++;
+    while (i<MAX_CONTEXTS && drv->contexts[i].unit.data) i++;
     if (i==MAX_CONTEXTS) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
     for (int j=0;j<count;j++) {
         if (ids[j]>=MAX_SURFACES || !drv->surfaces[ids[j]].state || drv->surfaces[ids[j]].owner)
@@ -248,14 +308,25 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config, int w, i
     }
     unsigned char *packet=malloc(PACKET_CAPACITY);
     if (!packet) return VA_STATUS_ERROR_ALLOCATION_FAILED;
-    VAProfile profile=profiles[config];
-    unsigned bytes=sample_bytes(rt_format(profile));
-    unsigned codec=profile==VAProfileHEVCMain10 ? VDEC_HEVC_MAIN10 :
-                   profile==VAProfileHEVCMain ? VENC_HEVC : VENC_H264;
-    asl_decoder *decoder=asl_decoder_open(socket,w,h,(w*bytes+63)&~63u,(h+15)&~15u,PACKET_CAPACITY,codec);
-    if (!decoder) { free(packet); return VA_STATUS_ERROR_OPERATION_FAILED; }
+    VAProfile profile=config_profile(config);
+    unsigned format=config==AV1_AUTO_CONFIG ? 0 : config_rt_format(config);
+    if (config==AV1_AUTO_CONFIG && count) format=drv->surfaces[ids[0]].format;
+    // AV1 Profile 0 carries either depth. With no render targets supplied,
+    // applications may configure the profile before parsing the sequence header.
+    if (profile==VAProfileAV1Profile0 && !count) format=0;
+    unsigned bytes=sample_bytes(format);
+    unsigned codec=profile==VAProfileAV1Profile0 ? (bytes==2 ? VDEC_AV1_MAIN10 : VDEC_AV1_MAIN8) :
+        profile==VAProfileVVCMain10 ? VDEC_VVC_MAIN10 : profile==VAProfileHEVCMain10 ? VDEC_HEVC_MAIN10 :
+                   profile==VAProfileHEVCMain ? VENC_HEVC :
+        profile==VAProfileVP9Profile0 ? VDEC_VP9_PROFILE0 :
+        profile==VAProfileVP9Profile2 ? VDEC_VP9_PROFILE2 : VENC_H264;
+    asl_decoder *decoder=NULL;
+    if (format) {
+        decoder=asl_decoder_open(socket,w,h,(w*bytes+63)&~63u,(h+15)&~15u,PACKET_CAPACITY,codec);
+        if (!decoder) { free(packet); return VA_STATUS_ERROR_OPERATION_FAILED; }
+    }
     drv->contexts[i]=(struct context){.decoder=decoder,.width=w,.height=h,.target=VA_INVALID_ID,
-        .profile=profiles[config],.unit={.data=packet,.capacity=PACKET_CAPACITY}};
+        .profile=profile,.format=format,.unit={.data=packet,.capacity=PACKET_CAPACITY}};
     *id=i;
     return VA_STATUS_SUCCESS;
 }
@@ -300,6 +371,8 @@ static void discard_pending_surfaces(struct driver *drv, struct context *c) {
 }
 
 // Optional ASL VA driver interface, resolved through vaGetLibFunc.
+int vaASLAv1ObuV1(void) { return 1; }
+
 VAStatus vaASLDrainDecodeV1(VADisplay display, VAContextID id) {
     if (!display) return VA_STATUS_ERROR_INVALID_DISPLAY;
     VADriverContextP ctx = ((VADisplayContextP)display)->pDriverContext;
@@ -324,7 +397,7 @@ VAStatus vaASLResetDecodeV1(VADisplay display, VAContextID id) {
     if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
     // A renderer may still hold surfaces submitted before the explicit seek.
     if (!c->drain_requested) (void)drain_context(drv, c, 0);
-    if (asl_decoder_flush(c->decoder)) return VA_STATUS_ERROR_DECODING_ERROR;
+    if (c->decoder && asl_decoder_flush(c->decoder)) return VA_STATUS_ERROR_DECODING_ERROR;
     discard_pending_surfaces(drv, c);
     c->target = VA_INVALID_ID;
     c->have_picture = 0;
@@ -339,6 +412,11 @@ static VAStatus destroy_context(VADriverContextP ctx, VAContextID id) {
     struct driver *drv=ctx->pDriverData;
     struct context *c=find_context(drv,id);
     if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
+    if (c->vvc_owner) {
+        void (*bind)(void *, void (*)(void *, unsigned, int), void *, unsigned) =
+            dlsym(RTLD_DEFAULT, "asl_vvc_register");
+        if (bind) bind(c->vvc_owner, NULL, NULL, 0);
+    }
     if (!c->drain_requested) (void)drain_context(drv, c, 0);
     for (unsigned i=0;i<VDEC_MAX_SURFACES;i++) {
         if (!c->surfaces[i]) continue;
@@ -445,10 +523,24 @@ static VAStatus begin(VADriverContextP ctx,VAContextID id,VASurfaceID target) {
     struct surface *s=&drv->surfaces[target];
     if (s->owner && s->owner!=id+1) return VA_STATUS_ERROR_SURFACE_BUSY;
     if (s->state==SURFACE_PENDING) {
-        VAStatus status=sync2(ctx,target,UINT64_C(2000000000));
-        if (status) return status;
+        if (s->av1_undisplayed) {
+            // The caller has recycled this surface without requesting its pixels.
+            // MediaCodec keeps the decode reference in its own slots.
+            s->state=SURFACE_IDLE;
+        } else {
+            VAStatus status=sync2(ctx,target,UINT64_C(2000000000));
+            if (status) return status;
+        }
     }
-    if (s->format != rt_format(c->profile)) return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+    if (!c->decoder) {
+        unsigned bytes=sample_bytes(s->format);
+        unsigned codec=bytes==2 ? VDEC_AV1_MAIN10 : VDEC_AV1_MAIN8;
+        c->decoder=asl_decoder_open(getenv("DD_VENC_SOCKET"),c->width,c->height,
+            (c->width*bytes+63)&~63u,(c->height+15)&~15u,PACKET_CAPACITY,codec);
+        if (!c->decoder) return VA_STATUS_ERROR_OPERATION_FAILED;
+        c->format=s->format;
+    }
+    if (s->format != c->format) return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
     const int previously_bound = s->owner != 0;
     if (!s->owner) {
         unsigned slot=0;
@@ -466,20 +558,204 @@ static VAStatus begin(VADriverContextP ctx,VAContextID id,VASurfaceID target) {
         close(s->raw_fd);
         s->raw_fd=-1;
     }
-    c->target=target; c->have_picture=0; c->hevc_parameters=0; c->slice_count=0;
+    c->target=target; c->have_picture=0; c->av1_original_obus=false; c->av1_data_before_slices=0; c->hevc_parameters=0; c->slice_count=0;
     asl_h264_reset(&c->unit);
     return VA_STATUS_SUCCESS;
 }
+/* A full-OBU VA client can provide sequence and frame headers alongside its tile
+ * group. Tile payload alone omits control bits that MediaCodec needs. */
+struct av1_tile_range { size_t first, end; };
+struct av1_headers {
+    const uint8_t *sequence, *frame;
+    size_t sequence_size, frame_size;
+    bool frame_extended;
+};
+
+struct av1_bits {
+    const uint8_t *data;
+    size_t bit, limit;
+    bool failed;
+};
+
+static unsigned av1_read(struct av1_bits *bits,unsigned count) {
+    if (count>bits->limit-bits->bit) {
+        bits->failed=true;
+        return 0;
+    }
+    unsigned value=0;
+    for (unsigned i=0;i<count;i++,bits->bit++)
+        value=(value<<1)|((bits->data[bits->bit/8]>>(7-bits->bit%8))&1);
+    return value;
+}
+
+/* AV1 sections 5.5.1 and 5.9.2. The generated display OBU is only
+ * defined here for an untimed base layer with no display frame IDs. */
+static struct av1_reference_syntax av1_reference_syntax(const uint8_t *data,size_t size) {
+    struct av1_bits bits={.data=data,.limit=size*8};
+    av1_read(&bits,3);
+    av1_read(&bits,1);
+    if (av1_read(&bits,1) || av1_read(&bits,1)) return (struct av1_reference_syntax){0};
+    const bool initial_delay=av1_read(&bits,1);
+    if (av1_read(&bits,5) || av1_read(&bits,12)) return (struct av1_reference_syntax){0};
+    if (av1_read(&bits,5)>7) av1_read(&bits,1);
+    if (initial_delay && av1_read(&bits,1)) av1_read(&bits,4);
+    const unsigned width_bits=av1_read(&bits,4)+1;
+    const unsigned height_bits=av1_read(&bits,4)+1;
+    av1_read(&bits,width_bits+height_bits);
+    if (av1_read(&bits,1)) return (struct av1_reference_syntax){0};
+    av1_read(&bits,7);
+    const bool order_hint=av1_read(&bits,1);
+    if (order_hint) av1_read(&bits,2);
+    const unsigned screen_tools=av1_read(&bits,1) ? 2 : av1_read(&bits,1);
+    const unsigned integer_mv=screen_tools ? (av1_read(&bits,1) ? 2 : av1_read(&bits,1)) : 0;
+    const unsigned order_hint_bits=order_hint ? av1_read(&bits,3)+1 : 0;
+    return (struct av1_reference_syntax){order_hint_bits,screen_tools,integer_mv,!bits.failed};
+}
+
+static int av1_show_reference_slot(const struct av1_headers *headers,
+                                   struct av1_reference_syntax syntax) {
+    if (!syntax.supported || headers->frame_extended) return -1;
+    struct av1_bits bits={.data=headers->frame,.limit=headers->frame_size*8};
+    if (av1_read(&bits,1) || av1_read(&bits,2)!=1 ||
+        av1_read(&bits,1) || !av1_read(&bits,1)) return -1;
+    const bool resilient=av1_read(&bits,1);
+    av1_read(&bits,1);
+    const bool screen_tools=syntax.screen_tools==2 ? av1_read(&bits,1) : syntax.screen_tools;
+    if (screen_tools && syntax.integer_mv==2) av1_read(&bits,1);
+    av1_read(&bits,1+syntax.order_hint_bits);
+    if (!resilient) av1_read(&bits,3);
+    const unsigned refresh=av1_read(&bits,8);
+    if (bits.failed || !refresh) return -1;
+    for (int slot=0;slot<8;slot++)
+        if (refresh&(1u<<slot)) return slot;
+    return -1;
+}
+
+static size_t av1_complete_frame(const uint8_t *data,size_t size,
+                                 struct av1_tile_range tiles,size_t *skip,struct av1_headers *parsed) {
+    const uint8_t *start=data;
+    unsigned headers=0, groups=0, sequences=0;
+    size_t frame_start=0;
+    bool combined=false;
+    while (size) {
+        const size_t obu_start=data-start;
+        const uint8_t header=*data++;
+        --size;
+        if ((header&0x81) || !(header&2)) return false;
+        const unsigned type=(header>>3)&15;
+        if (header&4) {
+            if (!size || (*data&7)) return false;
+            ++data;
+            --size;
+        }
+        uint64_t payload=0;
+        unsigned shift=0;
+        for (;;) {
+            if (!size || shift==56) return false;
+            uint8_t byte=*data++;
+            --size;
+            payload|=(uint64_t)(byte&127)<<shift;
+            if (!(byte&128)) break;
+            shift+=7;
+        }
+        if (payload>size) return false;
+        switch (type) {
+        case 1: /* sequence header */
+            if (headers || !payload || ++sequences>1) return false;
+            if (parsed) {
+                parsed->sequence=data;
+                parsed->sequence_size=payload;
+            }
+            break;
+        case 2: /* temporal delimiter */
+            if (payload || headers) return false;
+            break;
+        case 3: /* frame header */
+        case 6: /* frame including its tile group */
+            if (!payload) return 0;
+            if (headers) {
+                if (!tiles.end || tiles.first<obu_start) return 0;
+                frame_start=obu_start;
+                groups=0;
+            }
+            headers=1;
+            combined=type==6;
+            if (parsed) {
+                parsed->frame=data;
+                parsed->frame_size=payload;
+                parsed->frame_extended=header&4;
+            }
+            break;
+        case 4: /* tile group */
+            if (headers!=1 || combined || !payload) return false;
+            ++groups;
+            break;
+        case 5: /* metadata */
+        case 15: /* padding */
+            break;
+        default:
+            return false;
+        }
+        data+=(size_t)payload;
+        size-=(size_t)payload;
+        if (tiles.end && (type==4 || type==6) && (size_t)(data-start)>=tiles.end) {
+            if (tiles.first<frame_start || (size_t)(data-start)-payload>=tiles.end) return 0;
+            *skip=frame_start;
+            return (size_t)(data-start)-frame_start;
+        }
+    }
+    return !tiles.end && headers==1 && (combined || groups) ? data-start : 0;
+}
+
+static struct av1_tile_range av1_slice_range(const struct context *c,size_t bytes) {
+    struct av1_tile_range tiles={.first=bytes};
+    const VASliceParameterBufferAV1 *slices=c->slices;
+    for (size_t j=0;j<c->slice_count;j++) {
+        size_t offset=slices[j].slice_data_offset, length=slices[j].slice_data_size;
+        if (slices[j].slice_data_flag!=VA_SLICE_DATA_FLAG_ALL ||
+            offset>bytes || !length || length>bytes-offset)
+            return (struct av1_tile_range){0};
+        if (offset<tiles.first) tiles.first=offset;
+        if (offset+length>tiles.end) tiles.end=offset+length;
+    }
+    return tiles;
+}
+
 static VAStatus render(VADriverContextP ctx,VAContextID id,VABufferID *ids,int count) {
     LOCK_DRIVER();
     struct context *c=find_context(ctx->pDriverData,id);
     if (!c || c->target==VA_INVALID_ID) return VA_STATUS_ERROR_INVALID_CONTEXT;
     const int hevc=c->profile==VAProfileHEVCMain || c->profile==VAProfileHEVCMain10;
-    const size_t slice_size=hevc ? sizeof(VASliceParameterBufferHEVC) : sizeof(VASliceParameterBufferH264);
+    const bool vp9=c->profile==VAProfileVP9Profile0 || c->profile==VAProfileVP9Profile2;
+    const bool av1=c->profile==VAProfileAV1Profile0;
+    const size_t slice_size=av1 ? sizeof(VASliceParameterBufferAV1) :
+        vp9 ? sizeof(VASliceParameterBufferVP9) :
+        hevc ? sizeof(VASliceParameterBufferHEVC) : sizeof(VASliceParameterBufferH264);
     for (int i=0;i<count;i++) {
         struct buffer *b=find_buffer(ctx,ids[i]);
         if (!b || b->owner!=id) return VA_STATUS_ERROR_INVALID_BUFFER;
+        if (c->profile == VAProfileVVCMain10) {
+            if (b->type == VASliceDataBufferType) {
+                uint32_t length = b->size * b->count;
+                if (sizeof(length) + length > c->unit.capacity - c->unit.size)
+                    return VA_STATUS_ERROR_INVALID_PARAMETER;
+                memcpy(c->unit.data + c->unit.size, &length, sizeof(length));
+                c->unit.size += sizeof(length);
+                memcpy(c->unit.data + c->unit.size, b->data, length);
+                c->unit.size += length;
+            }
+            continue;
+        }
         switch((unsigned)b->type) {
+        case ASL_AV1_OBU_BUFFER: {
+            const size_t bytes=(size_t)b->size*b->count;
+            if (!av1 || !c->have_picture || c->av1_data_before_slices || !bytes || bytes>c->unit.capacity-c->unit.size)
+                return VA_STATUS_ERROR_INVALID_PARAMETER;
+            memcpy(c->unit.data+c->unit.size,b->data,bytes);
+            c->unit.size+=bytes;
+            c->av1_original_obus=true;
+            break;
+        }
         case ASL_HEVC_PARAMETER_BUFFER: {
             const uint8_t *nal=b->data;
             const size_t size=(size_t)b->size*b->count;
@@ -496,6 +772,25 @@ static VAStatus render(VADriverContextP ctx,VAContextID id,VABufferID *ids,int c
             break;
         }
         case VAPictureParameterBufferType:
+            if (av1) {
+                if (b->size!=sizeof(VADecPictureParameterBufferAV1) || b->count!=1)
+                    return VA_STATUS_ERROR_INVALID_PARAMETER;
+                const VADecPictureParameterBufferAV1 *picture=b->data;
+                c->av1_show_frame=picture->pic_info_fields.bits.show_frame;
+                if (picture->bit_depth_idx!=(c->format==VA_RT_FORMAT_YUV420_10 ? 1 : 0))
+                    return VA_STATUS_ERROR_DECODING_ERROR;
+                c->have_picture=1;
+                break;
+            }
+            if (vp9) {
+                if (b->size!=sizeof(VADecPictureParameterBufferVP9) || b->count!=1)
+                    return VA_STATUS_ERROR_INVALID_PARAMETER;
+                const VADecPictureParameterBufferVP9 *picture=b->data;
+                if (picture->bit_depth!=(c->profile==VAProfileVP9Profile2 ? 10 : 8))
+                    return VA_STATUS_ERROR_DECODING_ERROR;
+                c->have_picture=1;
+                break;
+            }
             if (hevc) {
                 if (b->size!=sizeof(c->hevc_picture) || b->count!=1) return VA_STATUS_ERROR_INVALID_PARAMETER;
                 memcpy(&c->hevc_picture,b->data,sizeof(c->hevc_picture));
@@ -525,7 +820,46 @@ static VAStatus render(VADriverContextP ctx,VAContextID id,VABufferID *ids,int c
             break;
         }
         case VASliceDataBufferType: {
-            if (!c->have_picture || !c->slice_count) return VA_STATUS_ERROR_INVALID_PARAMETER;
+            if (!c->have_picture) return VA_STATUS_ERROR_INVALID_PARAMETER;
+            if (av1) {
+                const size_t bytes=(size_t)b->size*b->count;
+                if (!bytes || bytes>c->unit.capacity-c->unit.size || c->av1_data_before_slices)
+                    return VA_STATUS_ERROR_INVALID_PARAMETER;
+                if (c->slice_count) {
+                    const struct av1_tile_range tiles=av1_slice_range(c,bytes);
+                    if (!tiles.end) return VA_STATUS_ERROR_INVALID_PARAMETER;
+                    if (!c->av1_original_obus) {
+                        size_t skip=0;
+                        const size_t frame=av1_complete_frame(b->data,bytes,tiles,&skip,NULL);
+                        if (!frame) return VA_STATUS_ERROR_DECODING_ERROR;
+                        memcpy(c->unit.data+c->unit.size,(const uint8_t *)b->data+skip,frame);
+                        c->unit.size+=frame;
+                    }
+                    c->slice_count=0;
+                    break;
+                } else {
+                    // The slice-data buffer can precede its tile parameters.
+                    c->av1_data_before_slices=bytes;
+                }
+                if (!c->av1_original_obus) {
+                    memcpy(c->unit.data+c->unit.size,b->data,bytes);
+                    c->unit.size+=bytes;
+                }
+                break;
+            }
+            if (!c->slice_count) return VA_STATUS_ERROR_INVALID_PARAMETER;
+            if (vp9) {
+                const VASliceParameterBufferVP9 *slice=c->slices;
+                const size_t bytes=(size_t)b->size*b->count;
+                const size_t offset=slice->slice_data_offset, length=slice->slice_data_size;
+                if (c->unit.size || c->slice_count!=1 || slice->slice_data_flag!=VA_SLICE_DATA_FLAG_ALL ||
+                    offset>bytes || !length || length>bytes-offset || length>c->unit.capacity)
+                    return VA_STATUS_ERROR_INVALID_PARAMETER;
+                memcpy(c->unit.data,(const uint8_t *)b->data+offset,length);
+                c->unit.size=length;
+                c->slice_count=0;
+                break;
+            }
             if (hevc) {
                 const VASliceParameterBufferHEVC *slices=c->slices;
                 const size_t bytes=(size_t)b->size*b->count;
@@ -584,12 +918,97 @@ static int receive_frame(struct driver *drv,struct context *c) {
     }
     return -1;
 }
+/* Isolated experiment: the index is generated from the same test fixture. */
+static size_t vvc_start_code(const uint8_t *data, size_t size, size_t from,
+                             size_t *header) {
+    for (size_t i = from; i + 3 < size; ++i) {
+        if (data[i] || data[i+1]) continue;
+        if (data[i+2] == 1) { *header = i+3; return i; }
+        if (!data[i+2] && data[i+3] == 1) { *header = i+4; return i; }
+    }
+    *header = size;
+    return size;
+}
+
+static int vvc_matches(const uint8_t *au, size_t size, const uint8_t *slices,
+                       size_t remaining) {
+    size_t start;
+    vvc_start_code(au, size, 0, &start);
+    while (start + 2 <= size) {
+        size_t next;
+        size_t end = vvc_start_code(au, size, start + 2, &next);
+        if ((au[start+1] >> 3) < 12) {
+            uint32_t length;
+            if (remaining < sizeof(length)) return 0;
+            memcpy(&length, slices, sizeof(length));
+            slices += sizeof(length);
+            remaining -= sizeof(length);
+            if (length != end - start || length > remaining ||
+                memcmp(au + start, slices, length)) return 0;
+            slices += length;
+            remaining -= length;
+        }
+        start = next;
+    }
+    return remaining == 0;
+}
+
+
+static int vvc_resolve(struct context *c) {
+    size_t (*take)(void **, uint8_t *, size_t, size_t,
+                   int (*)(const uint8_t *, size_t, const uint8_t *, size_t)) =
+        dlsym(RTLD_DEFAULT, "asl_vvc_take");
+    if (!take) return 0;
+    c->unit.size = take(&c->vvc_owner, c->unit.data, c->unit.capacity,
+                        c->unit.size, vvc_matches);
+    return c->unit.size != 0;
+}
+
+static void vvc_reset(void *opaque, unsigned id, int eof) {
+    VADriverContextP ctx = opaque;
+    LOCK_DRIVER();
+    struct driver *drv = ctx->pDriverData;
+    struct context *c = find_context(drv, id);
+    if (!c || c->profile != VAProfileVVCMain10) return;
+    if (eof && !c->drain_requested && drain_context(drv, c, 1))
+        fprintf(stderr, "ASL VVC pre-reset drain failed\n");
+    if (asl_decoder_flush(c->decoder))
+        fprintf(stderr, "ASL VVC reset failed\n");
+    discard_pending_surfaces(drv, c);
+    c->drain_requested = 0;
+    c->target = VA_INVALID_ID;
+    c->have_picture = 0;
+    c->slice_count = 0;
+    asl_h264_reset(&c->unit);
+    fprintf(stderr, "ASL VVC reset eof=%d\n", eof);
+}
+
 static VAStatus end(VADriverContextP ctx,VAContextID id) {
     LOCK_DRIVER();
     struct driver *drv=ctx->pDriverData;
     struct context *c=find_context(drv,id);
     if (!c || c->target==VA_INVALID_ID) return VA_STATUS_ERROR_INVALID_CONTEXT;
+    if (c->av1_data_before_slices) {
+        const size_t bytes=c->av1_data_before_slices;
+        const struct av1_tile_range tiles=av1_slice_range(c,bytes);
+        if (!tiles.end) return VA_STATUS_ERROR_INVALID_PARAMETER;
+        if (!c->av1_original_obus) {
+            const size_t prefix=c->unit.size-bytes;
+            size_t skip=0;
+            const size_t frame=av1_complete_frame(c->unit.data+prefix,bytes,tiles,&skip,NULL);
+            if (!frame) return VA_STATUS_ERROR_DECODING_ERROR;
+            if (skip) memmove(c->unit.data+prefix,c->unit.data+prefix+skip,frame);
+            c->unit.size=prefix+frame;
+        }
+        c->av1_data_before_slices=0;
+        c->slice_count=0;
+    }
     if (!c->unit.size || c->slice_count) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    bool reference_only=false, av1_requested_reference=false;
+    if (c->profile==VAProfileVVCMain10 && !vvc_resolve(c)) {
+        fprintf(stderr, "ASL VVC unmatched slices at sequence %lld\n", (long long)c->sequence);
+        return VA_STATUS_ERROR_DECODING_ERROR;
+    }
     if (c->profile==VAProfileHEVCMain || c->profile==VAProfileHEVCMain10) {
         if (c->hevc_parameters && c->hevc_parameters!=3) return VA_STATUS_ERROR_INVALID_PARAMETER;
         if (!c->hevc_parameters) {
@@ -604,16 +1023,51 @@ static VAStatus end(VADriverContextP ctx,VAContextID id) {
             memcpy(c->unit.data,header,size);
             c->unit.size+=size;
         }
-    } else {
+    } else if (c->profile==VAProfileAV1Profile0) {
+        struct av1_headers headers={0};
+        if (!av1_complete_frame(c->unit.data,c->unit.size,(struct av1_tile_range){0},NULL,&headers))
+            return VA_STATUS_ERROR_DECODING_ERROR;
+        // A non-showable frame has no pixels to export from MediaCodec.
+        reference_only=!c->av1_show_frame && !(*headers.frame&0x98);
+        if (headers.sequence)
+            c->av1_reference_syntax=av1_reference_syntax(headers.sequence,headers.sequence_size);
+        if (!c->av1_original_obus && !c->av1_show_frame && !reference_only) {
+            int slot=av1_show_reference_slot(&headers,c->av1_reference_syntax);
+            if (slot>=0) {
+                const uint8_t show[]={0x1a,1,0x88|(slot<<4)};
+                if (sizeof(show)>c->unit.capacity-c->unit.size) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+                memcpy(c->unit.data+c->unit.size,show,sizeof(show));
+                c->unit.size+=sizeof(show);
+                av1_requested_reference=true;
+            }
+        }
+    } else if (c->profile!=VAProfileVP9Profile0 && c->profile!=VAProfileVP9Profile2 && c->profile!=VAProfileVVCMain10) {
         VAStatus status=asl_h264_prepend_parameters(&c->unit,&c->picture,c->profile,c->width,c->height);
         if (status) return status;
+    }
+    if (c->vvc_owner) {
+        void (*bind)(void *, void (*)(void *, unsigned, int), void *, unsigned) =
+            dlsym(RTLD_DEFAULT, "asl_vvc_register");
+        if (bind) bind(c->vvc_owner, vvc_reset, ctx, id);
     }
     int64_t token=++c->sequence;
     for (unsigned attempt=0;attempt<100;attempt++) {
         int rc=asl_h264_submit(c->decoder,&c->unit,token);
         if (!rc) {
             struct surface *s=&drv->surfaces[c->target];
-            s->state=SURFACE_PENDING; s->token=token; c->target=VA_INVALID_ID;
+            s->state=reference_only ? SURFACE_REFERENCE_ONLY : SURFACE_PENDING;
+            s->av1_undisplayed=c->profile==VAProfileAV1Profile0 && !c->av1_original_obus && !c->av1_show_frame && !av1_requested_reference;
+            s->token=token;
+            const VASurfaceID submitted=c->target;
+            c->target=VA_INVALID_ID;
+            // A client can sample a previously exported DMA-BUF without calling
+            // back into VA. Complete AV1 display outputs in that backing before
+            // the caller can publish them. Hidden reference-only frames cannot
+            // produce an output until requested and must stay asynchronous.
+            if (c->profile==VAProfileAV1Profile0 && s->keep_backing &&
+                !c->av1_original_obus && s->state==SURFACE_PENDING &&
+                !s->av1_undisplayed)
+                return sync2(ctx,submitted,UINT64_C(2000000000));
             return VA_STATUS_SUCCESS;
         }
         if (rc<0 || receive_frame(drv,c)<0) return VA_STATUS_ERROR_DECODING_ERROR;
@@ -625,9 +1079,16 @@ static VAStatus sync2(VADriverContextP ctx,VASurfaceID id,uint64_t timeout) {
     struct driver *drv=ctx->pDriverData;
     if (id>=MAX_SURFACES || !drv->surfaces[id].state) return VA_STATUS_ERROR_INVALID_SURFACE;
     struct surface *s=&drv->surfaces[id];
-    if (s->state==SURFACE_FAILED) return VA_STATUS_ERROR_DECODING_ERROR;
+    if (s->state==SURFACE_FAILED || s->state==SURFACE_REFERENCE_ONLY) return VA_STATUS_ERROR_DECODING_ERROR;
     if (s->state!=SURFACE_PENDING) return VA_STATUS_SUCCESS;
     struct context *c=&drv->contexts[s->owner-1];
+    int (*vvc_eof)(void *) = dlsym(RTLD_DEFAULT, "asl_vvc_eof");
+    if (c->profile == VAProfileVVCMain10 && !c->drain_requested && vvc_eof && vvc_eof(c->vvc_owner)) {
+        fprintf(stderr, "ASL VVC drain after sequence %lld\n", (long long)c->sequence);
+        VAStatus status=drain_context(drv,c,1);
+        if (status) return status;
+        c->drain_requested=1;
+    }
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC,&start);
     while (s->state==SURFACE_PENDING) {
@@ -653,7 +1114,7 @@ static VAStatus export_surface(VADriverContextP ctx,VASurfaceID id,uint32_t type
     struct driver *drv=ctx->pDriverData;
     if (id>=MAX_SURFACES || !drv->surfaces[id].state) return VA_STATUS_ERROR_INVALID_SURFACE;
     struct surface *s=&drv->surfaces[id];
-    if (s->state==SURFACE_FAILED) return VA_STATUS_ERROR_DECODING_ERROR;
+    if (s->state==SURFACE_FAILED || s->state==SURFACE_REFERENCE_ONLY) return VA_STATUS_ERROR_DECODING_ERROR;
     // The decoder may supply a different DMA-BUF when the pending frame completes.
     if (s->state==SURFACE_PENDING) {
         VAStatus status=sync2(ctx,id,UINT64_C(2000000000));
@@ -799,7 +1260,7 @@ static VAStatus get_image(VADriverContextP ctx, VASurfaceID surface, int x, int 
 
 static VAStatus terminate(VADriverContextP ctx) {
     struct driver *drv=ctx->pDriverData;
-    for (unsigned i=0;i<MAX_CONTEXTS;i++) if (drv->contexts[i].decoder) destroy_context(ctx,i);
+    for (unsigned i=0;i<MAX_CONTEXTS;i++) if (drv->contexts[i].unit.data) destroy_context(ctx,i);
     for (unsigned i=0;i<MAX_SURFACES;i++) {
         struct surface *s=&drv->surfaces[i];
         if (!s->state) continue;

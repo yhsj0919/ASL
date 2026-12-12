@@ -90,7 +90,7 @@ index f3581aa..c9c50e5 100644
     physical_dev->external_fence_handles = 0;
  
 -   if (physical_dev->instance->renderer->info.has_external_sync) {
-+   /* Over vtest an export waits on the CPU and returns -1 (vn_sync.c). */
++   /* Over vtest an export waits on the CPU (vn_sync.c). */
 +   if (physical_dev->instance->renderer->info.has_external_sync ||
 +       VN_DEBUG(VTEST)) {
  #if !DETECT_OS_WINDOWS
@@ -291,15 +291,54 @@ diff --git a/src/virtio/vulkan/vn_sync.c b/src/virtio/vulkan/vn_sync.c
 index ee0a539..4687520 100644
 --- a/src/virtio/vulkan/vn_sync.c
 +++ b/src/virtio/vulkan/vn_sync.c
-@@ -49,6 +50,24 @@ vn_sync_payload_release(struct vn_device *dev,
+@@ -19,2 +19,10 @@
++#if defined(__linux__) && __has_include(<linux/dma-heap.h>)
++#include <fcntl.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++#endif
++
+ static void
+ vn_sync_payload_release_internal(struct vn_device *dev,
+@@ -49,6 +57,56 @@ vn_sync_payload_release(struct vn_device *dev,
     vn_sync_payload_release_internal(dev, payload, NULL);
  }
  
-+/* vtest cannot export a sync_file: wait for the payload on the CPU and
-+ * return -1, the sync fd that stands for an already signaled payload.
++/* Some EGL consumers need a real sync-file FD even when the wait completed
++ * on the CPU. Export the empty reservation of a private DMA-BUF to get a
++ * kernel-created signaled sync file without submitting another GPU job.
 + */
 +static int
-+vn_sync_export_signaled(struct vn_device *dev, struct vn_renderer_sync *sync)
++vn_sync_create_signaled_file(void)
++{
++#if defined(DMA_BUF_IOCTL_EXPORT_SYNC_FILE) && defined(DMA_HEAP_IOCTL_ALLOC)
++   int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
++   if (heap < 0)
++      return -1;
++
++   struct dma_heap_allocation_data alloc = {
++      .len = 4096,
++      .fd_flags = O_RDWR | O_CLOEXEC,
++   };
++   int result = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc);
++   close(heap);
++   if (result < 0)
++      return -1;
++
++   struct dma_buf_export_sync_file sync = { .flags = DMA_BUF_SYNC_READ };
++   result = ioctl(alloc.fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &sync);
++   close(alloc.fd);
++   if (result == 0)
++      return sync.fd;
++#endif
++   return -1;
++}
++
++static VkResult
++vn_sync_export_signaled(struct vn_device *dev, struct vn_renderer_sync *sync,
++                        int *fd)
 +{
 +   uint64_t val = 1;
 +   const struct vn_renderer_wait wait = {
@@ -308,36 +347,39 @@ index ee0a539..4687520 100644
 +      .sync_values = &val,
 +      .sync_count = 1,
 +   };
-+   vn_renderer_wait(dev->renderer, &wait);
++   VkResult result = vn_renderer_wait(dev->renderer, &wait);
++   if (result != VK_SUCCESS)
++      return result;
++
 +   vn_renderer_sync_reset(dev->renderer, sync);
-+   return -1;
++   *fd = vn_sync_create_signaled_file();
++   return VK_SUCCESS;
 +}
 +
  /* fence commands */
  
  static VkResult
-@@ -298,7 +317,10 @@ vn_GetFenceFdKHR(VkDevice device,
+@@ -298,7 +356,10 @@ vn_GetFenceFdKHR(VkDevice device,
     assert(sync_file);
  
     int fd = -1;
--   if (payload->type == VN_SYNC_TYPE_SYNC) {
 +   if (payload->type == VN_SYNC_TYPE_SYNC &&
-+       !dev->renderer->info.has_external_sync) {
-+      fd = vn_sync_export_signaled(dev, payload->sync);
-+   } else if (payload->type == VN_SYNC_TYPE_SYNC) {
++       !dev->renderer->info.has_external_sync)
++      return vn_sync_export_signaled(dev, payload->sync, pFd);
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
        fd = vn_renderer_sync_export_syncobj(dev->renderer,
                                             fence->payload->sync, sync_file);
        vn_renderer_sync_reset(dev->renderer, fence->payload->sync);
-@@ -830,7 +852,11 @@ vn_GetSemaphoreFdKHR(VkDevice device,
+@@ -830,7 +891,12 @@ vn_GetSemaphoreFdKHR(VkDevice device,
     assert(sync_file);
  
     int fd = -1;
--   if (payload->type == VN_SYNC_TYPE_SYNC) {
 +   if (payload->type == VN_SYNC_TYPE_SYNC &&
 +       !dev->renderer->info.has_external_sync) {
 +      assert(sem->sync_fd_export);
-+      fd = vn_sync_export_signaled(dev, payload->sync);
-+   } else if (payload->type == VN_SYNC_TYPE_SYNC) {
++      return vn_sync_export_signaled(dev, payload->sync, pFd);
++   }
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
        assert(sem->sync_fd_export);
        fd = vn_renderer_sync_export_syncobj(dev->renderer, payload->sync,
                                             sync_file);

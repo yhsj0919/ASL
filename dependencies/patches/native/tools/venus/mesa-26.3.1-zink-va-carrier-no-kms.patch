@@ -1,0 +1,33 @@
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index d05df40..d6bfa24 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -4017,13 +4017,27 @@ zink_drm_create_screen(int fd, const struct pipe_screen_config *config, struct r
+    if (!ret)
+       return NULL;
+ 
+-   ret->drm_fd = os_dupfd_cloexec(fd);
++   bool descriptor_only = false;
+ #ifdef HAVE_LIBDRM
++   if (!ro && fd >= 0) {
++      drmVersionPtr version = drmGetVersion(fd);
++      if (version) {
++         descriptor_only = version->name &&
++                           !strcmp(version->name, "asl-va-carrier");
++         drmFreeVersion(version);
++      }
++   }
+    ret->ro = ro;
+ #else
+    assert(!ro);
+ #endif
+ 
++   /* ASL's discovery carrier has no GEM namespace. Keep real DMA-BUF FD
++    * export available through Vulkan, using the existing no-KMS path.
++    */
++   if (!descriptor_only)
++      ret->drm_fd = os_dupfd_cloexec(fd);
++
+    if (!ret->info.have_KHR_external_memory_fd) {
+       debug_printf("ZINK: KHR_external_memory_fd required!\n");
+       goto fail;

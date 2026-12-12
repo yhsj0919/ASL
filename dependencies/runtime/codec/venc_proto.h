@@ -8,7 +8,7 @@
 
 enum venc_msg { VENC_CONFIG = 1, VENC_FRAME = 2, VENC_DONE = 3, VENC_BITRATE = 4, VENC_TOUCH = 5, VDEC_CONFIG = 6, VDEC_CAPTURE = 7, VDEC_PACKET = 8, VDEC_RESULT = 9, VDEC_SUBMIT = 10, VDEC_RECEIVE = 11, VDEC_DRAIN = 12, VDEC_FLUSH = 13, VDEC_EVENT = 14, VDEC_PEEK = 15, VDEC_RECEIVE_PENDING = 16, VDEC_CONFIG_SURFACE = 17, VDEC_RAW_GET = 18, VDEC_RAW_RELEASE = 19 };
 enum venc_touch_action { VENC_TOUCH_DOWN = 0, VENC_TOUCH_MOVE = 1, VENC_TOUCH_UP = 2 };
-enum venc_codec { VENC_H264 = 0, VENC_HEVC = 1, VDEC_HEVC_MAIN10 = 2 };
+enum venc_codec { VENC_H264 = 0, VENC_HEVC = 1, VDEC_HEVC_MAIN10 = 2, VDEC_VP9_PROFILE0 = 3, VDEC_VP9_PROFILE2 = 4, VDEC_AV1_MAIN8 = 5, VDEC_AV1_MAIN10 = 6, VDEC_VVC_MAIN10 = 7 };
 
 struct venc_config {
     uint32_t type;
@@ -49,7 +49,7 @@ struct venc_touch {
 };
 
 // VDEC_CONFIG_SURFACE allows a Surface output with the submit/receive protocol.
-// Capture stride is in bytes. VDEC_HEVC_MAIN10 delivers P010; other codecs deliver NV12.
+// Capture stride is in bytes. 10-bit decoder configurations deliver P010; 8-bit configurations deliver NV12.
 struct vdec_config {
     uint32_t type;
     uint32_t codec;

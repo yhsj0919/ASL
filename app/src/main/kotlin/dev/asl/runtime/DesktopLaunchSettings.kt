@@ -53,6 +53,7 @@ internal object DesktopLaunchSettings {
         val directory = File(root, "opt/asl-desktop/share/applications")
         directory.mkdirs()
         val active = mutableSetOf<String>()
+        val videoCompatibility = dev.asl.codec.VideoCodecBridge.isEnabled(context)
         for (app in applications) {
             val source = File(root, app.desktopFile.removePrefix("/"))
             val options = splitLaunchArguments(ApplicationLauncher.launchArguments(context, app.id)).orEmpty()
@@ -70,7 +71,9 @@ internal object DesktopLaunchSettings {
                     "/usr/bin/env", "-u", "GALLIUM_DRIVER", "-u", "MESA_LOADER_DRIVER_OVERRIDE",
                     "-u", "ASL_MALIBRIDGE_WSI_SYNC", "LIBGL_ALWAYS_SOFTWARE=1",
                     "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json",
-                ) + configured else configured
+                ) + configured else if (videoCompatibility) {
+                    listOf("/bin/bash", "/opt/asl-x11/launch-va-carrier") + configured
+                } else configured
                 if (result == command) line else "Exec=" + result.joinToString(" ", transform = ::desktopArgument)
             }
             if (updated == original) continue

@@ -1,0 +1,28 @@
+#!/bin/bash
+# Scope the discovery carrier to the application and its children.
+set -euo pipefail
+library="${ASL_VA_LIBRARIES:-}/libasl-va-carrier.so"
+if [[ -z "${DDNATV_ROOT:-}" || "${LIBVA_DRIVER_NAME:-}" != asl ||
+      ! -r "$library" || ! -c /dev/mali0 || ! -r /dev/mali0 || ! -w /dev/mali0 ]]; then
+    exec "$@"
+fi
+for node in /dev/dri/renderD*; do
+    if [[ -c "$node" && -r "$node" && -w "$node" ]]; then
+        exec "$@"
+    fi
+done
+
+guest_dir=$(mktemp -d /tmp/asl-va-drm.XXXXXXXX)
+trap 'rm -rf -- "$guest_dir"' EXIT
+mkdir "$guest_dir/dri" "$guest_dir/device" "$guest_dir/device/drm"
+ln -s /dev/mali0 "$guest_dir/dri/renderD128"
+ln -s /sys/bus/platform "$guest_dir/device/subsystem"
+printf 'MODALIAS=platform:asl-va-carrier\n' > "$guest_dir/device/uevent"
+
+rdev=$(stat -Lc '%t:%T' /dev/mali0)
+major=$((16#${rdev%:*}))
+minor=$((16#${rdev#*:}))
+host_dir="$DDNATV_ROOT$guest_dir"
+export DDNATV_BINDS="$host_dir/dri:/dev/dri|$host_dir/device:/sys/dev/char/$major:$minor/device${DDNATV_BINDS:+|$DDNATV_BINDS}"
+export LD_PRELOAD="$library${LD_PRELOAD:+:$LD_PRELOAD}"
+"$@"

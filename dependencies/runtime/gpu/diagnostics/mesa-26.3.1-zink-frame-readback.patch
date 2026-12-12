@@ -1,0 +1,115 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "zink_resource.h"
++#include <sys/stat.h>
+ 
+ #include "zink_batch.h"
+ #include "zink_clear.h"
+@@ -2426,6 +2427,15 @@
+    res->obj->immutable_handle = true;
+    res->internal_format = whandle->format;
+ 
++   if (debug_get_bool_option("ASL_ZINK_FRAME_PROBE", false) &&
++       whandle->type == WINSYS_HANDLE_TYPE_FD && pres->format == PIPE_FORMAT_R8_UNORM) {
++      struct stat st;
++      if (!fstat(whandle->handle, &st))
++         fprintf(stderr, "ASL Zink import inode=%llu image=%p obj=%p size=%ux%u stride=%u offset=%u\n",
++                 (unsigned long long)st.st_ino, (void *)res->obj->image, (void *)res->obj,
++                 pres->width0, pres->height0, whandle->stride, whandle->offset);
++   }
++
+ #ifdef HAVE_LIBDRM
+    if (screen->ro) {
+       /* Make sure that renderonly has a handle to our buffer in the display's
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -23,6 +23,7 @@
+ 
+ #include "zink_clear.h"
+ #include "zink_context.h"
++#include <time.h>
+ #include "zink_descriptors.h"
+ #include "zink_fence.h"
+ #include "zink_format.h"
+@@ -5483,7 +5484,7 @@
+ }
+ 
+ static void
+-zink_resource_copy_region(struct pipe_context *pctx,
++zink_resource_copy_region_impl(struct pipe_context *pctx,
+                           struct pipe_resource *pdst,
+                           unsigned dst_level, unsigned dstx, unsigned dsty, unsigned dstz,
+                           struct pipe_resource *psrc,
+@@ -5662,6 +5663,69 @@
+       flush_batch(ctx, false);
+ }
+ 
++
++/* This optional probe waits for readback. Use an uninstrumented control to
++ * distinguish changes caused by the additional synchronization. */
++static _Thread_local bool asl_frame_sampling;
++static void
++asl_sample_luma(struct pipe_context *ctx, struct pipe_resource *resource,
++                const struct pipe_box *box, uint8_t sample[16], bool *valid)
++{
++   struct pipe_transfer *transfer = NULL;
++   const uint8_t *pixels = ctx->texture_map(ctx, resource, 0, PIPE_MAP_READ,
++                                           box, &transfer);
++   *valid = pixels != NULL;
++   if (!*valid)
++      return;
++   for (unsigned y = 0; y < 4; y++)
++      for (unsigned x = 0; x < 4; x++)
++         sample[y * 4 + x] = pixels[((2 * y + 1) * box->height / 8) *
++                                    transfer->stride + (2 * x + 1) * box->width / 8];
++   ctx->texture_unmap(ctx, transfer);
++}
++
++static void
++zink_resource_copy_region(struct pipe_context *ctx,
++                          struct pipe_resource *dst,
++                          unsigned dst_level, unsigned dstx, unsigned dsty, unsigned dstz,
++                          struct pipe_resource *src,
++                          unsigned src_level, const struct pipe_box *src_box)
++{
++   const bool probe = !asl_frame_sampling && src->format == PIPE_FORMAT_R8_UNORM &&
++      dst->format == PIPE_FORMAT_R8_UNORM && src->target == PIPE_TEXTURE_2D &&
++      dst->target == PIPE_TEXTURE_2D && src->nr_samples <= 1 && dst->nr_samples <= 1 &&
++      !src_level && !dst_level && src_box->depth == 1 &&
++      src_box->width >= 640 && src_box->height >= 360 &&
++      debug_get_bool_option("ASL_ZINK_FRAME_PROBE", false);
++   uint8_t before[16], after[16];
++   bool before_valid, after_valid;
++   if (probe) {
++      asl_frame_sampling = true;
++      asl_sample_luma(ctx, src, src_box, before, &before_valid);
++   }
++   zink_resource_copy_region_impl(ctx, dst, dst_level, dstx, dsty, dstz,
++                                  src, src_level, src_box);
++   if (probe) {
++      struct pipe_box dst_box = *src_box;
++      dst_box.x = dstx;
++      dst_box.y = dsty;
++      dst_box.z = dstz;
++      asl_sample_luma(ctx, dst, &dst_box, after, &after_valid);
++      asl_frame_sampling = false;
++      char before_hex[33] = "-", after_hex[33] = "-";
++      for (unsigned i = 0; i < 16 && before_valid; i++)
++         snprintf(before_hex + 2 * i, 3, "%02x", before[i]);
++      for (unsigned i = 0; i < 16 && after_valid; i++)
++         snprintf(after_hex + 2 * i, 3, "%02x", after[i]);
++      struct timespec now;
++      clock_gettime(CLOCK_REALTIME, &now);
++      fprintf(stderr, "ASL Zink copy %lld.%03ld src=%p dst=%p before=%s after=%s\n",
++              (long long)now.tv_sec, now.tv_nsec / 1000000,
++              (void *)zink_resource(src)->obj->image,
++              (void *)zink_resource(dst)->obj->image, before_hex, after_hex);
++   }
++}
++
+ static bool
+ zink_resource_commit(struct pipe_context *pctx, struct pipe_resource *pres, unsigned level, struct pipe_box *box, bool commit)
+ {

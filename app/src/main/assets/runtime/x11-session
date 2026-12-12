@@ -92,9 +92,14 @@ if [ ! -f "$settings" ]; then
     printf '[Settings]\n' > "$settings"
 fi
 sed -i -e '/^gtk-xft-dpi[[:space:]]*=/d' \
-    -e '/^gtk-decoration-layout[[:space:]]*=/d' \
+    -e '/^gtk-decoration-layout = :minimize,close$/d' \
     -e '/^gtk-application-prefer-dark-theme[[:space:]]*=/d' \
-    -e "/^\[Settings\]$/a gtk-decoration-layout = :minimize,close\ngtk-application-prefer-dark-theme = ${ASL_GTK_PREFER_DARK:-false}" "$settings"
+    -e "/^\[Settings\]$/a gtk-application-prefer-dark-theme = ${ASL_GTK_PREFER_DARK:-false}" "$settings"
+if [ -z "${ASL_DESKTOP_SIZE:-}" ] && [ -f "$component/fusion-schemas/gschemas.compiled" ]; then
+    export GSETTINGS_SCHEMA_DIR="$component/fusion-schemas"
+elif [[ -v ASL_DESKTOP_SIZE ]] && [ -f "$component/desktop-schemas/gschemas.compiled" ]; then
+    export GSETTINGS_SCHEMA_DIR="$component/desktop-schemas"
+fi
 export GDK_BACKEND="${GDK_BACKEND:-wayland,x11}"
 export GTK_CSD="${GTK_CSD:-1}"
 export GTK_MODULES="/opt/asl-x11/gtk/libasl-gtk-session-theme.so${GTK_MODULES:+:$GTK_MODULES}"
@@ -213,7 +218,7 @@ printf 'ASL graphics: requested=%s selected=%s device=%s\n' "${ASL_GPU_MODE:-AUT
 # Relaunch requests reuse this session's display and authentication.
 if [[ ( "$backend" == manet || "$backend" == malibridge || "$backend" == venus ) && -n "${ASL_VA_LIBRARIES:-}" ]]; then
     export LD_LIBRARY_PATH="$ASL_VA_LIBRARIES:${LD_LIBRARY_PATH:-}"
-    export ASL_TEST_VA_MALI_CARRIER=1 ASL_EXPERIMENTAL_HEVC_VA=1
+    export ASL_TEST_VA_MALI_CARRIER=1
     # Xwayland has no DRM render node. Use Vulkan WSI for the Zink X11 drawable.
     export LIBGL_KOPPER_DRI2="${LIBGL_KOPPER_DRI2:-1}"
     if [[ "$backend" == manet || "$backend" == venus ]]; then
@@ -225,6 +230,13 @@ fi
 # Use Ubuntu's FreeType ABI with its Fontconfig and HarfBuzz.
 freetype="$DDNATV_ROOT/usr/lib/aarch64-linux-gnu/libfreetype.so.6"
 application_preload="$LD_PRELOAD:$ASL_GETTEXT_LIBRARY:/opt/asl-x11/libasl-sysv-sem.so:/opt/asl-x11/libasl-net-if.so:/opt/asl-x11/libasl-hostname.so:/opt/asl-x11/gtk/libgdk_pixbuf-2.0.so.0:/opt/asl-x11/libasl-xcb-shm.so"
+# Enable the codec bridge on backends verified to import P010 DMA-BUF.
+if [[ ( "$backend" == manet || "$backend" == malibridge ) && "${ASL_VVC_VA_MAIN10:-}" == 1 &&
+      -r "${ASL_VA_LIBRARIES:-}/libasl-vvc-bridge.so" ]]; then
+    application_preload="$application_preload:$ASL_VA_LIBRARIES/libasl-vvc-bridge.so"
+else
+    unset ASL_VVC_VA_MAIN10
+fi
 # Keep the math library paired with the guest glibc when an application bundles an older copy.
 guest_libm="$DDNATV_ROOT/usr/lib/aarch64-linux-gnu/libm.so.6"
 if [[ -r "$guest_libm" ]]; then

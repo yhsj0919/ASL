@@ -6,9 +6,9 @@
 
 | 组件 | ASL 当前版本或来源 | 升级对照和落点 |
 | --- | --- | --- |
-| Xwayland | **24.1.10**，本地源包和 ARM64 预编译构件均入库。 | [固定版本源码](https://www.x.org/releases/individual/xserver/xwayland-24.1.10.tar.xz) · [上游源码发布索引](https://www.x.org/releases/individual/xserver/) · [构建和校验说明](../dependencies/xwayland/README.md)。官方索引已有 [24.1.15](https://www.x.org/releases/individual/xserver/xwayland-24.1.15.tar.xz)，另有 26.0 预发布。 |
+| Xwayland | **24.1.15**，固定上游源包和 ARM64 预编译构件。 | [固定版本源码](https://www.x.org/releases/individual/xserver/xwayland-24.1.15.tar.xz) · [上游源码发布索引](https://www.x.org/releases/individual/xserver/) · [构建和校验说明](../dependencies/xwayland/README.md)。 |
 | Mesa EGL / Gallium / GLX（Zink） | **26.3.1**，三者按同一构建打包。主目录中的 GLX 已验证消除旧 Manet 路径的 MSRTSS 内存膨胀。 | [固定版本源码](https://archive.mesa3d.org/mesa-26.3.1.tar.xz) · [Mesa 发布索引](https://archive.mesa3d.org/) · [构件目录](../app/src/main/assets/runtime/gpu/) · [会话加载代码](../app/src/main/kotlin/dev/asl/runtime/GraphicsBackend.kt)。核对时官方归档的 26.3 系列最高为 26.3.1。 |
-| Manet Vulkan ICD | 正式 APK 使用 **c6ffbdc5**，ARM64 ICD 已去掉诊断补丁。旧正式构件为 **a2a7103fc7f**，同提交诊断构建能复现队列故障。 | [旧构件的上游提交](https://github.com/DsoTsin/mesa-manet/commit/a2a7103fc7f) · [跟踪分支](https://github.com/DsoTsin/mesa-manet/tree/manet-v15-magni-g2-ultra-nx) · [最新核对的分支提交 c6ffbdc5](https://github.com/DsoTsin/mesa-manet/commit/c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca)。c6ffbdc5 已完成隔离对照及正式 APK 打包。APK 内 ICD SHA-256 为 80b345cf6f43fa8de5f6c5167cd574107981ae1b280e5eed86dec6c6c05e56bf。首次硬件会话由 ASL 从 APK 部署，同一机制覆盖后续安装的 Linux 应用。 |
+| Manet Vulkan ICD | 正式 APK 使用 **c6ffbdc5**，ARM64 ICD 包含 [Android kbase MSRTSS 兼容修复](../dependencies/patches/native/tools/ubuntu/patches/mesa/manet-kbase-disable-msrtss.patch)。旧正式构件为 **a2a7103fc7f**，同提交诊断构建能复现队列故障。 | [旧构件的上游提交](https://github.com/DsoTsin/mesa-manet/commit/a2a7103fc7f) · [跟踪分支](https://github.com/DsoTsin/mesa-manet/tree/manet-v15-magni-g2-ultra-nx) · [最新核对的分支提交 c6ffbdc5](https://github.com/DsoTsin/mesa-manet/commit/c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca)。c6ffbdc5 已完成隔离对照及正式 APK 打包。APK 内 ICD SHA-256 为 da0a3afe821d72d6ce7ac69806c180c96d51f40733a74193254b6c07a6fc5cdf。首次硬件会话由 ASL 从 APK 部署，同一机制覆盖后续安装的 Linux 应用。 |
 | Venus ICD、virglrenderer 和 vtest/render server | Guest APK 使用 **Mesa Venus 26.3.1**，合入 26.3.1 vtest 移植与缓存内存类型补丁。宿主使用 **virglrenderer 1.3.0**。Guest ICD 和宿主 vtest 均包含外部 DMA-BUF 导入协议 5，沿用原 renderer 和 render server。 | [Mesa 26.3.1 源码](https://archive.mesa3d.org/mesa-26.3.1.tar.xz) · [virglrenderer 上游标签](https://gitlab.freedesktop.org/virgl/virglrenderer/-/tags) · [平板回归](graphics-validation.md)。 |
 | libva 和 MediaCodec 桥 | **libva 2.23.0** 配套 ASL VA 驱动。Android MediaCodec 桥来自 DroidDeck 本地基线，已扩展为按捕获槽收帧和回传 PTS。 | [libva 2.23.0](https://github.com/intel/libva/tree/2.23.0) · [libva 发布页](https://github.com/intel/libva/releases) · [桥接和协议说明](../dependencies/runtime/README.md)。上游发布页标记最新为 2.24.1。 |
 | Ubuntu ARM64 | 从 DroidDeck-Components 的可变发行清单解析下载地址和 SHA-256。历史验收镜像和本次上游清单均为 **ubuntu-r1-rc6（Ubuntu 26.04 LTS）**，清单可随上游更新。 | [当前发行清单](https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/linuxfs-ubuntu.json) · [清单读取和安装逻辑](../app/src/main/kotlin/dev/asl/runtime/UbuntuRuntime.kt)。检查平板现有安装时以该设备的安装记录为准。 |
@@ -17,7 +17,7 @@
 
 ## 关键补丁和顺序
 
-### Xwayland 24.1.10
+### Xwayland 24.1.15
 
 [正式构建脚本](../dependencies/xwayland/build.sh) 的顺序为 **0001 → 0003 → 0004 → 0005 → 0006 → 0007 → 0008 → 0009 → 0010**。
 
@@ -70,6 +70,12 @@ Mesa 26.3.1 的常规构建记录为 **0006 → 0007 → 0008**。0004、0005、
 - 两端通过协议版本协商导入能力。协商到旧版协议时保留现有渲染与导出行为。新协议在 UNIX socket 传递一个 FD，成功后使用普通资源 ID 和 unref 生命周期。
 - 2026-12-05 隔离验证通过后，将两端构件一起编入正式 APK。宿主 vtest 构建须启用 `ENABLE_VENUS` 和 `HAVE_EVENTFD_H`，后者提供 Vulkan 时间线能力。冻结对照与真机结果见[图形验证](graphics-validation.md)。
 
+#### Chrome Wayland 硬解隔离构建
+
+- [Mesa 26.3.1 源码归档](https://archive.mesa3d.org/mesa-26.3.1.tar.xz)的 SHA-256 为 `4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961`。Venus 协议固定为 1.1.3，Wayland 协议固定为 1.49。
+- Guest Venus 构建依次应用 [vtest 与同步栅栏](../dependencies/patches/native/tools/venus/mesa-26.3.1-venus-vtest.patch)、[缓存内存类型](../dependencies/patches/native/tools/venus/mesa-wsi-cached-types.patch)、[外部 DMA-BUF 导入](../dependencies/patches/native/tools/venus/mesa-26.3.1-vtest-import-dmabuf.patch)、[X11 CPU 重试](../dependencies/patches/native/tools/venus/mesa-26.3.1-x11-dri3-cpu-retry.patch)和 [X11 DRI3 线性转写](../dependencies/patches/native/tools/venus/mesa-26.3.1-x11-dri3-linear-blit.patch)。
+- Zink 候选应用 [保留导入布局](../dependencies/patches/native/tools/venus/mesa-26.3.1-zink-preserve-dmabuf-modifier.patch)和 [发现载体不启用 KMS](../dependencies/patches/native/tools/venus/mesa-26.3.1-zink-va-carrier-no-kms.patch)。[DRM 载体实验入口](../dependencies/runtime/codec/experiments/drm-carrier/launch.sh)只在子进程内提供平台类型的 render node 枚举。
+- 隔离构件保存在 `build/venus-wayland-candidate`。Zink 候选仅构建了 Zink，正式资产包含的其他驱动和既有补丁需随正式版本一起重编和复测。[真机记录](graphics-validation.md#venus-vtest-native-fence-and-fixed-youtube-video)
 ## FFmpeg 与 VA-API 排空
 
 - 上游基线为 Ubuntu Resolute ARM64 FFmpeg `7:8.0.1-3ubuntu2`。原始
@@ -82,3 +88,45 @@ Mesa 26.3.1 的常规构建记录为 **0006 → 0007 → 0008**。0004、0005、
   生成同版本软件包。真机验收后，把 ffmpeg 及其匹配的运行库 deb 连同
   写有完整 dpkg 版本号的 version 文件打入 APK 的 runtime/ffmpeg 资产目录。
   初始化及已有 Ubuntu 的升级使用同一次 apt 事务。后续更新由 ASL 提供。
+
+### 2026-12-10 · 桌面组件升级核对
+
+- KDE 的 EGL、GBM、Gallium 已从 APK 成套加载 Mesa 26.3.1。真机确认 KWin 仍以 MaliBridge 进行 OpenGL 合成。
+- 平板 Ubuntu 定向更新 21 个包，包括 D-Bus 1.16.2-2ubuntu4.1、OpenSSL 3.5.5-1ubuntu3.8、Expat 2.7.4-1ubuntu0.5、SQLite 3.46.1-9ubuntu0.5、zstd 1.5.7+dfsg-3ubuntu0.1、libXi 2:1.8.2-2ubuntu0.26.04.2 和 CA 证书。APT 无新增或移除包。
+- Xwayland 24.1.15 已迁移 0001 和 0003–0015。0009 保留上游对 drawable 和 pixmap 尺寸的双重检查，并保留 ASL Present 拒绝原因追踪。
+- 小米平板真机对照：ASL 外层 24.1.10 和 24.1.15 使用相同会话和启动参数均能启动。EGL 初始化失败、glamor 回退来自 KDE 内层发行版自带的 24.1.10，升级前后的 KDE 日志均有这条提示。初始化和图形组件更新通过 dpkg-divert 将 Ubuntu 原包落到 /usr/bin/Xwayland.distrib，由 /usr/bin/Xwayland 链接到 /opt/asl-x11/Xwayland 24.1.15。平板覆盖升级验证了两个入口版本、KDE 内层 xmessage 可见和融合模式 xterm 正常映射。全新初始化与更新共用此安装函数，本轮未重置平板。新版仍回退软件，KWin 的 linux-dmabuf 反馈无法解析主 DRM 设备，宿主 /dev/dri 只有 card0，没有 renderD*，ASL 可用的 /dev/mali0 是 Mali 字符设备。Xwayland 的 GBM 初始化在创建 EGL display 前就要求有效的 DRM render node。内层公布 Present，未公布 DRI3，KWin 本身仍以 Mali/Zink 做 OpenGL 合成。 独立探针复用了 KDE 会话的 Mesa/Zink 和 MaliBridge，验证 /dev/mali0 上能创建 GBM 设备、初始化 EGL 1.5 并导出 RGB DMA-BUF。若实现兼容，应只在可验证的 Mali 会话中补足 Xwayland 的 GBM 设备选择，并继续验证 KWin 导入、同步和缓冲归还。此探针尚未验证完整的 glamor 初始化或 DRI3 设备语义。
+- KDE 内层 24.1.15 隔离验证：只在 KDE 测试进程打开 /dev/mali0，初始化 EGL 1.5 和 Mali/Zink glamor。标准 linux-dmabuf v4 反馈因 DRM 设备无法解析而丢弃 tranche，首轮虽初始化成功，但没有提交窗口缓冲。隔离版用 v3 已发布的格式列表选择显式线性 RGB 后，确认 KWin 接收 create_immed/attach，并归还同一组 wl_buffer（滚动测试中 #34、#35、#36 循环）。xmessage 为 IsViewable，恢复正式配置后融合模式 XTerm 正常打开。
+- KWin 6.6.7 释放探针以 Wayland 缓冲 ID 和 DMA-BUF inode 对齐 create_immed 与 release。例：缓冲 #35（inode 215709）收到 release 时，内核 reservation 导出的 sync_file 有 1 个未信号的栅栏。单独的 EGL 调用插桩未取得采样时间，最终以同一 DMA-BUF 的 kernel sync_file 信号作为允许复用的依据。
+- [0016 KDE Mali GBM 与释放栅栏](../dependencies/xwayland/patches/0016-asl-kde-mali-gbm-release-fence.patch) 已接入初始化和图形组件更新。仅 KDE MaliBridge 会话尝试该路径。生产端提交前等待 GPU 完成，消费者释放时用 DMA_BUF_IOCTL_EXPORT_SYNC_FILE 导出同一缓冲的栅栏，异步等待成功才归还可用队列。保留软件回退，不把 /dev/mali0 当成 DRI3 render node。
+- 隔离待合入版滚动和窗口复制测试共记录 104 次栅栏等待和 104 次成功，未见同一 ID 在等待期间重新挂载。覆盖安装的融合回归发现软件路径访问了尚未初始化的 glamor 私有键，已把判定移到访问之前。最终正式 APK 上 KDE 内层确认 EGL 1.5/Mali，xmessage 为 IsViewable，融合 XTerm 正常映射。首次初始化和覆盖更新共用这些构件，本轮实测覆盖更新。
+- ASL 外层保留 24.1.15。mpv 通过 X11 EGL 使用 MaliBridge 和 VA-API 硬解播放 H.264 短片至 EOF，连续收到 Present Flip 完成事件（mode=1）。结果用于启动、直交和短片播放冒烟验证。
+#### KDE X11 mpv 短片对照
+
+正式 APK 在小米平板上播放同一段 1920×1080、60 fps、20 秒的 H.264 彩条样片（1200 帧）。两轮分别冷启动 KDE，使用全屏 mpv `--vo=x11 --hwdec=no --framedrop=vo`，只对软件对照轮的 KDE 子会话设置 `XWAYLAND_NO_GLAMOR=1`。两轮均播到 EOF，播放中 Android 抽帧显示正常彩条。
+
+| 指标 | Mali glamor | Xwayland 软件兜底 |
+| --- | ---: | ---: |
+| mpv X11 输出估算帧率，约第 1–20 秒 | 60.0 fps | 60.0 fps |
+| 约第 19.8 秒记录的输出掉帧 / 解码掉帧 | 3 / 0 | 2 / 0 |
+| CPU（mpv / 内层 Xwayland / KWin / ASL 图形进程，单核=100%） | 308% / 33% / 4% / 11% | 296% / 39% / 25% / 11% |
+| ASL 图形进程 Graphics，基线 / 播放中最高采样 / 关闭后（MiB） | 258.8 / 287.9 / 285.4 | 287.3 / 287.3 / 285.6 |
+| 内层 Xwayland FD，基线 / 播放中 / 关闭后 | 20 / 24 / 23 | 14 / 15 / 14 |
+| KWin DMA-BUF 数，基线 / 播放中最高采样 / 关闭后 | 26 / 36 / 26 | 24 / 24 / 29 |
+| ASL 图形进程 FD，基线 / 播放中最高采样 / 关闭后 | 267 / 278 / 269 | 268 / 266 / 272 |
+
+帧率来自 mpv 的帧序号和输出掉帧计数，未测 Android 逐帧呈现。CPU 取播放中约 8.3 秒的进程时间差。Graphics 取 Android meminfo，DMA-BUF 数来自进程 fdinfo，同一 DMA-BUF 可能在多个进程持有。mpv 两轮均退出，但图形内存和整个会话的 FD 未完全回到各自基线。暖机预跑的 Mali glamor 也曾在约第 19.8 秒记录 146 次输出掉帧，本次短测不能判断波动原因或资源是否持续累积。对照结束已恢复正式 KDE 配置，融合模式 XTerm 正常打开。
+#### KDE X11 mpv 反复开关和 Android 呈现
+
+沿用正式 APK 和 1080p60 的 20 秒样片，在同一个 KDE 会话内独立启动 mpv 七次，每轮播至 EOF 并退出，关闭约 2 秒后采样。前四轮物理屏关闭但 scrcpy 镜像仍运行，后三轮通过 SurfaceFlinger 确认内置屏幕为 On。
+
+| 关闭后的指标 | 前四轮基线 → 各轮 | 亮屏后三轮基线 → 各轮 |
+| --- | --- | --- |
+| Xwayland FD 数 | 20 → 23 / 23 / 23 / 23 | 23 → 23 / 23 / 23 |
+| KWin DMA-BUF 数 | 25 → 31 / 34 / 36 / 37 | 37 → 37 / 37 / 37 |
+| ASL 图形进程 Graphics（MiB） | 524.8 → 525.1 / 525.2 / 525.4 / 525.4 | 434.1 → 434.1 / 434.1 / 434.1 |
+| mpv 输出掉帧，近片尾采样 | 3 / 3 / 2 / 2 | 2 / 5 / 2 |
+
+Xwayland 的额外 FD 采样为 socket，关闭后没有积累 DMA-BUF 或 sync_file。KWin 与 ASL 持有 34 个相同 inode 的 29,310,976 字节输出缓冲，说明 FD 显示的是同一批共享对象，不能相加当作独占显存。KWin 6.6.7 的 EGL swapchain 会在所有槽忙时追加可复用槽，且没有每次关闭 X11 应用时清空槽的路径。实测留存池随后进入平台期，未定位到持续增长的泄漏，因此本轮没有修改合成器或栅栏逻辑。
+
+实际呈现使用亮屏时目标 BLAST 图层的 SurfaceFlinger latency 第二列，并用 Perfetto 的时钟快照对齐宿主 `QueuePresentKHR`。亮屏第 2 轮采到末段 3.27 秒为 59.69 次/秒，最长帧间隔约 25.14 ms。亮屏第 3 轮稳态 18.47 秒为 59.49 次/秒，最长 33.42 ms。另有 83.35 ms 和 75.01 ms 的间隔，都紧邻 mpv EOF、从视频切回桌面，对应宿主连续约 75.5 ms 没有提交新缓冲。亮屏第 2 轮的 5 个 mpv 掉帧在首次一秒采样时已产生，采到的实际呈现末段没有再次累积。此前 146 帧的高掉帧轮未复现，无法把它归因到 mpv、Xwayland 或 KWin 的单一阶段。软件兜底 mpv 短片回归正常，已恢复正式 Mali glamor 配置并复测融合 XTerm。
+- [libva 2.24.0](https://github.com/intel/libva/releases/tag/2.24.0) 增加 H.264 缺失参考图像标志、调整 X11 环境变量读取并补充受保护会话跟踪。[2.24.1](https://github.com/intel/libva/releases/tag/2.24.1) 补齐 secure_getenv 兼容实现所需的头文件。现有玄戒尾帧排空、seek 和 DMA-BUF 交付由 ASL 驱动和桥接链路处理，保留 libva 2.23.0 与 ASL 的 Wayland、DRM 补丁。系统 FFmpeg 使用 VA-API 1.23 和 ASL MediaCodec 驱动，将带 B 帧的 H.264 样片读回为 NV12，全片 600 帧、零解码错误。mpv 短片验证也使用现有库。

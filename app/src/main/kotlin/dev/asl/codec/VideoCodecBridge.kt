@@ -13,7 +13,7 @@ internal class VideoCodecBridge private constructor(private val socket: File, pr
         "LIBVA_DRIVERS_PATH" to libraries.path,
         "ASL_VA_LIBRARIES" to libraries.path,
         "ASL_VA_EGL_VENDOR" to File(libraries, "egl.json").path,
-    )
+    ) + HostVideoCodecs.vaProfileEnvironment()
 
     fun close() = release()
 
@@ -30,6 +30,7 @@ internal class VideoCodecBridge private constructor(private val socket: File, pr
         fun setEnabled(context: Context, enabled: Boolean) {
             val flag = preference(context)
             if (enabled) flag.createNewFile() else flag.delete()
+            dev.asl.runtime.DesktopLaunchSettings.settingsChanged(context)
         }
 
         @Synchronized
@@ -40,7 +41,7 @@ internal class VideoCodecBridge private constructor(private val socket: File, pr
             val updated = File(context.applicationInfo.sourceDir).lastModified()
             val socket = File(context.cacheDir, "asl-codec-${android.os.Process.myPid()}.sock")
             try {
-                for (name in listOf("libva-wayland.so.2", "libva-drm.so.2", "libEGL_mesa.so.0.0.0", "asl_drv_video.so")) {
+                for (name in listOf("libva-wayland.so.2", "libva-drm.so.2", "libEGL_mesa.so.0.0.0", "asl_drv_video.so", "libasl-vvc-bridge.so", "libasl-va-carrier.so")) {
                     val target = File(libraries, name)
                     if (target.isFile && target.lastModified() >= updated) continue
                     val staged = File.createTempFile("codec-", ".tmp", libraries)

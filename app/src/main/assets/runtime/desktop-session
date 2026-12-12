@@ -9,7 +9,7 @@ fi
     (
     unset WAYLAND_SOCKET DISPLAY XAUTHORITY GDK_BACKEND QT_QPA_PLATFORM
     unset ASL_XWAYLAND_ROOTLESS_XDG ASL_XWAYLAND_KEEP_HOST_SIZE ASL_XWAYLAND_LINEAR_DRI3 ASL_XWAYLAND_CHILD_FLIP
-    export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
+    export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma- KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
     export QT_QPA_PLATFORM=wayland
     export ASL_NESTED_CLIPBOARD=1
     if [ -n "${IBUS_ADDRESS:-}" ] && [ -x /usr/libexec/ibus-ui-gtk3 ]; then
@@ -136,6 +136,10 @@ PY
         export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES:$LD_LIBRARY_PATH"
         export DDNATV_LIBRARY_PATH="$ASL_MESA_LIBRARIES:$DDNATV_LIBRARY_PATH"
         export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_EGL_VENDOR"
+    fi
+    # Resolve the panel's preferred applications against the current ASL launch entries.
+    if ! /usr/bin/kbuildsycoca6 --noincremental; then
+        echo "ASL could not refresh KDE application launchers" >&2
     fi
     exec /bin/bash -c '
         # Desktop clients consult their own session bus before publishing editors.

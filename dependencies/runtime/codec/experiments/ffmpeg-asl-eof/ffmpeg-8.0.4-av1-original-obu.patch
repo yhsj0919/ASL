@@ -1,0 +1,103 @@
+diff --git a/libavcodec/av1dec.c b/libavcodec/av1dec.c
+index 0980113..b047649 100644
+--- a/libavcodec/av1dec.c
++++ b/libavcodec/av1dec.c
+@@ -34,6 +34,9 @@
+ #include "codec_internal.h"
+ #include "decode.h"
+ #include "hwaccel_internal.h"
++#if CONFIG_AV1_VAAPI_HWACCEL
++#include "vaapi_decode.h"
++#endif
+ #include "internal.h"
+ #include "itut35.h"
+ #include "hwconfig.h"
+@@ -1409,6 +1412,13 @@ static int av1_receive_frame_internal(AVCodecContext *avctx, AVFrame *frame)
+                 goto end;
+ 
+             if (avctx->hwaccel && s->cur_frame.f) {
++#if CONFIG_AV1_VAAPI_HWACCEL
++                if (avctx->hwaccel == &ff_av1_vaapi_hwaccel.p && unit->type == AV1_OBU_TILE_GROUP) {
++                    ret = FF_HW_CALL(avctx, decode_params, AV1_OBU_TILE_GROUP, unit->data, unit->data_size);
++                    if (ret < 0)
++                        goto end;
++                }
++#endif
+                 ret = FF_HW_CALL(avctx, decode_slice, raw_tile_group->tile_data.data,
+                                  raw_tile_group->tile_data.data_size);
+                 if (ret < 0) {
+@@ -1523,6 +1533,13 @@ static int av1_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     do {
+         if (!s->current_obu.nb_units) {
+             ret = ff_decode_get_packet(avctx, s->pkt);
++#if CONFIG_AV1_VAAPI_HWACCEL
++            if (ret == AVERROR_EOF && avctx->hwaccel == &ff_av1_vaapi_hwaccel.p) {
++                int drain = ff_vaapi_decode_asl_eof(avctx);
++                if (drain < 0)
++                    return drain;
++            }
++#endif
+             if (ret < 0)
+                 return ret;
+ 
+diff --git a/libavcodec/vaapi_av1.c b/libavcodec/vaapi_av1.c
+index 1664683..ce173c8 100644
+--- a/libavcodec/vaapi_av1.c
++++ b/libavcodec/vaapi_av1.c
+@@ -107,6 +107,24 @@ static av_cold int vaapi_av1_decode_uninit(AVCodecContext *avctx)
+ }
+ 
+ 
++enum { ASL_AV1_OBU_BUFFER = 0x41534c02 };
++
++static int asl_av1_original_obus(const VAAPIAV1DecContext *ctx)
++{
++    return vaGetLibFunc(ctx->base.hwctx->display, "vaASLAv1ObuV1") != NULL;
++}
++
++static int vaapi_av1_decode_params(AVCodecContext *avctx, int type,
++                                   const uint8_t *buffer, uint32_t size)
++{
++    VAAPIAV1DecContext *ctx = avctx->internal->hwaccel_priv_data;
++    const AV1DecContext *s = avctx->priv_data;
++    if (type != AV1_OBU_TILE_GROUP || !asl_av1_original_obus(ctx))
++        return 0;
++    return ff_vaapi_decode_make_param_buffer(avctx, s->cur_frame.hwaccel_picture_private,
++                                            ASL_AV1_OBU_BUFFER, buffer, size);
++}
++
+ static int vaapi_av1_start_frame(AVCodecContext *avctx,
+                                  av_unused const AVBufferRef *buffer_ref,
+                                  av_unused const uint8_t *buffer,
+@@ -353,6 +371,17 @@ static int vaapi_av1_start_frame(AVCodecContext *avctx,
+                                             &pic_param, sizeof(pic_param));
+     if (err < 0)
+         goto fail;
++    if (asl_av1_original_obus(ctx)) {
++        if (frame_header->frame_type == AV1_FRAME_KEY && s->seq_data_ref) {
++            err = ff_vaapi_decode_make_param_buffer(avctx, pic, ASL_AV1_OBU_BUFFER,
++                                                    s->seq_data_ref->data, s->seq_data_ref->size);
++            if (err < 0)
++                goto fail;
++        }
++        err = ff_vaapi_decode_make_param_buffer(avctx, pic, ASL_AV1_OBU_BUFFER, buffer, size);
++        if (err < 0)
++            goto fail;
++    }
+ 
+     return 0;
+ 
+@@ -450,11 +479,13 @@ const FFHWAccel ff_av1_vaapi_hwaccel = {
+     .p.pix_fmt            = AV_PIX_FMT_VAAPI,
+     .start_frame          = vaapi_av1_start_frame,
+     .end_frame            = vaapi_av1_end_frame,
++    .decode_params        = vaapi_av1_decode_params,
+     .decode_slice         = vaapi_av1_decode_slice,
+     .frame_priv_data_size = sizeof(VAAPIDecodePicture),
+     .free_frame_priv      = ff_vaapi_decode_free_frame_priv,
+     .init                 = vaapi_av1_decode_init,
+     .uninit               = vaapi_av1_decode_uninit,
++    .flush                = ff_vaapi_decode_asl_flush,
+     .frame_params         = ff_vaapi_common_frame_params,
+     .priv_data_size       = sizeof(VAAPIAV1DecContext),
+     .caps_internal        = HWACCEL_CAP_ASYNC_SAFE,

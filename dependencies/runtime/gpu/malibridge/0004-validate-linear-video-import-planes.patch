@@ -1,0 +1,138 @@
+diff --git a/server/server_emu_layer.c b/server/server_emu_layer.c
+--- a/server/server_emu_layer.c
++++ b/server/server_emu_layer.c
+@@ -309,14 +309,50 @@
+     l->rowPitch = l->size;
+ }
+ 
++static uint32_t linear_plane_count(VkFormat format)
++{
++    switch (format) {
++    case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
++    case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
++        return 2;
++    default:
++        return 1;
++    }
++}
++
++struct linear_plane_layout {
++    VkSubresourceLayout planes[2];
++    uint32_t count;
++};
++
++static int explicit_linear_layout(const VkImageCreateInfo *ci,
++                                  const VkImageDrmFormatModifierExplicitCreateInfoEXT *info,
++                                  struct linear_plane_layout *layout)
++{
++    uint32_t count = linear_plane_count(ci->format);
++    if (info->drmFormatModifier != 0 || info->drmFormatModifierPlaneCount != count ||
++        !info->pPlaneLayouts || (count > 1 && (ci->flags & VK_IMAGE_CREATE_DISJOINT_BIT)))
++        return 0;
++    if (layout) {
++        layout->count = count;
++        memcpy(layout->planes, info->pPlaneLayouts, count * sizeof(layout->planes[0]));
++    }
++    return 1;
++}
++
+ /* A modifier-list image made plain LINEAR (linear_mod_plain): its memory plane 0 is its colour aspect. */
+ static const VkImageSubresource *linear_mod_sub(VkImage image, const VkImageSubresource *sub, VkImageSubresource *tmp)
+ {
+-    if (!(sub->aspectMask & VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)) return sub;
++    if (!(sub->aspectMask & (VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT |
++                            VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT))) return sub;
+     vkb_emu_image *r = vkb_emu_find_image(vkb_emu_cur(), image);
+     if (!r || !r->linear_mod) return sub;
+     *tmp = *sub;
+-    tmp->aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    if (linear_plane_count(r->format) == 2)
++        tmp->aspectMask = sub->aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT
++                            ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_PLANE_1_BIT;
++    else if (sub->aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
++        tmp->aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+     return tmp;
+ }
+ 
+@@ -521,15 +557,14 @@
+  * Such an image is made as a plain LINEAR image without the dma-buf handle type (as
+  * dmabuf_plain_retry does for LINEAR imports), and kept only if its own layout is the one the
+  * importer was given; otherwise it is refused as before. Its memory is the imported dma-buf. */
+-static int has_linear_mod_explicit(const VkImageCreateInfo *ci, VkSubresourceLayout *plane)
++static int has_linear_mod_explicit(const VkImageCreateInfo *ci, struct linear_plane_layout *layout)
+ {
+     if (ci->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) return 0;
+     int lin = 0, dmabuf = 0;
+     for (const VkBaseInStructure *b = ci->pNext; b; b = b->pNext) {
+         if (b->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT) {
+             const VkImageDrmFormatModifierExplicitCreateInfoEXT *x = (const void *)b;
+-            lin = x->drmFormatModifier == 0 /* DRM_FORMAT_MOD_LINEAR */ && x->drmFormatModifierPlaneCount == 1 && x->pPlaneLayouts;
+-            if (lin) *plane = x->pPlaneLayouts[0];
++            lin = explicit_linear_layout(ci, x, layout);
+         }
+         if (b->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO)
+             dmabuf |= (((const VkExternalMemoryImageCreateInfo *)b)->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0;
+@@ -576,6 +611,25 @@
+     return ok;
+ }
+ 
++static int linear_import_all_planes_ok(VkDevice device, VkImage image, const VkImageCreateInfo *ci,
++                                       const struct linear_plane_layout *wanted)
++{
++    if (wanted->count == 1) return linear_import_layout_ok(device, image, ci, &wanted->planes[0]);
++    if (wanted->count != 2) return 0;
++    for (uint32_t i = 0; i < wanted->count; i++) {
++        VkImageSubresource sub = {i == 0 ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0};
++        VkSubresourceLayout actual = {0};
++        vkb_emu_real()->vkGetImageSubresourceLayout(device, image, &sub, &actual);
++        if (actual.offset != wanted->planes[i].offset || actual.rowPitch != wanted->planes[i].rowPitch) {
++            VKB_WARN("linear multi-plane import format %d plane %u: layout %llu:%llu != %llu:%llu",
++                     ci->format, i, (unsigned long long)actual.offset, (unsigned long long)actual.rowPitch,
++                     (unsigned long long)wanted->planes[i].offset, (unsigned long long)wanted->planes[i].rowPitch);
++            return 0;
++        }
++    }
++    return 1;
++}
++
+ /* VKB_EMU_DRM_MOD_LINEAR (server_emu.c): the modifier extension is the server's, with the LINEAR modifier
+  * only, on a driver that has dma-buf memory but not the extension (Mali-G720 r49p1), so no image reaches
+  * the driver at DRM-modifier tiling: an export (a modifier list holding LINEAR: Zink's exportable images,
+@@ -591,7 +645,7 @@
+ 
+ /* Whether ci (DRM-modifier tiling) names the LINEAR modifier as a plain 2D image can stand for it:
+  * 1 a modifier list holding LINEAR, 2 the explicit LINEAR modifier with one plane (*plane its layout), 0 not. */
+-static int drmmod_linear(const VkImageCreateInfo *ci, VkSubresourceLayout *plane)
++static int drmmod_linear(const VkImageCreateInfo *ci, struct linear_plane_layout *layout)
+ {
+     if (ci->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT || ci->imageType != VK_IMAGE_TYPE_2D || ci->mipLevels != 1 ||
+         ci->arrayLayers != 1 || ci->samples != VK_SAMPLE_COUNT_1_BIT)
+@@ -605,9 +659,7 @@
+         }
+         if (b->sType == VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT) {
+             const VkImageDrmFormatModifierExplicitCreateInfoEXT *x = (const void *)b;
+-            if (x->drmFormatModifier != 0 || x->drmFormatModifierPlaneCount != 1 || !x->pPlaneLayouts) return 0;
+-            if (plane) *plane = x->pPlaneLayouts[0];
+-            return 2;
++            return explicit_linear_layout(ci, x, layout) ? 2 : 0;
+         }
+     }
+     return 0;
+@@ -926,7 +978,7 @@
+     /* a dma-buf image the server may have to make without the driver's handle type (dmabuf_shape_made) */
+     int dma_asked = (e->flags & VKB_EMU_DMABUF_EXPORT) && !(e->flags & VKB_EMU_DMABUF_AHB) && ci_has_dmabuf(ci);
+     /* the modifier extension is the server's (LINEAR only): nothing at DRM-modifier tiling reaches the driver */
+-    VkSubresourceLayout lm_plane = {0};
++    struct linear_plane_layout lm_plane = {0};
+     int dm = drmmod_dev(e) && ci->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ? drmmod_linear(ci, &lm_plane) : -1;
+     if (dm == 0) {
+         static int told;
+@@ -954,7 +1006,7 @@
+         vkb_emu_bcn_image_made(e, NULL);
+         return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+     }
+-    if (r == VK_SUCCESS && lm_import && linear_mod && !linear_import_layout_ok(device, *pImage, ci, &lm_plane)) {
++    if (r == VK_SUCCESS && lm_import && linear_mod && !linear_import_all_planes_ok(device, *pImage, ci, &lm_plane)) {
+         vkb_emu_real()->vkDestroyImage(device, *pImage, pAllocator);
+         *pImage = VK_NULL_HANDLE;
+         vkb_emu_bcn_image_made(e, NULL);

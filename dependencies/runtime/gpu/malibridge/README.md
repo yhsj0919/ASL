@@ -14,12 +14,14 @@ ICD 位于 runtime/gpu 资产。服务由 ASL 为每个独立图形会话启动�
 
 - Android 侧用 NDK 29.0.14206865、ARM64 API 31、上游 CMake 的
   vkbridge_server 目标。可执行文件名使用 libvkbridge_server.so，
-  页对齐 16 KB。链接 dl、m、log。
+  页对齐 16 KB。链接 dl、m、log。构建服务前应用
+  0005-bind-linear-dmabuf-plane-offset.patch，支持线性 DMA-BUF 的非零平面偏移。
 - Ubuntu 侧在 ARM64 glibc 环境构建 vulkan_droidbridge 共享库目标，
   使用上游自带 Vulkan-Headers。构建前应用本目录的
   0001-overlap-x11-copy-present.patch、0002-x11-dri3-copy-area.patch、
   0003-x11-dri3-present.patch（需要 XCB Present 开发头文件）。
-  按编号应用后暂存到 APK 的 runtime/gpu。
+  再应用 0006-wayland-swapchain-drm-formats.patch，按交换链真实格式提交 Wayland 缓冲。
+  构件暂存到 APK 的 runtime/gpu。
 - 本轮没有构建 Steam、Wine 或兼容 Vulkan Layer。现有 ASL
   Wayland/Xwayland 负责 Linux 窗口。
 

@@ -91,7 +91,7 @@ class UbuntuRuntime(private val context: Context) {
     private val kwin = KwinPackages(context.assets)
 
     val upgradeSteps get() = buildList {
-        if (kwin.needsUpgrade(root) || desktopNeedsMedia()) add(InstallStep.KWIN)
+        if (kwin.needsUpgrade(root) || desktopNeedsComponents()) add(InstallStep.KWIN)
         if (!chineseReady) add(InstallStep.CHINESE)
         if (!ffmpegReady) add(InstallStep.FFMPEG)
         if (!graphicsReady(root)) add(InstallStep.XWAYLAND)
@@ -118,12 +118,12 @@ class UbuntuRuntime(private val context: Context) {
                 report(InstallStep.KWIN, null)
                 installKwin(root)
             }
-            if (desktopNeedsMedia()) {
+            if (desktopNeedsComponents()) {
                 report(InstallStep.KWIN, null)
                 val (code, output) = packageCommand(AptPackages(this).installCommand(
-                    desktopMediaPackages, "-o", "DPkg::Lock::Timeout=120",
+                    desktopComponentPackages, "-o", "DPkg::Lock::Timeout=120",
                 ), root)
-                check(code == 0 && !desktopNeedsMedia()) { "桌面音视频组件安装失败\n$output" }
+                check(code == 0 && !desktopNeedsComponents()) { "桌面兼容组件安装失败\n$output" }
             }
             prepareTerminalPrompt(root)
             DesktopLaunchSettings.settingsChanged(context)
@@ -384,21 +384,44 @@ class UbuntuRuntime(private val context: Context) {
     @Synchronized
     private fun installWindowControlDefaults(system: File) {
         val schemas = File(system, "usr/share/glib-2.0/schemas")
-        val override = File(schemas, "zz-asl-window-controls.gschema.override")
-        val content = "[org.gnome.desktop.wm.preferences]\nbutton-layout=':minimize,close'\n"
         if (!File(schemas, "org.gnome.desktop.wm.preferences.gschema.xml").isFile) return
-        val compiled = File(schemas, "gschemas.compiled")
-        if (override.isFile && override.readText() == content &&
-            compiled.isFile && compiled.lastModified() >= override.lastModified()) return
-        override.writeText(content)
-        val shell = shell(system)
-        val process = ProcessBuilder(shell.command + listOf(
-            "-c", "exec glib-compile-schemas /usr/share/glib-2.0/schemas",
-        )).directory(shell.directory).redirectErrorStream(true).also {
-            it.environment().putAll(shell.environment)
-        }.start()
-        val output = process.inputStream.bufferedReader().use { it.readText() }
-        check(process.waitFor() == 0) { "安装 Linux 窗口按钮布局失败 ${output.trim()}" }
+        fun compile(source: String) {
+            val (code, output) = packageCommand(listOf("/usr/bin/glib-compile-schemas", source), system)
+            check(code == 0) { "安装 Linux 窗口按钮布局失败 $output" }
+        }
+
+        val legacy = File(schemas, "zz-asl-window-controls.gschema.override")
+        if (legacy.isFile) {
+            check(legacy.delete()) { "无法移除旧的全局窗口按钮布局" }
+            try {
+                compile("/usr/share/glib-2.0/schemas")
+            } catch (error: IllegalStateException) {
+                legacy.writeText("[org.gnome.desktop.wm.preferences]\nbutton-layout=':minimize,close'\n")
+                throw error
+            }
+        }
+
+        val sources = schemas.listFiles().orEmpty().filter {
+            it.name.endsWith(".xml") || it.name.endsWith(".gschema.override")
+        }
+        for ((mode, layout) in listOf(
+            "fusion" to ":minimize,close",
+            "desktop" to ":minimize,maximize,close",
+        )) {
+            val path = "opt/asl-x11/$mode-schemas"
+            val directory = File(system, path)
+            val compiled = File(directory, "gschemas.compiled")
+            val override = File(directory, "zz-asl-window-controls.gschema.override")
+            val content = "[org.gnome.desktop.wm.preferences]\nbutton-layout='$layout'\n"
+            if (compiled.isFile && override.isFile && override.readText() == content &&
+                compiled.lastModified() >= File(schemas, "gschemas.compiled").lastModified() &&
+                sources.all { it.lastModified() <= compiled.lastModified() }) continue
+
+            directory.mkdirs()
+            for (source in sources) source.copyTo(File(directory, source.name), overwrite = true)
+            override.writeText(content)
+            compile("/$path")
+        }
     }
 
     private fun installWindowStyle(directory: File, captionColor: Int) {
@@ -430,7 +453,7 @@ class UbuntuRuntime(private val context: Context) {
         }
         installX11Asset("x11-session", File(component, "session"))
         installX11Asset("x11-tray.py", File(component, "x11-tray.py"))
-        for (name in listOf("desktop-session", "desktop-apps.py", "desktop-apps.desktop")) {
+        for (name in listOf("desktop-session", "desktop-apps.py", "desktop-apps.desktop", "launch-va-carrier")) {
             installX11Asset(name, File(component, name))
         }
         installX11Asset("asl-x11-test.py", File(component, "asl-x11-test.py"))
@@ -471,17 +494,19 @@ class UbuntuRuntime(private val context: Context) {
         listOf("startplasma-wayland", "kwin_wayland", "plasmashell").all { File(root, "usr/bin/$it").canExecute() } &&
             File(root, "usr/lib/aarch64-linux-gnu/qt5/plugins/platforms/libqwayland-generic.so").isFile
 
-    private val desktopMediaPackages = listOf(
+    private val desktopComponentPackages = listOf(
         "pipewire", "wireplumber", "gstreamer1.0-tools", "gstreamer1.0-plugins-good",
         "gstreamer1.0-plugins-bad", "gstreamer1.0-pipewire", "xdg-desktop-portal",
+        "kwin-style-aurorae",
     )
 
-    private fun desktopNeedsMedia() = desktopInstalled() && listOf(
+    private fun desktopNeedsComponents() = desktopInstalled() && listOf(
         "usr/bin/pipewire", "usr/bin/wireplumber", "usr/bin/gst-launch-1.0",
         "usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstpipewire.so",
         "usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstjpeg.so",
         "usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstjpegformat.so",
         "usr/libexec/xdg-desktop-portal",
+        "usr/share/knsrcfiles/aurorae.knsrc",
     ).any { !File(root, it).isFile }
 
     internal fun installDesktop(onDownloadSize: (Long) -> Unit, onOutput: (String) -> Unit) {
@@ -489,7 +514,7 @@ class UbuntuRuntime(private val context: Context) {
             "plasma-desktop", "plasma-workspace", "kscreen", "systemsettings",
             "plasma-pa", "dolphin", "kio-extras", "konsole", "kate", "ark", "kde-spectacle",
             "xdg-desktop-portal-kde", "xdg-user-dirs", "qtwayland5",
-        ) + desktopMediaPackages + kwin.stage(root)
+        ) + desktopComponentPackages + kwin.stage(root)
         val apt = AptPackages(this)
         val downloads = try {
             apt.preview(packages, "-o", "Debug::NoLocking=1")
@@ -502,7 +527,7 @@ class UbuntuRuntime(private val context: Context) {
             packages, "-o", "APT::Status-Fd=1", "-o", "DPkg::Lock::Timeout=120",
             "-o", "DPkg::Options::=--path-exclude=/etc/sudoers.d/README",
         ), root, onOutput = onOutput)
-        check(code == 0 && desktopInstalled()) { "桌面组件安装失败\n$output" }
+        check(code == 0 && desktopInstalled() && !desktopNeedsComponents()) { "桌面组件安装失败\n$output" }
         kwin.finish(root) { arguments -> packageCommand(arguments, root) }
         dev.asl.notifications.LinuxNotifications.start(context)
     }
@@ -887,7 +912,41 @@ class UbuntuRuntime(private val context: Context) {
         return if (compat.isFile) "$hook:${compat.path}" else hook
     }
 
+    @Synchronized
+    private fun syncTimeZone(system: File): String? {
+        val zone = java.util.TimeZone.getDefault().id
+        if (!zone.matches(Regex("[A-Za-z0-9_+/-]+")) ||
+            !File(system, "usr/share/zoneinfo/$zone").isFile) return null
+
+        val localTime = File(system, "etc/localtime")
+        val target = "../usr/share/zoneinfo/$zone"
+        val existing = try {
+            Os.readlink(localTime.path)
+        } catch (_: android.system.ErrnoException) {
+            null
+        }
+        if (existing != target) {
+            val pending = File.createTempFile(".localtime-", ".tmp", localTime.parentFile)
+            try {
+                check(pending.delete())
+                Os.symlink(target, pending.path)
+                Os.rename(pending.path, localTime.path)
+            } finally {
+                pending.delete()
+            }
+        }
+
+        val timezone = File(system, "etc/timezone")
+        // Older images can contain an empty directory at the legacy timezone path.
+        if (timezone.isDirectory) timezone.delete()
+        if (!timezone.isDirectory && (!timezone.isFile || timezone.readText().trim() != zone)) {
+            timezone.writeText("$zone\n")
+        }
+        return zone
+    }
+
     private fun shell(system: File): Shell {
+        val timezone = syncTimeZone(system)
         UbuntuDns.refresh(context, system)
         // Android restricts its /dev/shm. Share an app-private directory across Linux sessions.
         val sharedMemory = File(system, "run/asl-shm")
@@ -943,7 +1002,7 @@ class UbuntuRuntime(private val context: Context) {
                 "DBUS_SESSION_BUS_ADDRESS" to "unix:abstract=${context.packageName}-ubuntu-session",
                 "HOME" to "/home/asl", "PWD" to "/home/asl", "SHELL" to "/bin/bash", "XDG_CURRENT_DESKTOP" to "ASL", "USER" to "asl", "TERM" to "xterm-256color",
                 "LANG" to (if (chinese) "zh_CN.UTF-8" else "C.UTF-8"), "TMPDIR" to "/tmp",
-            ) + if (chinese) mapOf("LANGUAGE" to "zh_CN", "LOCPATH" to File(system, "opt/asl-locale").path) else emptyMap(),
+            ) + listOfNotNull(timezone?.let { "TZ" to it }).toMap() + if (chinese) mapOf("LANGUAGE" to "zh_CN", "LOCPATH" to File(system, "opt/asl-locale").path) else emptyMap(),
         )
     }
 }

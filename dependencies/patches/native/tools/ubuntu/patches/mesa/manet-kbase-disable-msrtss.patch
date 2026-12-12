@@ -1,0 +1,24 @@
+Subject: [PATCH] panvk: disable eager MSRTSS shadow allocation on Android kbase
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -242,7 +242,8 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_memory_budget = true,
+       .EXT_non_seamless_cube_map = true,
+       .EXT_mutable_descriptor_type = PAN_ARCH >= 9,
+-      .EXT_multisampled_render_to_single_sampled = true,
++      /* Avoid reserving 2x, 4x, 8x and 16x shadow images on Android kbase. */
++      .EXT_multisampled_render_to_single_sampled = !device->kbase_node_path[0],
+       .EXT_physical_device_drm = true,
+       .EXT_pipeline_creation_cache_control = true,
+       .EXT_pipeline_creation_feedback = true,
+@@ -913,7 +914,7 @@ panvk_per_arch(get_physical_device_features)(
+ #endif
+ 
+       /* VK_EXT_multisampled_render_to_single_sampled */
+-      .multisampledRenderToSingleSampled = true,
++      .multisampledRenderToSingleSampled = !device->kbase_node_path[0],
+ 
+ #ifdef PANVK_USE_WSI_PLATFORM
+       /* VK_EXT_present_timing */

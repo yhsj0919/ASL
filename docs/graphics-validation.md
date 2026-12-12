@@ -2908,3 +2908,1363 @@ MaliBridge 和 Venus 的 VLC 首次共用测试入口时未启动播放器，
 - GPU 路径复现，软件渲染对照首页及「更多功能」显示和关闭正常。
 - Mesa Venus WSI 等待提交栅栏后、发出 X11 Present 前，pixmap e0018d、serial 4 的线性 DMA-BUF 已有 332202 个黑色像素；同一 pixmap 的 DMA-BUF 和 X11 RGB 读回无差异，Android 可见同处黑块。
 - 线性 blit 前的源图像尚未取得有效样本。恢复正式 Venus，暂缓定位。按应用渲染设置可作为临时规避，软件渲染与视频硬解是独立选项。
+
+### AV1 网页硬解最终验收
+
+固定正片 [The Coldest Village on Earth: Oymyakon (-71°C, -96°F)](https://www.youtube.com/watch?v=2C8zYFArnKY)。
+以正片为准，跳过广告。记录实际码流 codec、位深、分辨率和帧率。此前
+Chrome 选中 AV1 Main 720p，使用 Dav1dVideoDecoder。
+
+- 先在同一台小米平板对 AV1 Main 8/10-bit 校验 NV12/P010 像素、PTS、尾帧排空和 seek。
+- 原版 Chrome 分别用 Manet、Venus、MaliBridge 播放此视频。记录 Chrome 媒体诊断的实际解码器、Android 玄戒解码实例，并确认画面正确。
+- 同一视频片段分别记录窗口最大化和还原后的总帧、掉帧、浏览器及 ASL 图形进程 CPU。保留 KDE 的线性 DMA-BUF 修复。
+- 如果 YouTube 换成其他 codec，记录实际选择。该轮无法作为 AV1 硬解验收。
+
+隔离验证使用 FFmpeg 8.0.4 生成 640×360、30 fps 的 AV1 Main 8/10-bit IVF
+和软解参考。完整 OBU 通过标准 VA 画面与切片缓冲提交给候选驱动，显式排空
+后每种位深取回 24 帧，重置后从关键帧重播再取回 24 帧。NV12/P010
+两个回合的可见像素逐字节与 FFmpeg 软解一致。夹具按 IVF PTS 0–23
+顺序校验，尚未覆盖系统 FFmpeg 的 AV1 VA-API seek。
+
+同一候选驱动加载到系统 FFmpeg 后，首帧在 vaEndPicture 返回 VA 解码错误。
+FFmpeg AV1 VA 前端把原始帧头交给 start_frame 后没有保留到 VA 提交，
+切片缓冲仅含 tile 载荷。Chrome 上游则把包含 OBU 的整段数据提交给 VA。
+候选驱动目前只处理保留原始头的完整帧，AV1 能力默认关闭，三个后端的
+Chrome 正片硬解与性能仍待验收。
+
+
+隔离 FFmpeg 8.0.4 加入原始 OBU 传递补丁后，小米平板 AV1 Main 8/10-bit
+各通过单轮 24 帧、循环 48 帧，以及 seek 到 0.233 秒后 17 帧。输出
+NV12/P010 的逐帧 MD5、PTS 和帧数均与软解一致，显式排空完成。ADB
+日志确认使用玄戒 c2.xring.av1.decoder。补丁与试验驱动均保留在候选路径。
+
+Chrome 158.0.8127.107 使用 KDE 正式图标和候选 APK 对照固定正片。
+正片时长 1539.921 秒。三个后端均实际选中，正片均使用 Dav1dVideoDecoder，
+kIsPlatformVideoDecoder=false。MaliBridge 的 chrome://gpu 显示 VA
+初始化时 drmGetDevices2 未找到设备，且无可用视频加速 profile。Manet 和
+Venus 的 Wayland DRM 枚举日志均为 Permission denied。默认 Chrome 的
+设备发现发生在 VA 驱动接收首个 OBU 之前。三个后端的网页硬解均未通过，
+硬解下最大化和还原的掉帧、CPU 留空。真机已装回原 APK 并恢复原偏好。
+
+
+#### 2026-12-12 · DRM 设备发现及 AV1 提交隔离对照
+
+平板宿主只有 /dev/dri/card0，ASL 普通进程读取 /dev/dri 返回 EACCES。
+/dev/mali0 是 Kbase 字符设备。现有 libva-drm 只在调用方已持有此 FD、
+明确选用 asl 驱动时将它用作 VA 显示载体。
+
+隔离 APK 测试了进程内 libdrm 兼容。将 Mali 载体暴露给通用 DRM
+枚举后，KDE 首轮黑屏，补齐共享库依赖后 KDE 恢复，但 Chrome GPU
+进程多次以退出码 11 退出。再收窄到先计数、再取设备的 API 序列，GPU
+进程可运行，Chrome VA 仍报告找不到 DRM 设备，GPU 进程内只观察到
+固定容量 64 的兼容函数调用。该兼容库仅用于诊断，未进入正式构建。
+
+在 MaliBridge 上，用原版 Chrome 自带显式 /dev/mali0 选项做隔离
+诊断可越过枚举。X11/ANGLE Vulkan 对照中，固定正片先选择
+VaapiVideoDecoder 并创建玄戒解码器，随后回退 Dav1d。VA 跟踪显示
+Chrome 先提交整段数据缓冲，再提交引用它的 tile 参数，旧驱动在
+vaRenderPicture 返回 INVALID_PARAMETER。候选驱动保留数据，等
+tile 参数齐全后按最大 tile 结束偏移选取 OBU，再交付玄戒。
+新版已观察到 vaRenderPicture 与 vaEndPicture 成功、MediaCodec
+实际输入和输出。后续 X11 对照出现 vkbridge 对 NV12 线性 DMA-BUF
+用法查询拒绝、CreateSharedImage 无 backing、GPU 上下文丢失，另一次
+也观察到 vaEndPicture 解码错误。Wayland 显式设备对照有正片画面，
+但没有持续使用玄戒的证据。
+
+新版 AV1 候选驱动回归隔离 FFmpeg 单轮、循环和 seek，8/10 位均为
+24、48、17 帧，NV12/P010 像素和 PTS 与软解全部一致。Manet、Venus、
+MaliBridge 的正式入口硬解播放以及最大化、还原的掉帧和 CPU 仍未验收。
+
+
+#### 2026-12-12 · AV1 同包多帧与不可显示参考帧
+
+在隔离 Venus KDE 会话里用显式 Mali 载体播放固定 YouTube 页面。
+VA 探针抓到同一个 2803 字节输入缓冲，两次提交所引用的 tile
+末端分别是偏移 1787 和 2284。第二次提交引用第二个 Frame OBU，
+旧候选会把第一个 Frame OBU 当作当前帧的头。候选驱动改为按 tile
+首尾偏移选择对应 OBU，并在交给玄戒前移除已经提交的前一帧。
+
+新版越过 vaEndPicture 的同包多帧错误。后续一轮玄戒接受 23 个输入，
+产生 12 个输出，Chrome 在复用该轮第 8 个表面时等待 2 秒后返回
+VA_STATUS_ERROR_TIMEDOUT。该表面对应 show_frame=0 的参考帧。
+因此不能把每次 VA 提交都当成一个 MediaCodec 可出帧的表面。
+Chrome 在遇到 show_existing_frame 时会复用已有 VA 表面直接输出，
+参考帧的真实像素仍需保留，不能用跳过同步或返回旧像素来通过验收。
+当前尚未修复此 VA 与 MediaCodec 语义差异。
+
+隔离 FFmpeg 重新校验 8/10 位的单轮、循环和 seek，每种位深分别为
+24、48、17 帧，像素与 PTS 仍全部一致。硬解测试使用显式载体，
+无法作为三种正式入口的网页验收。
+
+
+#### 2026-12-12 · 玄戒 AV1 隐藏参考帧的真实像素验证
+
+用 libaom 生成 640×360、30 fps、180 张显示帧的带 alt-ref 素材。
+单独的 Android MediaCodec 探针直接使用 c2.xring.av1.decoder。
+按完整 temporal unit 输入 180 包，输出 180 帧。拆 OBU 后输入 268 包，
+仍输出 180 帧，整体 CRC32 都是 7f847750。拆分轮的 76 张参考画面
+都用 show_existing_frame OBU 的输入 token 出帧，88 个隐藏 Frame OBU
+不单独出显示帧。对照素材的 76 个 show_existing_frame 各自占独立
+样本，不能指望从 Chromium 提交给 VA 的相邻帧缓冲找回这些 OBU。
+
+隔离探针为素材中 76 个可显示隐藏参考帧，按 AV1 码流内的
+refresh_frame_flags 选择实际参考槽，紧跟原隐藏帧合成一次
+show_existing_frame 请求。该素材没有 frame ID 或 decoder-model
+定时字段。按实际参考槽和输出 token 对齐，原本 104 张直接显示帧
+和提前取出的 76 张参考画面都与原始拆分播放逐帧 CRC 匹配。
+之后原来的显示请求不会重复产出，驱动应复用已交付的 VA 像素。
+该结果支持在受支持的码流配置中提前取回参考像素，未证明其他
+AV1 序列配置同样可用。
+
+候选驱动把已确认不可显示的隐藏帧留在 MediaCodec 内部，拒绝在同步、
+映射或导出时返回旧像素。应用重新提交一个尚未请求像素的隐藏帧
+表面时可回收旧 token。FFmpeg 8/10 位 24、48、17 帧像素和 PTS
+通过。强制载体的 Venus Chrome 对照仍有绿屏和 vaBeginPicture
+失败，未通过完整视频验收。三后端正式入口、画面和性能验收仍待完成。
+
+
+#### 2026-12-12 · 候选驱动交付可显示隐藏参考帧
+
+真机先验证将原隐藏 Frame OBU 和一条显示已有参考帧的 OBU 合入同一个
+MediaCodec 输入缓冲。180 张显示画面按参考槽逐帧对齐，与未改写素材的
+CRC 全部一致。候选驱动据此解析 AV1 序列头及隐藏帧刷新槽，暂支持
+无时间模型、无 frame ID 的单操作点基础层，以及确实标为可显示并刷新
+槽位的隐藏 inter frame。其他码流继续走原路径。FFmpeg 8/10 位
+单轮、循环及 seek 六组仍与软解一致。
+
+Venus KDE 隔离对照使用 Chrome 158 的内建显式 Mali 设备与 X11
+Vulkan 诊断入口。固定正片已在平板上确认可见画面、Chrome
+VaapiVideoDecoder、kIsPlatformVideoDecoder=true，宿主同期持续运行
+c2.xring.av1.decoder 并出帧。广告或切回页面时存在单独的播放器实例，
+统计按 1539.921 秒正片识别，忽略广告及后台标签的计数。
+
+| Venus 隔离组 | 正片区间 | 网页交付帧率 | 区间掉帧 | CPU Chrome / ASL 图形 / KWin / Venus / Codec2 |
+| --- | --- | ---: | ---: | --- |
+| 最大化 | 221.06–246.04 秒 | 约 26.5 fps | 88 / 749 | 101.7% / 15.3% / 16.5% / 5.8% / 15.5% |
+| 还原 | 256.06–266.06 秒 | 29.8 fps | 2 / 300 | 91.9% / 17.2% / 16.9% / 6.9% / 18.0% |
+
+网页交付帧率由总视频帧减掉帧计数得出，未测面板实际上屏；CPU 为
+top 的短区间样本，100% 为一个逻辑核。最大化采样使用 1364 CSS px，
+还原宽度为 1018 CSS px。隔离组不代表默认 DRM 设备枚举已通过，
+Manet 与 MaliBridge 正片、其他码流边界和正式性能验收仍未通过。
+
+
+#### 2026-12-12 · Manet 正片对照及 MaliBridge 多平面导入
+
+同一 AV1 候选驱动编入隔离测试，在小米平板上由 Chrome 显式选择
+Mali VA 载体。Manet KDE/X11 Vulkan 播放固定正片，正片诊断为
+854×480 AV1 Main、VaapiVideoDecoder、平台解码器 true。Android
+日志同期确认 c2.xring.av1.decoder 持续出帧，正片画面可见。
+
+| Manet 隔离组 | 正片区间 | 网页交付帧率 | 区间掉帧 | CPU Chrome / ASL 图形 / KWin / Codec2 |
+| --- | --- | ---: | ---: | --- |
+| 最大化 | 43.63–53.65 秒 | 26.0 fps | 39 / 300 | 105.4% / 16.9% / 18.2% / 23.0% |
+| 还原 | 18.64–38.64 秒 | 29.9 fps | 2 / 599 | 100.8% / 18.4% / 20.1% / 22.6% |
+
+与 Venus 同样使用网页计数和短区间 CPU 样本。Manet 这轮分辨率、
+片段与 Venus 不同，数值不可直接用来排名。
+
+MaliBridge X11 Vulkan 在显式 VA 载体下启动解码器，但 NV12
+共享图像创建失败，Chrome 重启 GPU 进程。X11 GL 对照能创建玄戒
+解码器，观察到解码初始化后退出，未持续交帧。Wayland GL 对照
+也未证实正片持续使用玄戒。独立 Vulkan 探针
+dependencies/runtime/codec/tests/vk_video_format_probe.c 复现了
+同一设备的 NV12 和 P010 查询差异。默认创建标志下，线性 DMA-BUF
+查询支持采样以及传输用途 0x4、0x5、0x7。增加颜色附件用途后，
+0x14 和 Chrome 请求的 0x17 都返回 VK_ERROR_FORMAT_NOT_SUPPORTED，
+纯线性 tiling 和线性 modifier 都失败，即使附加 MUTABLE_FORMAT
+及 EXTENDED_USAGE 也一样。因此不能把已有的线性 modifier 回退
+当成真实的颜色附件支持。MaliBridge 尚无可作为验收的掉帧和 CPU 数据，
+三个后端默认 DRM 枚举仍待解决。
+
+
+#### 2026-12-12 · MaliBridge 线性 NV12/P010 两平面导入
+
+扩展 Vulkan 探针，分别验证带平面视图格式的能力查询、图像创建、
+DMA-BUF 导出以及按实际 Y/UV 布局导回。旧 MaliBridge 在显式 LINEAR
+导入只接受一个内存平面，连采样用途也会在 vkCreateImage 返回
+VK_ERROR_FORMAT_NOT_SUPPORTED。候选 0004 补丁新增 NV12/P010 的
+双平面非 DISJOINT 导入，分别校验 Y 和 UV 的偏移及行距，并返回
+正确的平面布局。单平面路径沿用已有验证。
+
+Android ARM64 候选服务已编译并打入隔离 APK。平板独立探针确认两种
+格式、两组用途的测试 DMA-BUF 都可实际分配、导出、重新导入及绑定。
+故意把 UV 偏移加一行后，四组均正确返回
+VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT。通过的
+导入使用 Vulkan 自己导出的测试缓冲，尚未验证 VA 实际缓冲的像素
+采样或渲染写入。返回成功的创建路径仍有比采样用途更多的内存要求。
+例如 640×360 NV12 在 0x04 与 0x17 下的需求分别是 345600 和
+353344 字节，P010 分别是 691200 和 698944 字节。
+
+候选仍如实保留颜色附件用途 0x17 的 Vulkan 查询失败，即使传入
+对应平面视图格式也一样。Chrome 的隔离播放仍在 SharedImage
+创建阶段失败。未声明未验证的附件能力，也未把候选服务器合入正式
+APK。正式 DRM 枚举、MaliBridge 正片播放和性能数据仍待验收。
+
+
+#### 2026-12-12 · 三后端用 ASL 私有设备映射自动枚举
+
+对原版 Chrome 158 的启动进行系统调用跟踪，确认 GPU 进程打开
+/dev/dri 被拒绝。只修改隔离进程的 nativeguest 文件映射，将可访问的
+/dev/mali0 提供为虚拟 renderD128，并在私有 sysfs 目录描述这张
+虚拟适配器。兼容库仅为该字符设备提供 DRM_IOCTL_VERSION，其他
+ioctl 继续走正常系统路径。独立 libdrm 探针在映射外得到 -EACCES，
+在映射内枚举到一个设备并打开 renderD128。浏览器和系统权限均未修改，
+退出隔离命令后临时映射目录清理成功。
+
+隔离 APK 保留上一轮 MaliBridge 双平面导入补丁和 AV1 候选驱动。
+Chrome 仍用 X11 Vulkan 图形诊断配置，但三个后端均不传
+hardware-video-device-path。Manet、Venus、MaliBridge 的固定正片
+均确认 854×480 AV1、VaapiVideoDecoder、平台解码器 true，宿主同期
+c2.xring.av1.decoder 持续出帧，平板抽查画面正常。MaliBridge 的
+0x17 查询警告仍有出现，但该轮没有导致共享图像失败，不能由此
+推断其他分辨率或图形配置已修复。
+
+| MaliBridge 映射隔离组 | 正片时间 | 网页交付帧率 | 区间掉帧 | CPU Chrome / ASL 图形 / KWin / Codec2 |
+| --- | --- | ---: | ---: | --- |
+| 最大化 1364 CSS px | 57.07–67.10 秒 | 29.7 fps | 2 / 300 | 36.8% / 17.9% / 9.5% / 18.9% |
+| 还原 1332 CSS px | 72.08–97.11 秒 | 29.6 fps | 2 / 744 | 27.6% / 18.5% / 11.0% / 20.9% |
+
+最大化与还原的网页视口只相差 32 CSS px，Chrome 没有重选视频分辨率。
+CPU 是短区间样本，未单列 MaliBridge 宿主。此前 Manet、Venus 的
+窗口性能仍是显式载体的隔离对照。自动枚举版的三后端同条件指标待补。
+
+默认 Wayland 对照在找到设备并打开 ASL VA 驱动后，Ozone 也把同一
+虚拟设备用于 PRIME/GBM。只映射版本时，Zink 的 drmPrimeFDToHandle
+失败。临时实现真实 DMA-BUF 的 PRIME 句柄往返后，该错误消失，但
+Zink EGL 导入仍失败，并伴随 114697536 字节分配请求失败及 GPU
+进程重启。这个临时 PRIME 实现未进入仓库。保留可重复验证的
+X11 枚举实验脚本和版本兼容库，未启用到正式入口。
+
+
+#### 2026-12-12 · Wayland PRIME 大小对照
+
+Venus 隔离会话使用私有 DRM 映射与临时 PRIME 句柄实现。读取
+PRIME 输入 FD 的 inode 和大小后，三次 GPU 重启轮次均观察到
+7188480 字节的 DMA-BUF，以及同一 4096 字节对象的重复导入。
+随后 Zink 请求 114697536 字节，EGL 返回 EGL_BAD_ALLOC 并重启
+GPU 进程。两类大小在同一 GPU 进程内观察到，尚未按 inode 将
+Zink 请求与其中一个 FD 一一关联。现有 EGL 预加载探针未捕获
+ANGLE 的导入调用，本轮无法判定具体的 format、stride 或 modifier。
+
+
+#### 2026-12-12 · Wayland 导入探针与 HEVC 能力发布
+
+尝试在 ANGLE 动态解析的 EGL 入口中记录导入参数。插桩对照在启动
+脚本阶段段错误，未取得与 Zink 分配一一对应的格式、stride、offset、
+modifier 和 inode。该插桩只存在于诊断目录，未打包。约 115 MB 的
+Wayland 请求仍待定位，三后端默认 Wayland 网页硬解和性能未验收。
+
+将已接入的 HEVC Main 和 Main10 分别按 Android 硬件解码器报告的
+profile 发布给 VA-API，替换此前会话统一开启两种 HEVC profile 的
+方式。VP9 Profile 0/2 仍按硬件能力发布，AV1 保持实验开关。
+ARM64 VA 驱动与 APK 重编装机。玄戒平板 VA 枚举包含 HEVC Main、
+Main10 和 VP9 Profile 0/2。隔离地逐个移除 HEVC 开关，VA 枚举
+只隐藏对应 profile。系统 FFmpeg 对 320×192 30 fps 的 HEVC
+Main 与 Main10 各解码 48 帧，NV12、P010 及 PTS 逐帧匹配软解。
+
+
+#### 2026-12-12 · VP9 正式能力回归与 VVC 真机复核
+
+在小米平板使用按设备能力发布 VP9 的新版 APK。系统 FFmpeg 以同一份
+640×360、30 fps WebM 分别走玄戒和软解，使用逐帧 MD5 对比可见像素、
+PTS 和帧数。两种位深均完整交付尾帧。
+
+| VP9 | 格式 | 单轮 | 循环 | seek 到 1.53 秒 |
+| --- | --- | ---: | ---: | ---: |
+| Profile 0，8-bit | NV12 | 90/90 | 180/180 | 44/44 |
+| Profile 2，10-bit | P010 | 90/90 | 180/180 | 44/44 |
+
+六组逐帧校验全部匹配。Manet KDE/Wayland 用 Ubuntu 原版 mpv
+0.41.0 分别循环播放，确认 VA-API 输出 NV12 和 P010，Android
+日志对应 c2.xring.vp9.decoder，实际画面显示彩条和运动图案。
+保留按 Android 硬件 profile 发布的方式。测试结束恢复图形和硬解开关。
+
+H.265/HEVC Main 和 Main10 的设备能力发布及实测见前一节。
+H.266/VVC 复用 SAO_A_3 真实一致性码流，Android 公开 MediaCodec
+接口再次选中 c2.xring.vvc.decoder，1080p10-bit P010 输出 60/60，
+PTS 顺序与输入一致，EOS 已收到。系统 FFmpeg 的 VVC 解码器宣告
+支持 VA-API，但 ASL 驱动尚未接入 VVC。现有 FFmpeg VVC VA 前端
+交付 VA 参数和 slice NAL，没有通过该前端直接交付完整 VPS/SPS/PPS
+与原始访问单元给 ASL，因此此结果只验证 Android 硬解能力。
+
+
+#### 2026-12-12 · VVC Main10 宿主传输验证
+
+为 ASL 解码桥增加独立的 VVC Main10 协议类型，映射 Android
+video/vvc 并复用 P010 捕获、VDEC_FLUSH 和显式 VDEC_DRAIN。
+Android ARM64 宿主库与 APK 已重新构建并安装。
+在平板上用系统 FFmpeg 的 vvc_mp4toannexb 将 SAO_A_3 转为带
+参数集的访问单元，按原 MP4 的包顺序和 PTS 交给桥接探针。
+先提交半段，再 flush 重置，并从关键帧重新喂入完整片段。
+玄戒输出 60/60 帧，PTS 按显示顺序匹配，收到 EOS。P010 DMA-BUF
+读回与系统 FFmpeg 软解输出逐字节一致。该流程验证的是桥接
+协议，系统 FFmpeg 在其中负责码流转换和软解参考。
+
+系统 FFmpeg 的 VVC VA 前端送出 VA 参数和切片，未提交原始
+参数集及独立 picture header。本轮没有实现完整的原始访问单元
+恢复，VVC Main10 尚未向 VA-API 发布，系统 FFmpeg 硬解入口与
+原版 mpv 上屏仍待验收。
+
+
+#### 2026-12-12 · VVC 原版 VA-API 输入边界
+
+系统 FFmpeg 对 SAO_A_3 的 trace_headers 确认，60 个切片都把
+picture header 放在切片内。此样本无法覆盖独立 picture header。
+补测的 VVC 长期参考样本有 20 个独立 picture header，60 个切片
+均未内嵌 picture header。完整码流直接走玄戒桥时该样本输出了
+20 帧，但输出 PTS 与输入排序不符，因此未作为通过。
+
+原版 FFmpeg 的 VA 前端将 SPS、PPS、PH 和 APS 解析为 VA 结构，
+切片数据缓冲保留原始切片。当前前端没有提交原始独立 PH，也没有
+交付原始参数集及其中的序列 ID、参数集 ID 和 POC 位宽等语法信息。
+这些字段必须与原切片相符。VVC 完整通用重组和 VA profile 发布仍
+未实现，FFmpeg 的 VA/P010 强制路径复测实际输出 0 帧，原版 mpv
+未取得有效 VA 硬解上屏结果。
+
+将 VVC 加入仓库内的 HEVC/VVC 传输探针。SAO_A_3 用该探针回归，
+flush 后玄戒输出 60/60、PTS 顺序正确、EOS 到达，P010 与系统
+FFmpeg 软解逐字节一致。
+
+
+#### 2026-12-12 · 独立 VVC picture header 的 POC/PTS 对照
+
+原长期参考样本的 MP4 给每个包写了与 DTS 相同的递增 PTS。
+原始独立 picture header 的解码顺序 POC 是
+0,16,8,4,2,1,3,6,5,7,12,10,9,11,14,13,15,18,17,19。
+SPS 指定 8 位 POC LSB，这组没有回绕。按 POC 重封装，只更正容器
+时间戳，无重编码。复跑 ASL 桥，玄戒输出 20/20 帧，输出 PTS
+按显示顺序通过，flush 后能重播，尾帧 EOS 到达。P010 读回与
+同一重封装文件的系统 FFmpeg 软解逐字节一致。
+
+VA 侧的 CurrPic/ReferenceFrames 交付的是已推导的 POC。前端没有
+传递 sps_log2_max_pic_order_cnt_lsb_minus4 或独立 PH 的
+ph_pic_parameter_set_id。样本的实际 PPS ID 在帧间变化，首几帧
+为 9、52、26、15、47，无法用默认 ID 替代。对于内嵌头，部分字段
+仍可能在切片字节中恢复。对于独立头，标准提交缺少原始 PH 以及
+决定切片如何解析的参数集语法。已推导的 POC 不能唯一确定其原始
+位宽，也不足以恢复原 PH 和参数集。当前没有采用按样本猜测的方式
+发布 VVC profile，原版 FFmpeg VA-API 与 mpv 仍待实现和上机验收。
+
+
+#### 2026-12-12 · VVC 上游接口核查
+
+核对 [libva 公开缓冲接口](https://github.com/intel/libva/blob/master/va/va.h)、
+[libva VVC 解码参数](https://github.com/intel/libva/blob/master/va/va_dec_vvc.h)、
+[FFmpeg 8.1 VVC VA 前端](https://ffmpeg.org/doxygen/8.1/vaapi__vvc_8c_source.html)
+及 [FFmpeg 上游切片提交](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/vvc/dec.c)。
+现有 VVC VLD 路径传递解析后的 picture、APS、slice 参数及原始切片。
+原版 FFmpeg 逐个提交切片 NAL，未向 VA 驱动交付完整原始访问单元、
+VPS/SPS/PPS 或独立 PH。VAEncPackedHeaderDataBufferType 属于编码接口。
+FFmpeg 的 vvc_mp4toannexb 能在解码前生成 Annex B，但生成的头仍在
+VVC 解码器内解析，原版 VA 前端不会把完整包交给驱动。
+
+因此没有找到两侧已经实现、只改 ASL 即可采用的标准原始码流交接路径。
+保留已经验证的玄戒 VVC Main10 桥，暂缓 VA 前端，维持 VVC profile
+未发布。两段素材已通过桥接对照的记录见前文，这次没有可用于宣告
+原版 FFmpeg 或 mpv 硬解通过的新结果。
+
+
+#### 2026-12-12 · 原版客户端的 VVC 压缩包入口
+
+在小米平板隔离会话中，经公开的 libavcodec `avcodec_send_packet`
+入口记录 VVC 包长、PTS、extradata 大小和空包调用，随后原样转发。
+系统 FFmpeg 与原版 mpv 对 SAO_A_3 和修正容器时间戳后的独立 PH
+样本均解码退出 0。两客户端首包分别为 27,666 和 88,768 字节，
+extradata 分别为 168 和 2,675 字节，两段均观察到 EOF 空包。
+mpv 两段分别记录 61 和 21 次调用，包含 EOF。FFmpeg 两段分别
+记录 62 和 22 次调用，且首包与末次空包的解码上下文地址不同。
+因此原始数据在 libavcodec 输入端可见，接入时不能按进程、线程
+或首个解码上下文做一对一关联。探针本轮使用软解和空输出，
+没有验证 VA 硬解、同帧关联、seek 或实际呈现。
+
+这种拦截只适用于动态链接且调用公开入口的 libavcodec 客户端。
+标准 VA-API 客户端仍无法通过现有 VVC 解码缓冲传递完整原始头。
+若继续验证 ASL 侧兼容桥，需用完整切片匹配访问单元，按真实解码
+上下文隔离探测、EOF 与 seek，并在未匹配时安全失败。正式包
+继续保持 VVC VA Profile 未发布。
+
+
+#### 2026-12-12 · VVC 首次 VA 切片与原始码流对齐
+
+小米平板上的隔离 VA 驱动临时公布 VVC Main10，仅截取首个
+VASliceDataBuffer 并主动返回解码错误。系统 FFmpeg 的两段样本
+都报告 profile -99，默认拒绝 VA 初始化；测试加
+allow_profile_mismatch 后选择 profile 1，实际提交切片。
+SAO_A_3 的 27,437 字节与 Annex B 中第 6 个 NAL 逐字节相同；
+独立 PH 样本的 19,811 字节与第 134 个 NAL 逐字节相同。
+两个匹配在各自全片均唯一。第二段在首切片前有独立 PH（NAL 19），
+VA 切片缓冲只有 VCL 数据。此次探针验证切片定位依据，尚未覆盖
+多切片整帧匹配、重复内容、并行会话和 seek 后的关联。
+
+
+#### 2026-12-12 · VVC VA 表面实际硬解验证
+
+在小米平板使用隔离 ASL 驱动，把同一画面的全部 VA 切片按顺序
+逐字节匹配预生成的访问单元，再把整包交给玄戒解码，在原 VA 表面
+读回 P010。用系统 FFmpeg 和 allow_profile_mismatch 验证，
+SAO_A_3 读回 60/60 帧，独立 PH 样本 20/20 帧。输入端
+-ss 0.233 后分别读回 53/53 和 13/13 帧。四份完整 framemd5
+与各自软解对照逐字节一致，包含 PTS 和像素哈希。
+
+未注入排空时，两段分别落盘 56 和 15 帧，尾部同步超时。
+隔离对照在确认已提交测试素材全部访问单元后显式排空，四轮均退出 0。
+系统 FFmpeg 的入口探针观察到 EOF 空包先于尾部同步，后续需要由
+真实 EOF 驱动排空，并等待已经进入 libavcodec 的访问单元完成提交。
+本轮使用测试素材索引和已知包数，覆盖了按切片回填、实际硬解和
+初始定位，未覆盖运行中 seek、原版 mpv 上屏或正式会话接口。
+
+
+#### 2026-12-12 · VVC 运行时访问单元桥和真实 EOF
+
+隔离实验保存在 dependencies/runtime/codec/experiments/vvc-live。
+在同一台小米平板，从系统 libavcodec 的公开入口接收压缩包，用
+vvc_mp4toannexb 保留原始头，并把逐帧 VA 切片匹配到运行时访问单元。
+收到真实 EOF 且当前队列已消费完才调用排空。循环时先排空上一轮，
+再由 flush 回调重置玄戒。普通 seek 的重置不触发 EOF 排空。
+
+系统 FFmpeg 单轮分别回读 60/60、20/20 帧，循环两轮分别回读
+120/120、40/40 帧，P010 像素哈希及 PTS 均和软解完全一致。
+原版 mpv 在 KDE Wayland 的 GPU 窗口用 vaapi-copy 播放两段素材，
+分别向前和向后跳到约 0.32 和 0.10 秒，硬解模式保持，P010
+进入 GPU 视频输出，四次窗口截图成功，两段均播放至 EOF。
+
+该实验依赖隔离的 libavcodec ABI 62 桥、允许 profile mismatch
+和显式选择 mpv 的 VVC 硬解测试参数。vaapi-copy 为读回再上传，
+尚未验收直接 P010 DMA-BUF 呈现或物理屏呈现计数。正式接入前仍需
+解决多解码上下文的归属和销毁竞态，验证 ABI 与设备能力门控。
+
+
+#### 2026-12-12 · VVC P010 DMA-BUF 直接导入
+
+原版 mpv 的 Wayland 直出路径首次调用 avcodec_send_packet 时，
+hw_device_ctx 和 hw_frames_ctx 均可为空。运行时桥改为先收集
+VVC 包，收到 VA 切片时从已选择 VAAPI 像素格式的解码上下文匹配。
+系统 FFmpeg 双轮回归仍通过 120 和 40 帧，P010 与 PTS 一致。
+
+在同一个 KDE Wayland 会话中，mpv 的 Manet 对照使用 Mali
+MESA_PANVK。两段分别出现 62 和 22 次带非零 token 的 DMA-BUF
+导出，VO 为 vaapi[p010]。前后 seek 后仍为 vaapi，四张窗口截图
+均成功，且均播放到 EOF。此结果覆盖实际渲染，未测物理屏呈现计数。
+
+MaliBridge 在 mpv 的表面格式探测阶段拒绝导入，Zink 报
+VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT；此时导出
+token 为 0，还没导入真实 VVC 帧。继续发布前需验证多会话归属与
+销毁，并处理或明确限定直出后端。本次仅更改隔离工具。
+
+
+同一系统 FFmpeg 进程同时硬解两段不同 VVC 视频时，两份结果均
+与软解一致。同时硬解两路相同 SAO_A_3 时，仅按切片内容搜索
+会有两个候选，三轮均在首帧拒绝。隔离桥加入 libavcodec 当前
+调用上下文作为匹配约束后，三轮两路均通过，每路 60 帧，
+P010 和 PTS 完全一致。原版 mpv 用此版重新完成 Manet 直出、
+前后 seek 和 EOF。跨线程回调仍只能在候选唯一时关联。
+
+
+#### 2026-12-12 · VVC VA Profile 双条件门控
+
+ASL Android 端按硬件解码器公布的 video/vvc Profile ID 2 产生
+ASL_VVC_VA_MAIN10 环境值。ID 与 Android API 37 SDK 的
+VVCProfileMain10 一致，ASL 当前仍用 API 36 编译。Kotlin
+编译通过。隔离驱动还要求当前进程中访问单元桥报告兼容 ABI。
+
+平板通过 vaQueryConfigProfiles 和 vaCreateConfig 验证四个组合。
+两个条件都满足时列出 Main10 并成功建立 YUV420_10 配置。
+只有设备能力、只有桥、两项都缺失三种情况均不列出 Main10，
+直接创建配置也返回 VA_STATUS_ERROR_UNSUPPORTED_PROFILE。
+正向用系统 FFmpeg 循环两轮，120 和 40 帧均与软解 framemd5 一致。
+Kotlin 改动尚未在平板覆盖安装，门控矩阵使用隔离会话注入设备标志，
+正式驱动仍未开放 VVC。
+
+
+门控版 mpv 在平板重复三轮，每轮两段都测试前后 seek、截图及 EOF，
+均保留 vaapi 直出。ASL 图形进程 FD 在每轮关闭后均回到 279，
+与测试前基线一致。此结果覆盖常规销毁，尚未覆盖并发销毁竞态。
+
+
+#### 2026-12-12 · 访问单元桥按客户端 ABI 加载
+
+桥现在从进程已加载的库解析公开 libavcodec API。动态依赖检查
+只列出 libc.so.6，普通进程预加载桥后仍不会带入 libavcodec。
+在平板上用相同设备标志验证，无 libavcodec 的 VA 客户端保持
+VVC Profile 隐藏；存在匹配的 ABI 62 才列出并能创建配置。
+非 VVC 路径用 30 帧 H.264 软解校验，预加载前后帧哈希及 PTS
+一致。VVC 双轮 120/40 帧逐帧对照通过；两段在 Manet 原版
+mpv 的 VA-API 直出、前后 seek 和 EOF 也通过。
+
+此改动位于隔离实验。播放器的测试命令仍使用显式硬解和
+allow_profile_mismatch，正式 APK 未注入访问单元桥。
+
+
+#### 2026-12-12 · 从 VVC SPS 识别初始 Profile
+
+系统 FFmpeg 的 VVC 解码器在调用 get_format 前设置像素格式和
+尺寸，但没有发布 SPS 的 Profile。ASL 隔离桥使用 libavcodec
+公开解析器检查完整访问单元，解析器成功后才补充原来为 unknown
+的 Profile。这两段均解析出 VVC Main10（FFmpeg 值 1），
+不再需要 allow_profile_mismatch。Android 能力筛选仍使用
+Android 的 Main10 ID 2。
+
+平板使用原版系统 FFmpeg 循环 120/40 帧，P010 像素、PTS
+和尾帧均与软解对照一致。访问单元队列新增每路最多 128 包、
+32 MiB 的限制，输入单包限制 8 MiB，设备标志关闭时不采集。
+
+原版 mpv 在 Manet Wayland 直接导入 P010，两段前后 seek 和 EOF 均通过，也未使用放宽 Profile 的参数。
+
+
+#### 2026-12-12 · VVC 接入 ASL APK 和正式会话
+
+从项目主线依赖目录构建 VA 驱动和 libasl-vvc-bridge.so，作为
+APK 资源随现有视频编解码兼容模式更新并解包。Manet 图形会话
+只有在 Android 枚举到硬件 VVC Main10 时才预加载，驱动另核对
+当前进程 libavcodec ABI 62。现有系统 FFmpeg 和 mpv 二进制与
+系统权限均未修改。
+
+小米平板覆盖安装 Debug 签名验收 APK 后，正式 Manet 桌面进程的
+ASL_VVC_VA_MAIN10 由 Android 能力探测产生。安装文件 SHA-256
+与编译产物一致，Android CCodec 日志确认实际创建
+c2.xring.vvc.decoder。已安装的驱动通过 FFmpeg 双轮 120/40 帧、
+初始 seek 后 53/13 帧的 P010 + PTS 完整 framemd5 对照。
+原版 mpv 请求 vaapi，前后 seek 后继续直接导入 P010，均能到达
+EOF。Android 截屏确认两个视频窗口实际合成。独立图像头测试
+素材本身具有彩色块纹图案，系统软解也输出该图案。
+MaliBridge 的探测导入失败，因此这一版只在 Manet 公布 VVC。
+
+
+mpv 同一 PTS 的硬解直出与软解窗口像素对照，前后 seek 的四次
+SSIM 为 0.999939、0.999945、0.999991、0.999984。
+测试后恢复平板原来的自动 GPU 选择和兼容模式关闭设置。
+
+
+#### 2026-12-12 · MaliBridge P010 直出失败定位
+
+git ls-remote 核实 [MaliBridge 上游 HEAD](https://github.com/ASEbrahim/MaliBridge/commit/1109416b6600175a5b0dbafc7f72d0bb24bb9a96)
+与 ASL 固定提交一致。平板旧轮 Android vkbridge 日志记录到
+mpv 的 64×64 线性格式探测使用分开的单平面图像。VkFormat 16
+的行距双方均为 128 字节，DMA-BUF 偏移 16384；VkFormat 77
+的行距双方均为 256 字节，DMA-BUF 偏移 32768。Mali 原生线性
+图像的相对偏移均为 0。桥当前在 vkCreateImage 比较偏移并拒绝，
+还没走到实际 VVC 帧。已有多平面补丁核对完整多平面图像的布局，
+这组请求走单平面路径。修复需在后续内存绑定保留偏移，同时验证
+对齐和范围，避免接受错误布局或从 DMA-BUF 首地址采样。
+
+
+隔离服务把单平面布局的偏移差换算为 Vulkan 绑定偏移。只在原生行距
+匹配且偏移满足 Mali 对齐时接受。绑定时同时检查 Vulkan 分配和底层
+DMA-BUF 长度，拒绝越界。平板诊断中，P010 UV 实际导入的两个偏移为
+4177920 和 1408000，分别匹配 1920×1080 和 800×872 素材。
+应用仍从原 DMA-BUF 直接采样。既有玄戒桥优先借用可直接导出的
+gralloc 缓冲，本次两段命中的是 Mali GPU 转写到线性 P010 的
+兜底路径，因此从解码器到屏幕之间仍有 GPU 转写。
+诊断 APK 的系统 FFmpeg 120/40 帧 P010、PTS、尾帧均匹配软解；
+原版 mpv 直出、前后 seek 和 EOF 均通过，四个硬软画面对照
+SSIM 为 0.999939、0.999945、0.999991、0.999984。
+
+
+从固定归档重建的无诊断日志候选也通过上述解码和 mpv 窗口读回。
+同一 APK 下 Manet 回归通过系统 FFmpeg 循环 120/40 帧、mpv
+P010 直出、前后 seek 和尾帧。另对 MaliBridge 抓 Android 合成
+结果，SAO_A_3 的窗口出现颜色失真，但同次 mpv 自身窗口截图
+仍与软解匹配，因此完整呈现验收失败，问题位于窗口绘制完成之后。
+当前正式 VVC 门控继续只允许 Manet。绑定偏移补丁保留为待验收候选。
+
+
+#### 2026-12-12 · MaliBridge 10 位窗口提交和 VVC 正式验收
+
+用同一 MaliBridge 会话在关闭硬解时复现 SAO_A_3 上屏颜色失真。
+Vulkan 交换链为 A2R10G10B10，Wayland WSI 原来把未识别的格式
+当作 XR24 提交。0006 补丁按 Vulkan 交换链布局选 DRM fourcc，
+日志从 XR24（875713112）变为 XR30（808669784），保持线性
+DMA-BUF，软解和硬解的 Android 合成颜色均恢复。
+对不提供对应格式的合成器，沿用 wl_shm 兜底并正确转换位深。
+0005 补丁把单平面视图的 DMA-BUF 偏移保留到内存绑定，核对
+原生行距、偏移对齐、Vulkan 分配和 DMA-BUF 的长度。
+
+覆盖安装 ASL 构建 APK 后，正式 MaliBridge 会话自动带上
+ASL_VVC_VA_MAIN10，Guest ICD 哈希与项目构件一致。
+系统 FFmpeg 循环输出 120/40 帧，P010、PTS、尾帧与软解逐帧一致。
+原版 mpv 两段在前后跳转后都保留 vaapi[p010] 并播到 EOF，
+Android Codec2 记录确认创建 c2.xring.vvc.decoder。同一个 APK
+的 Manet 会话通过相同 FFmpeg 和 mpv 回归。播放器二进制和
+系统权限保持原样。Chrome Wayland 未纳入测试。
+
+
+自动颜色验收使用 check-display-color.ps1。mpv IPC 在 seek 稳定后
+报告采样 PTS，使用 Android 截屏裁出实际视频区域，与同会话同 PTS
+的软解 Android 截屏比较。分别检查像素、局部平均 RGB 及单通道误差。
+SAO_A_3 前后 seek 的局部色差 MAE 为 0.021 和 0.020/255，
+独立 PH 样本为 0.017 和 0.026/255，均通过。
+旧 XR24 失真截图为 81.234/255，被同一检查拒绝。
+应用渲染层另外与软解作了逐帧比对，避免两张 Android 截屏都错误
+却相互匹配。本轮两段样本仍使用玄戒输出到线性 P010 的 Mali GPU
+转写，后续 P010 导入和 Wayland 提交走 DMA-BUF 直交，无 CPU
+像素读回路径。平板恢复测试前的偏好设置。
+
+
+#### 2026-12-12 · VVC P010 原缓冲未命中的原因
+
+隔离宿主探针对两段 VVC 实际记录到 Mapper 提供标准线性 P010，
+并且通过原有两平面范围检查。1920×1080 的行距和 UV 偏移为
+3840 和 4147200，Mapper allocation 为 6220800。800×872
+分别为 1664 和 1451008，allocation 为 2176512。两段像素
+DMA-BUF 的实际 FD 长度分别为 6221824 和 2179072，恰好向上
+对齐至系统 4096 字节页。第二个 FD 长度均为 65712，属于另一
+缓冲。原来的严格长度比较排除了真实像素 FD，未到同步检查。
+另有部分帧因为 VA 客户端需要稳定的 backing 而主动选择转写，
+该路径继续保留。
+
+候选只对 P010 接受当前设备页大小产生的确定性补齐，并向 VA
+交付实际 FD 长度。原有 Mapper 平面几何、唯一 FD 和 DMA-BUF
+同步检查仍决定直出是否可用。
+
+
+页对齐候选上机后，两段都记录 P010 gralloc direct，FFmpeg 硬解
+循环 120/40 帧与软解一致。mpv 的 800×872 样本揭示第二道门槛：
+MaliBridge 将 P010 拆成单平面图像导入，R16 要求行距 1600，
+原始 DMA-BUF 行距为 1664。原始帧在 EGL 报平面布局不支持，
+所以此候选未通过上屏验收。需保留 1920×1080 的安全原缓冲
+直出，并为已知不匹配的渲染布局在交给客户端前选择转写。
+
+
+平板在解码宿主进程直接创建 Vulkan 线性单平面纹理，查询 R16 和
+R16G16。800×872 的两平面行距均为 1600，确认原缓冲 1664
+不能直接交给当前渲染器。1920×1080 行距均为 3840，不过宿主
+原生查询返回的 Vulkan 分配需求为 4212544 和 2092096，大于按
+码流可见行计算的平面大小。保守校验版因此转写两段，所有 FFmpeg
+帧、mpv 前后 seek 和 EOF 通过，零拷贝未通过。需继续对齐
+解码进程和实际 MaliBridge 图像创建参数及分配要求，不能仅凭
+相同 stride 放宽。单轮图形进程 FD 从 282 到 285，尚不能
+确认是否为首次运行缓存或持续累积。
+
+
+实际 MaliBridge 导入探针确认 1920×1080 的 R16 和 R16G16
+行距均为 3840，图像绑定对齐均为 64，需求分别为 4147200
+和 2073600 字节。解码进程私有 VkImage 的分配更大，但
+vkGetImageSubresourceLayout 的两个像素范围与实际导入完全一致。
+正式候选只用平面像素范围校验共享 FD，并保留行距、偏移、绑定
+对齐和同步检查。SAO_A_3 实际由玄戒 P010 原缓冲直出，
+800×872 样本仍通过 Mali GPU 转写回退。mpv 完整一轮
+SAO_A_3 记录 17 次原缓冲租约、14 次复用归还，关闭后
+同一个宿主进程 FD 回到预热基线 281；两段均无 EGL 映射失败。
+FFmpeg 循环 120/40 帧仍与软解的 P010、PTS 和尾帧一致。
+原版 mpv 前后 seek 后实际 Android 合成颜色自动对照四次通过，
+局部 RGB MAE 分别为 0.021、0.020、0.017、0.026 / 255。
+
+
+#### 2026-12-12 · Chrome Wayland 重开基线
+
+VVC 原缓冲验收后，用同一个小米平板的新版 MaliBridge 桌面，
+从 KDE 启动原版 Chrome 隔离配置和原生 Wayland。固定 YouTube
+正片可打开，但该隔离配置收到 LOGIN_REQUIRED，页面要求登录
+确认，视频无帧。没有把该轮当作硬解或网络性能验收。
+同一 Chrome 会话改播本地 AV1 Main10 WebM，640×360 正常播放，
+CDP 报 Dav1dVideoDecoder、kIsPlatformVideoDecoder=false。
+GPU 日志仍报告 drmGetDevices2 权限错误及 VA render node
+初始化失败，尚未进入约 115 MB 的导入故障。隔离窗口和调试端口
+已关闭。后续可先用本地样本把 DRM 发现、VA 解码和 Wayland
+导入分别跑通，网站正片仍是最终回归条件。
+
+### Chrome Wayland AV1 Profile 0 surface negotiation
+
+On the Xiaomi tablet, Chrome with the isolated DRM mapping and experimental AV1
+driver enabled created an AV1 Profile 0 VA config with RTFormat 0x1, created a
+context without render targets, then created P010 surfaces with RTFormat 0x100.
+The previous VA driver opened its 8-bit decoder at context creation and rejected
+the first P010 surface with VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT.
+
+The isolated VA build now defers decoder selection for AV1 Profile 0 contexts
+created without render targets. The first target selects NV12 or P010, and later
+targets must match that choice. In the MaliBridge desktop session, the local
+640×360 AV1 10-bit WebM reached VaapiVideoDecoder with platform decoding enabled.
+Android logged c2.xring.av1.decoder and Mali P010 output. Two consecutive CDP
+samples moved from 941 to 1139 video frames with the cumulative drop counter
+unchanged at 6. These are Chrome playback counters. Automatic browser canvas sampling at
+0.564 s compared seven RGB points with adjacent FFmpeg software reference
+frames. Mean absolute channel error was 0.90/255, with a maximum of 14/255
+at one point. This checks the local clip in the browser. Physical Android
+presentation and exact-frame color verification remain pending. The fixed YouTube video
+returned LOGIN_REQUIRED in the isolated profile, so playback, maximize/restore,
+and cross-backend acceptance are still open. This run did not reproduce the
+114697536-byte allocation, and used a temporary private DRM mapping.
+
+With the same isolated VA build and local AV1 Main10 file, Manet continued
+from 162 to 2143 Chrome video frames, with the cumulative drop counter
+unchanged at 9. The last 5-second Codec2 sample recorded 144 frames rendered
+by c2.xring.av1.decoder with no decoder drops. In Venus, Chrome also selected
+VaapiVideoDecoder but stopped at seven frames after three GPU-process exits.
+ANGLE reported EGL_BAD_ALLOC during EGLImage creation. Zink reported failed
+allocations of 92,004,612 and 8,776,972 bytes. Nearby PRIME imports had extents
+of 5,763,072 and 561,152 bytes respectively. The two streams have no common
+buffer identifier yet. These numbers do not establish a size conversion or a
+physical memory shortage.
+
+The Mesa Venus patch now logs the DMA-BUF inode, extent and requested size
+when the existing vtest import-size check rejects a handle under VN_DEBUG=VTEST.
+The diagnostic is source-only until the isolated guest driver is rebuilt.
+
+#### Venus Wayland RGB allocation failure, same-inode Vulkan trace
+
+A temporary Vulkan layer on the tablet correlated the export and import by
+DMA-BUF inode and captured the image format, plane layout, and Vulkan result.
+
+| Inode | Export size | Export modifier | Import image | Import modifier | Stride / offset | Import allocation |
+| --- | ---: | --- | --- | --- | --- | ---: |
+| 777154 | 5,763,072 B | ARM compressed layout confirmed in equivalent repeated run | RGBA8 2625×2140 | linear | 43008 / 0 B | 92,004,672 B |
+| 777239 | 561,152 B | ARM compressed layout confirmed in equivalent repeated run | RGBA8 835×613 | linear | 14336 / 0 B | 8,777,024 B |
+
+In the modifier-query run, inode 777748 exported from an RGBA8 835×613 image
+with modifier 0x0820000000000101, pitch 14336 and offset zero. The FD was
+561,152 bytes. The receiving Zink path used modifier zero for the window
+image. The oversized allocation was rejected with
+VK_ERROR_INVALID_EXTERNAL_HANDLE. The failed image is a browser RGB window
+buffer. The 640×360 P010 decoder output is a separate buffer.
+
+A Venus-only probe that explicitly requested linear allocation for the window
+RGB images produced 835×613 buffers with a 3392-byte stride and a 2,080,768-byte
+DMA-BUF. EGL imported that layout without the oversized allocation. Chrome
+then failed exporting EGL_ANDROID_native_fence_sync. The current vtest patch
+advertises external sync but can return -1 after a CPU wait, and Chrome rejects
+that value when it needs a real native fence FD. Suppressing the external
+semaphore FD extension in a second probe changed the failure path but still
+resulted in GPU process exits. The experiments were kept out of the APK.
+The next implementation needs to preserve the actual RGB modifier or select
+a compatible modifier at creation, and separately provide the native fence
+semantics advertised to EGL. The extent check must remain in place.
+
+The fixed YouTube URL returned player status OK on one attempt and played a
+256×144 advertisement in software after GPU process crashes. The main video
+has not passed hardware decoding, color, presentation, or resize acceptance
+in this run.
+
+#### Venus vtest native fence and fixed YouTube video
+
+An unprivileged tablet probe allocated a private DMA-BUF from the system heap
+and exported its empty reservation with DMA_BUF_IOCTL_EXPORT_SYNC_FILE. The
+kernel returned a real sync-file FD. SYNC_IOC_FILE_INFO reported status 1 and
+poll reported POLLIN, including after closing the backing DMA-BUF. No device
+permission changes were needed.
+
+The isolated Vulkan layer supplied this object only after Venus reported a
+successful already-completed sync-FD export. Combined with linear RGB window
+allocation, it removed the eglDupNativeFenceFDANDROID failure. On the local
+640×360 AV1 Main10 clip, Chrome reached 1120 frames with seven cumulative
+drops and still reported VaapiVideoDecoder. The permanent Venus source patch
+checks the vtest wait result before generating the signaled fence. It retains
+Vulkan's already-signaled sentinel on systems without the export ioctl.
+The vn_sync.c hunks passed git apply --check against Mesa 26.3.1. The source
+patch still needs a guest-driver build and regression test.
+
+The fixed YouTube main video 2C8zYFArnKY was confirmed after the ad indicator
+cleared. Chrome reported VaapiVideoDecoder, and codec logs showed continuous
+c2.xring.av1.decoder dequeues near 60 FPS. Browser frame counters at 720p60:
+
+| Window | Viewport | Video interval | Frames counted | Dropped | Delivered FPS |
+| --- | --- | --- | ---: | ---: | ---: |
+| Maximized | 1363×743 | 17.290–22.299 s | 299 | 21 | 55.5 |
+| Restored | 1018×727 | 23.836–28.831 s | 300 | 6 | 58.9 |
+
+A separate one-second CPU sample during continued playback measured ASL
+graphics 34%, KWin 22%, the two Venus render servers 21% and 12%, and the
+XRing codec service 33%, relative to one core. This is an isolated run with
+diagnostics and does not provide production CPU averages. SurfaceFlinger
+returned repeated actual-present timestamps for the desktop layer. Browser
+counts above do not establish physical presentation cadence. The simultaneous
+reference color comparison and final three-backend regression remain open.
+
+The next isolated run inspected the actual modifier list presented to Vulkan
+before allocating the browser RGB buffers. It contained 87 candidates and
+none was LINEAR. Restricting the diagnostic to select LINEAR only if present
+reproduced the invalid-handle failure. KWin's Wayland legacy format events
+did advertise LINEAR for AB24, AR24, XB24 and XR24. Chrome's GPU information
+also listed EGL_EXT_image_dma_buf_import_modifiers. These results locate the
+remaining investigation between compositor feedback selection, the GBM
+allocation request and the pixmap-to-EGL handoff. They do not support a
+global rule to override applications' offered modifiers.
+
+The pinned Mesa 26.3.1 source and build dependencies were staged in an
+isolated tablet directory. The vtest DMA-BUF diagnostic patch now applies
+cleanly after the vtest and cached-memory patches. The X11 CPU-retry patch
+must precede the linear-blit patch in this series.
+
+The complete five-patch Mesa 26.3.1 Venus series built on the tablet in an
+isolated directory. Meson used Wayland protocols 1.49 and Venus protocol
+1.1.3. Ninja linked libvulkan_virtio.so after 266 steps. Candidate SHA-256:
+711689dc5350b1b0c2386efdb4f429a30ef32f565c22b5ecb557f153d18e1f62.
+
+Chrome's GPU process mappings confirmed it loaded that library. The temporary
+Vulkan layer kept the linear RGB allocation experiment and no longer
+intercepted Vulkan fence or semaphore FD exports. Local AV1 Main10 playback
+used VaapiVideoDecoder and c2.xring.av1.decoder. A representative MediaCodec
+sample recorded 144 outputs in 5.07 seconds with no decoder drops. The Chrome
+log contained no fence duplication failures, oversized allocations, or GPU
+process exits during the sample. This confirms the rebuilt Venus ICD handles
+the completed native-fence path in the tested session.
+
+Automatic browser-canvas sampling at 0.5646 s compared seven RGB positions
+against the local FFmpeg software reference. Mean absolute channel difference
+was 0.90/255, with a maximum of 14/255 at one position. The candidate still
+uses a temporary layer for RGB buffer allocation and a private DRM carrier.
+It has not been promoted to the APK.
+
+A GL audit run captured the actual EGL arguments. GBM exported the correct
+ARM compressed modifier and ANGLE supplied both halves unchanged to Mesa EGL
+for the same inode (for example 982191, AB24, 2625×2140, pitch 43008).
+At Vulkan, Venus rejected that modifier and image configuration with
+VK_ERROR_FORMAT_NOT_SUPPORTED. Querying only sampled or color-attachment
+usage, with no mutable-format flag or view-format list, still returned the
+same error. Zink retried the imported image as LINEAR and attempted to
+allocate 92,004,672 bytes for the same 5,763,072-byte FD.
+
+Zink negotiated one modifier but passed the whole candidate list to Vulkan
+when allocating a new image. In a temporary layer, restricting creation to
+a candidate accepted by Vulkan caused the unsupported window surface
+allocation to retry and use a LINEAR buffer. The 2625×2140 RGB window then
+imported at pitch 10560. The 640×360 P010 video surface still imported at
+pitch 1280. The rebuilt Venus ICD carried the sync-file fix with no fence
+interception. Chrome reached 2049 video frames with seven cumulative drops,
+with no GPU process exits or failed allocations in this run.
+
+The Zink source patch retains an explicit imported modifier, rejecting the
+image before allocation if that modifier cannot be supported. For newly
+allocated modifier images it submits the layout negotiated for that image.
+The patch passed git apply --check against the pinned Mesa 26.3.1 sources.
+The runtime Zink build and post-build regression remain separate gates.
+
+The pinned Zink candidate built on the tablet. Chrome loaded it alongside
+the rebuilt Venus ICD in the isolated Wayland session. No temporary
+Vulkan layer or EGL audit library was loaded for this test. CDP reported
+VaapiVideoDecoder on the local 640×360 AV1 Main10 sample and advanced from
+160 to 589 video frames with the same six cumulative drops. Automatic
+canvas sampling at 0.5615 s compared seven RGB positions against the FFmpeg
+software reference. Mean absolute channel difference was 0.19/255, with a
+maximum of one code value. The private DRM carrier still supplies discovery.
+
+Both candidate libraries are retained in build/venus-wayland-candidate.
+Gallium SHA-256: e936cdc0502f9a679d711c18fe21fc411714c0164e3052aad556b7aebca21602.
+Venus SHA-256: 711689dc5350b1b0c2386efdb4f429a30ef32f565c22b5ecb557f153d18e1f62.
+The candidate libraries are separate from the APK assets.
+
+The built Zink and Venus candidates also played the fixed main video
+2C8zYFArnKY at 720p60 without Vulkan or EGL probes. CDP confirmed the ad
+indicator had cleared, main duration was 1539.921 s, and the platform decoder
+was VaapiVideoDecoder. The maximized viewport (1363×743) delivered 291 of
+303 counted frames in 5.084 s, or 57.2 FPS. The restored viewport
+(1018×727) delivered 290 of 302 counted frames in 5.044 s, or 57.5 FPS.
+The resize transition itself increased the dropped counter from 24 to 48
+while the total advanced from 487 to 580. These are Chrome counters.
+Automated color comparison applies to the local Main10 fixture above.
+The fixed-video run still required the private DRM carrier and temporary
+PRIME mapping. It did not use the official APK entry point.
+
+For the next isolation run the older PRIME-handle shim was removed. The
+small carrier only answers DRM_IOCTL_VERSION for the actual Mali device.
+The private enumeration now describes it as a platform compatibility device,
+with no fabricated PCI slot or vendor IDs. In the tablet guest,
+drmGetDevices2 enumerated one render node (DRM_BUS_PLATFORM, asl-va-carrier).
+
+With the same Gallium candidate and platform carrier, Venus retained
+VaapiVideoDecoder and advanced from 338 to 799 local Main10 video frames
+without increasing its eight cumulative drops. Manet and MaliBridge also
+selected VaapiVideoDecoder. Their seven-point automatic RGB canvas samples
+at 0.5940 and 0.5942 s were within one code value of the FFmpeg reference at
+all measured channels. DRM PRIME handle conversion requests on the Mali carrier
+still fail in the kernel and Zink logs those failures. The tested browser
+uses real exported DMA-BUF FDs and continued decoding in spite of the
+warnings. The private platform carrier is still an isolated launch option.
+
+An Android screenshot taken after restoring the Venus window showed the
+fixed main video and subtitles in the Chrome window. This is a visible
+output check, separate from the frame-rate counters. The platform carrier
+launcher also passed a guest enumeration smoke test and removed its
+temporary mapping directory when the probe exited.
+
+The follow-up Zink patch recognizes the platform carrier by its exact
+driver name and uses Zink's existing no-KMS path for it. Ordinary DRM
+devices retain their existing path. The tablet rebuilt the candidate
+(691ba71812985003365dcb4d981789362a8bc12aa80280f494e467f3143ab956).
+Chrome loaded that binary and used VaapiVideoDecoder for the local Main10
+sample. Seven-point canvas sampling at 0.5805 s stayed within one code
+value at all RGB channels. The log had zero PRIME conversion failures,
+GPU process exits, oversized allocations, or fence-duplication failures
+in that Venus sample. No GEM handles were simulated.
+
+The MaliBridge fixed-page session played pre-roll advertising with VA-API.
+The configured watch window expired before the main video began, so this
+run contributes only the separate local Main10 result.
+
+With the no-KMS carrier build, Manet played the fixed 720p60 main video.
+Both the video ID and 1539.921-second runtime were verified after pre-roll.
+The browser reported VaapiVideoDecoder, the tablet logged ongoing XRing
+AV1 output, and the Android capture showed main video and subtitles after
+restore. A 5.094-second maximized window delivered 301 of 306 counted frames
+(59.1 FPS); a 5.038-second restored window delivered 300 of 302 (59.6 FPS).
+The transition added no drops. The browser log had zero PRIME conversion
+failures, GPU process exits, or native-fence duplication failures.
+
+#### Fixed YouTube main content across three Wayland backends
+
+The same platform carrier, no-KMS Zink candidate and VA build were used
+for all three backends. The main video ID and duration were confirmed,
+pre-roll was excluded, and Chrome reported VaapiVideoDecoder at 720p60.
+Android MediaCodec logs independently confirmed continuing XRing AV1 output.
+
+| Backend | Maximized (1363×743) | Restored (1018×727) | Drops during restore transition |
+| --- | --- | --- | ---: |
+| Manet | 59.1 fps, 5/306 dropped | 59.6 fps, 2/302 dropped | 0 |
+| MaliBridge | 58.0 fps, 9/301 dropped | 59.2 fps, 3/302 dropped | 10 |
+| Venus | 53.7 fps, 31/300 dropped | 59.0 fps, 6/302 dropped | 17 |
+
+Each rate is delivered frames over approximately five seconds of playback,
+using Chrome's counters. The Android captures showed the main video after
+restore. The automatic pixel reference is the local AV1 Main10 fixture.
+These isolated runs do not establish physical-display cadence or CPU
+averages. No PRIME conversion, native-fence duplication, or GPU-process
+exit errors appeared in the three measured browser logs.
+
+#### Runtime Mesa bundle build
+
+The tablet built matching EGL, GLX, Gallium, GBM and dri_gbm from the
+26.3.1 release source with the existing 0006 → 0007 → 0008 Mesa patches
+and both Zink changes above. GLVND was enabled. All five binaries were
+copied to build/venus-wayland-candidate/runtime and their Windows hashes
+matched the tablet. This bundle is staged for isolation and has not
+replaced the APK assets. It contains Zink, so the runtime checks must
+also exercise the distribution's independent software rendering path.
+
+On the tablet, the isolated Chrome Wayland session loaded the runtime
+bundle's EGL, Gallium, GBM and DRI GBM libraries, and the rebuilt Venus
+ICD. CDP confirmed VaapiVideoDecoder on the 640×360 local AV1 Main10
+fixture. Seven RGB samples at 0.546 s stayed within one code value
+of the FFmpeg software reference. No allocation failure or GPU process
+exit was found at startup. This exercises the matched Wayland libraries;
+GLX and software rendering still require separate checks.
+
+The matched runtime bundle also played fixed main content on Venus at
+720p60. Chrome counted 303 frames and dropped 17 over 5.036 seconds
+maximized (56.8 delivered FPS), then counted 300 and dropped 17 over
+5.005 seconds after restore (56.5 delivered FPS). The transition added
+25 drops. This still uses the private platform carrier.
+
+GLX smoke testing in the live Venus KDE session initialized an accelerated
+Mesa 26.3.1 Zink context. Forcing software with the candidate libraries
+still in the search path failed at GLX context creation. The installed
+ASL Mesa bundle returned softpipe under the same software override, and
+the Ubuntu library path separately returned llvmpipe. The next candidate
+therefore includes both Zink and softpipe to preserve the existing ASL
+fallback. No system libraries were replaced.
+
+The Zink + softpipe candidate built successfully. In the same tablet KDE
+Xwayland session, glxinfo confirmed both accelerated Venus through Zink and
+softpipe with LIBGL_ALWAYS_SOFTWARE=1 while the candidate remained on the
+library search path. The five files are staged in
+build/venus-wayland-candidate/runtime-softpipe. The earlier Wayland browser
+checks used the Zink-only candidate; the softpipe build still needs a
+browser regression from the APK launch path.
+
+An APK containing the rebuilt shared graphics assets was installed on
+the tablet. KWin started, but Plasma did not reach plasmashell or KRunner.
+The same failure occurred with the private carrier disabled for KDE,
+so the global carrier mapping was not required to reproduce the failure.
+The APK is retained under build/venus-wayland-candidate for diagnosis.
+The shared assets and session changes were rolled back, the rollback APK
+was installed, and both kwin_wayland and plasmashell resumed. The isolated
+Chrome passes do not qualify this bundle for a shared-asset replacement.
+
+A controlled boot confirmed that the original APK assets start Plasma with
+Venus explicitly selected and codec compatibility enabled. Replacing
+only libvulkan_virtio.so reproduced the missing Plasma panel with the
+original EGL, Gallium and GBM. The failure persisted when the candidate
+returned the original -1 sync sentinel by default, and again when both
+optional X11 DRI3 patches were removed. Neither test candidate was promoted.
+The Xwayland glamor software fallback appeared in both the passing baseline
+and failing runs, so it does not distinguish the regression. Session logs
+6118 (original), 6121 (ICD only), 6124 (sync gated), and 6127 (also without
+optional X11 changes) are retained on the tablet.
+
+The next single-variable build comparison retained the software Wayland
+readback lock patch. That patch alone still left KDE without plasmashell.
+After installing libudev development files in the isolated build directory
+Meson detected libudev and the new ICD linked it, matching the original
+binary's dependency. KDE then launched both KWin and plasmashell. A second
+build with real sync-file export enabled also cold-started Plasma on Venus.
+The APK now packages that ICD with the previous shared EGL/Gallium/GBM
+assets. This fixes the observed KDE startup regression for the ICD
+candidate, but the shared Mesa update and normal Chrome VA launch still
+need device validation.
+
+#### APK desktop launcher
+
+With the libudev-linked Venus ICD, the complete rebuilt shared Mesa
+bundle cold-started KWin and Plasma. Chrome launched from the KDE panel
+with the existing video compatibility setting enabled. The generated
+desktop entry runs the shared VA carrier launcher, and process maps
+confirmed the carrier in Chrome with no carrier in plasmashell. The
+launcher defers to a usable real render node when present. It maps Mali
+only for application children and creates no kernel DRM device.
+The installed build selected c2.xring.av1.decoder on the 640×360 local
+fixture from the panel icon with no additional Chrome test flags.
+After relocating the launcher to the standard desktop asset installer,
+an APK overwrite and a second icon launch reproduced the same result.
+The following measurements use the installed APK launcher and a temporary Chrome profile for CDP.
+
+#### Installed APK fixed-video verification
+
+The KDE panel launch verified the production entry point. A temporary Chrome
+profile invoked the same installed carrier with local-only CDP for counters;
+no decoder, GPU or render-node test arguments were supplied. The fixed main
+video (2C8zYFArnKY, duration 1539.921 seconds, ad indicator clear) selected
+720p60 on all three backends. Android independently logged continued
+c2.xring.av1.decoder output for each run. A prior isolated run on each backend
+also captured the Android surface showing the main video after restore.
+
+| Backend | Maximized (1363×743) | Restored (1018×727) | Drops during restore |
+| --- | --- | --- | ---: |
+| Manet | 58.3 fps, 9/305 dropped | 59.9 fps, 0/301 dropped | 3 |
+| MaliBridge | 59.6 fps, 3/303 dropped | 59.6 fps, 3/303 dropped | 3 |
+| Venus | 55.3 fps, 22/297 dropped | 54.5 fps, 29/304 dropped | 21 |
+
+Rates are calculated from Chrome's delivered-frame counters over about five
+seconds of media time. They do not measure physical display cadence. The
+720p60 comparisons do not qualify 1080p60. Venus retained more drops than
+the other backends, particularly across the resize transition. CPU spot
+samples are percentages of one core. On Venus the ASL graphics process was
+30–34%, Codec2 31–33%, KWin 21–22%, and the combined renderer servers 31–38%.
+A Manet sample showed ASL graphics at 33%, KWin at 15%, and the hottest Chrome
+process at 96%. On MaliBridge, the sampled ASL graphics process was 33%,
+KWin 15–20%, the Vulkan bridge 26–31%, and the hottest Chrome process 35–37%.
+These are spot samples with scrcpy active, rather than process averages
+across the five-second comparison windows.
+
+The 640×360 AV1 Main10 reference was sampled automatically at seven RGB
+positions on each backend from the decoded video around PTS 0.57–0.59 s.
+All positions matched the reference color classes. The largest channel
+delta from the software FFmpeg reference was 1/255 on Manet and Venus and
+14/255 on MaliBridge. The latter was confined to one sample, next to a
+moving pattern. These are browser video pixel samples; physical display
+color is covered separately by the Android captures in the VVC checks.
+
+#### Venus vs Manet Wayland cadence follow-up
+
+A repeat of the fixed 720p60 YouTube main content with the installed APK
+reproduced the gap. Venus delivered 269 of 300 frames in 5.010 s maximized
+(53.7 FPS) and 284 of 300 in 4.955 s restored (57.3 FPS), with 22 additional
+drops across restore. Manet delivered 301 of 301 in 5.014 s maximized
+(60.0 FPS) and 301 of 301 in 5.011 s restored (60.1 FPS), with 3 across
+restore. These are Chrome playback counters, not display timings.
+
+Matched Perfetto captures of the two runs had 99 (Venus) and 100 (Manet)
+AV1 Codec2 callback gaps greater than 25 ms. Mean callback gaps were 16.26
+and 16.59 ms. ASL SurfaceView setBuffer gaps exceeded 25 ms 104 times on
+Venus (790 gaps) and 39 times on Manet (818 gaps). The trace establishes
+a larger cadence difference downstream of the codec callback. It does
+not establish that DMA-BUF import caused it. FrameTimeline did not
+attribute actual frames to the ASL SurfaceView in this capture. The
+SurfaceView transaction counts were kept separate from physical presents;
+two running scrcpy virtual displays also had independent present events.
+The traces are retained locally as asl-venus-main.pftrace and
+asl-manet-playing.pftrace. Per-buffer correlation still needs the VA
+export token/inode, Venus import and fence timestamps, and the physical
+display's completed present for the matching ASL buffer.
+
+#### Chrome video flicker on Manet
+
+An eight-second Android screenrecord captured 496 frames from the fixed
+YouTube main content in the running Manet session. At capture frames
+426–429 the video changed from a close-up to a snow scene and immediately
+returned to the close-up. Strong adjacent-frame differences recurred
+around frames 436–440. Browser controls, sidebar and KDE panel stayed in
+place. Whole-frame black detection found no transitions. In a separate
+paused capture (76 frames), no pixel in the 80×54 analysis raster changed
+by more than 32 luminance levels between adjacent frames. The recording
+uses Android screenrecord independently of the PC scrcpy viewer. It
+confirms a video-region image alternation in the Android capture path,
+but it does not identify whether the coded content, decoded surface
+ordering, or a reused rendering buffer first introduced it. The playback
+cadence optimization is deferred.
+
+#### Chrome AV1 flicker software and VA pixel comparison
+
+The same Chrome build in the same Manet KDE session played seconds
+350–382 of YouTube main video 2C8zYFArnKY at 1280×720. A temporary
+profile with accelerated video decode disabled reported Dav1dVideoDecoder.
+Automatic Android recording analysis compared 80×54 luminance thumbnails
+inside the video rectangle. With a return-to-previous-frame detector
+(two adjacent mean differences above 10, outer difference below 40% of
+the smaller jump), hardware recorded 268 candidates in 1945 frames and
+software recorded none in 603 frames. The software run captured fewer
+frames, so a second test sampled the decoded video via requestVideoFrameCallback
+and a small canvas, before desktop composition. At the same media times
+(350–362 s), hardware had 113 of 710 candidates and software had 0 of 204.
+
+An isolated libva probe recorded the MediaCodec return token, VA surface
+ID, DMA-BUF inode and a 16×9 luma grid when the driver marked a surface
+ready. Chrome exported a pool of DMA-BUFs before decode and reused those
+imports. In the 350–358 s instrumented run, 535 nearby ready samples
+contained no spatially uniform luma grid. Five browser samples, including
+350.283–350.317 s, were uniformly luma 97. Nearby VA samples for tokens
+344 and 345, surfaces 3 and 17, inodes 1577450 and 1577514, had nonuniform
+luma. These are neighboring ready samples, not proven identities of the
+browser's bad frames. The artifact is already visible at Chrome video
+sampling, before the KDE/Android display step. The remaining distinction
+is whether a sampled cached import refers to the wrong producer
+generation, whether an intermediate GPU copy is stale, or whether another
+surface carries incorrect content. The traces do not establish the exact
+renderer resource corresponding to the bad browser PTS. No production
+driver change was made based on the incomplete correlation.
+
+#### Chrome AV1 Vulkan resource follow-up
+
+An isolated Vulkan layer recorded imported DMA-BUF inode, VkDeviceMemory,
+VkImage binding and image-copy source/destination. It forwarded creation
+and copy arguments unchanged. During a short playback run it joined 24
+of 31 VA-exported inodes to 40 Vulkan images and recorded four image
+copies from VA-backed images. For example, VA token 1 / surface 1 /
+inode 1662102 bound to image 0x2c02622000 and was copied to 0x2c01970000.
+These identities are from the early run, before the KDE compositor
+restarted and Chrome lost its Wayland connection. They do not identify
+the destination sampled at 350.283 s. The next isolated profile reached
+YouTube LOGIN_REQUIRED (anti-bot sign-in prompt) with no playable media,
+so the exact PTS capture did not complete. The local trace is retained
+as asl-flash-vk-chain.log.
+
+A separate build changed only the diagnostic VA allocation heap from
+system to system-uncached. At 350–358 s of the same 720p main content, the
+cached control had 85 video-sampling reversal candidates in 458 frames
+and five uniform-luma samples. The uncached build had 80 candidates in
+466 frames and no uniform-luma samples in that round. The different
+heap did not resolve the visible reversal. This is one run per heap,
+so the uniform-color difference by itself does not establish causality.
+Neither diagnostic change was added to the APK.
+
+#### Chrome flicker from the previously working profile
+
+The existing Manet test profile was reopened after the previous Chrome
+process exited; no additional profile was created. The normal launcher
+played the 1539.921 s main content and reproduced the fault after seeking
+to 350 s. The Chrome trace linked PTS 350283266 us from
+VideoDecoderPipeline::OnFrameDecoded through VideoFrameSubmitter to
+VideoResourceUpdater::ObtainFrameResource, with NV12/ExtSamplerOn.
+At PTS 350333316 us the sampled image changed and returned with a mean
+luma difference of 55.7 in each direction and identical outer samples.
+This capture showed 67 reversal candidates in 476 browser samples.
+The 350.283 s sample was not a uniform frame in this run.
+
+The same profile was reopened with the isolated VA-only probe. The
+browser trace and driver log were related by a realtime clock marker.
+Around the eight-second sampling interval the VA log recorded 618
+ready events on 24 inodes; the per-inode ready count distinguishes
+successive writes to a reused DMA-BUF. Browser samples at 350.299950 s
+and 350.316633 s again showed an immediate reversal. A subsequent
+nine-second Android recording yielded 79 candidates in 553 captured
+frames with the stable outside region unchanged at the listed events.
+This is a baseline capture, not a post-fix validation.
+
+Chrome's built-in trace exposes media PTS and the MailboxVideoFrameConverter
+label, but it did not expose the actual mailbox value on these video
+events. The VA log identifies nearby buffer generations, but temporal
+proximity alone cannot identify the sampled generation. The earlier
+Vulkan-layer launch with this profile terminated at startup. The same
+profile launched with either the standard configuration or the VA-only
+probe. An exact before/after GPU pixel pair was therefore not obtained
+for the bad frame, and no production changes were applied.
+
+#### Chrome flicker across main content and advertising
+
+The existing Chrome process (PID 26075) stayed open. Browser-side sampling
+found temporal image reversals far beyond the original range. The
+1280×720 tests counted 26 of 347 samples at 60–66 s, 25 of 413 at
+780–787 s and 35 of 414 at 1350–1357 s. An ad interrupted a separate seek;
+its first 12 s had 4 of 282 candidates and Chrome reported platform VA
+decode. None of the sampled sequences had decreasing media timestamps.
+This establishes repeated image-content reversals even with forward
+presentation timestamps. It does not establish the generation of the
+surface actually sampled.
+
+The isolated Mesa 26.3.1 build adds optional ASL_ZINK_FRAME_PROBE logging
+to Zink's DMA-BUF import and plain R8 copy. It records inode/Vulkan image
+identity and 16 luma samples before and after copying the same region.
+The probe does synchronous GPU reads and can change scheduling, so it is
+a diagnostic build only. On the tablet, a separate Wayland GL client on
+Manet reimported no buffers between the three writes to one R8 DMA-BUF.
+The import and destination Vulkan image identities stayed fixed. All
+three generations had distinct luma samples matching before and after
+copy, and all 230400 output pixels matched per generation. The controlled
+client serialized producer and consumer and does not reproduce Chrome's
+asynchronous reference-surface scheduling.
+
+The running Chrome GPU process had already mapped the installed Mesa
+library. The probe was neither hot-loaded into that process nor installed
+over the shared KDE libraries. The per-PTS Chrome buffer generation and
+before/after GPU pixels remain unverified. The production runtime and
+browser configuration were not modified during this check.
+
+#### Offline reproduction in the existing Chrome process
+
+The same Chrome PID also reproduced the fault with the local six-second
+640×360 AV1 alt-ref fixture altref.mp4 on loopback. Chrome reported
+VaapiVideoDecoder and a platform decoder for the fixture. Of 169 browser
+video samples, 22 were uniformly luma 97. The software FFmpeg decode
+produced 180 frames from the file. This provides a reproducible input
+independent of YouTube, ads, or its login prompt. The 48×27 browser
+and FFmpeg thumbnails use different resampling, so raw per-pixel mean
+differences alone are not an exact frame oracle. The uniform-luma
+samples are the useful signal for this contrast.
+
+A debugger attach to the running GPU process detached cleanly. The guest
+could not read its /proc/PID/mem to insert software breakpoints. A bounded
+hardware-breakpoint run at the Zink import and copy-region entry points
+did not capture a matching call during the seek. It yielded no extra
+resource or pixel correlation. The isolated source probe remains the
+reproducible instrumentation for new test processes.
+
+#### Live Zink sampler identity and offline reference
+
+The local alt-ref fixture also ran with the existing Chrome process.
+In a steady repeat, 180 VA-ready sample grids across 25 DMA-BUF inodes
+each matched a software-decoded Y grid exactly. A first Chrome readback
+pass had 22 flat samples of 169. Four subsequent local seek rounds had
+zero flat samples across 696 sampled frames. The initial flat readback
+is intermittent; the local file alone is not an acceptance substitute
+for the repeated scene reversals on the YouTube main content.
+
+A short-lived ASL guest-library substitution loaded the diagnostic
+Gallium build in Chrome's GPU child and retained browser PID 26075,
+the same profile and the open playback tab. The shared guest library
+was restored to SHA-256
+40380f5eac9bb2a2403c37b4628fd06f4be4922b110b7e03e5b841585d858281.
+The Zink probe captured separate direct R8 and R8G8 video sampler
+bindings. In the 350–358 s capture, 940 luma bind events joined by
+Vulkan image and object to imported inodes and a VA-ready generation.
+No instrumented plain R8 image copy or DMA-BUF blit occurred in the
+video sample window. These video planes are sampled directly in this
+route. Unrelated BGRA blits did appear.
+
+For PTS 350.316633 s the closest nearby VA pixel match came from surface
+14, token 562, inode 1701638, generation 30 within the retained log,
+bound as Vulkan image 0x1c05226000. That bind was about 2 ms before
+browser readback. Its thumbnail was 3.0 luma levels different from
+the sampled browser image. The same browser sample was 63.3 levels
+from the nearest software PTS, and resembled a later scene around
+354.004 s. At PTS 350.233216 s, surface 20 / token 588 / inode 1701962 /
+generation 9 was a similarly close candidate. These matches make a
+standalone GPU copy corruption less likely. They remain pixel-and-time
+correlations, without a Chrome mailbox ID for a mathematically unique
+match or GPU readback at the input binding.
+
+A further GPU-child reload disabled hardware decode for the current
+Chrome instance after three controlled exits. The browser was kept
+open and CDP reported Dav1dVideoDecoder for the current playback.
+The one-shot synchronous sampler readback could not acquire a hardware
+video frame after that fallback. No stock ASL code, browser settings,
+or Android permissions were modified. The candidate still needs
+readback of the bound planes and comparison of the chosen VA surface
+with the expected AV1 reference before a production fix can be judged.
+
+#### AV1 cached DMA-BUF readiness fix and tablet acceptance
+
+The observed path binds the VA-backed NV12 planes directly for sampling.
+The driver previously returned from vaEndPicture with these surfaces
+pending and deferred receiving the decoder output until another VA call.
+A client reusing an already exported DMA-BUF can sample it without such
+a call, exposing the previous generation of that inode. This explains
+the forward PTS sequence with visually old frames. The result is also
+consistent with Chromium's SurfaceReady path emitting a FrameResource
+without synchronizing the surface there and its AV1 show-existing path
+reusing the referenced picture.
+
+The VA driver now completes visible AV1 output, including materialized
+showable reference frames, before returning a successful submission
+for a pre-exported backing on the standard VA path. The limit is the
+existing VA sync timeout and failures are propagated. Hidden pictures
+without an output request stay asynchronous. The existing complete-OBU
+path and paths without early DMA-BUF export retain their existing
+submission contract. The correction is in the ASL VA-API driver and
+applies without inspecting client identity.
+
+A standalone tablet harness pre-exported 24 VA surfaces and submitted
+single-frame AV1 OBUs from the existing 8-bit IVF and alt-ref fixture.
+The original driver returned 24 and 180 output surfaces pending,
+respectively. The candidate returned all 24 and 180 ready, with zero
+output surfaces pending. The alt-ref run also submitted 12 hidden
+pictures without display output. Neither run needed an artificial
+end-of-stream signal.
+
+The debug APK was rebuilt offline and installed over the existing app.
+The on-device VA driver SHA-256 matched the APK asset
+cc0d2dbf9130dabe2271927886b96bbf893cc4cf68272261038c74e5d20f1bc2.
+The existing Chrome profile was reopened after the APK update recycled
+the graphics session. No additional profile or browser changes were
+made. Manet Chrome reported VaapiVideoDecoder, and Android codec logs
+confirmed continuing c2.xring.av1.decoder output for the 720p60 main
+content.
+
+| Same-video region | Browser pixel samples | Reversal candidates | Uniform-luma samples |
+| --- | ---: | ---: | ---: |
+| 60–67 s | 413 | 0 | 0 |
+| 350–357 s | 416 | 0 | 0 |
+| 780–787 s | 418 | 0 | 0 |
+| 1350–1357 s | 419 | 0 | 0 |
+
+A 32-second continuous Android recording after seeking to 350 s had zero
+reversal candidates in 1928 frames, versus 268 in 1945 frames with the
+same recording and detection settings before the fix. The fixture
+AV1 Main10 seven-point RGB check matched the software reference within
+one level per channel and still used VA decoding. This acceptance
+addresses image content, without making an Android physical FPS claim.
+
+The same clip was also sampled in software decode after the diagnostic
+GPU fallback. Among exact common PTS, the median luma-thumbnail
+difference from that software run fell from 31.69 before the fix to
+9.55 after it. The post-fix set had 0 of 102 matches above a 15-level
+mean difference, versus 105 of 124 before. These are thumbnail
+comparisons, not exact pixel hashes.
+
+A post-fix advertisement at 1280×720 reported a platform VA decoder
+and yielded 145 browser samples from 0.918 to 7.299 s with zero
+reversal candidates and zero flat samples. Another navigation was
+served no ad and was excluded. The FFmpeg VA regression with the
+installed driver passed both depths for 24-frame single-run, 48-frame
+loop, and 17-frame seek, with frame hashes and PTS equal to their
+software references.
+
+#### Venus and MaliBridge regression of AV1 buffer readiness
+
+The Xiaomi tablet ran the same installed ASL build and existing Chrome
+profile in fresh KDE Wayland sessions. Chrome GPU information verified
+Mesa 26.3.1 Zink on Virtio-GPU Venus with Mali, and Zink on Mali through
+the MaliBridge session. Both played the same YouTube main video
+2C8zYFArnKY at 720p60 after seeking to 350 s, reported
+VaapiVideoDecoder and a platform video decoder, and emitted continuous
+c2.xring.av1.decoder output in Android logs.
+
+| Backend | Continuous Android recording | Captured frames checked | Reversals | Black video samples | AV1 Main10 RGB max channel error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Venus | 13.98 s | 842 | 0 | 0 | 1/255 |
+| MaliBridge | 14.00 s | 892 | 0 | 0 | 1/255 |
+
+The final recordings were taken with the YouTube tab visible and focused,
+and thumbnails from both recordings confirm the same main-video scene.
+Previous attempts that changed the foreground tab were excluded. Frame
+counts refer to the screen recording only. Reversal detection is the
+existing adjacent-frame luma check. Black detection covers the video
+region. RGB is an automated seven-point check of the local Main10
+reference with VA active, not a color reference for the YouTube stream.
+
+The validated driver remains in the common runtime assets. The release
+build completed with assembleRelease --offline. Both the release APK
+and the installed debug test build package the same VA binary
+(SHA-256 cc0d2dbf9130dabe2271927886b96bbf893cc4cf68272261038c74e5d20f1bc2).
+The release artifact is app/build/outputs/apk/release/app-release-unsigned.apk.
+
+#### Signed ASL 0.1.9 final-icon smoke test
+
+The Release artifact was signed with the same certificate as the
+installed ASL package and installed with Android's replace operation.
+The tablet reported version 0.1.9, code 10. Chrome was launched from
+the KDE panel using its regular profile and production launcher. After
+pre-roll, the Android screen showed the fixed Oymyakon main video
+(2C8zYFArnKY) with normal picture and subtitles. Device MediaCodec
+logged repeated c2.xring.av1.decoder output during main playback.
+The earlier automatic Venus and MaliBridge validations were completed
+with the identical VA driver. The signed-package check was a short
+picture and hardware-decode smoke test.

@@ -1,0 +1,40 @@
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 0de19b3..ec69afa 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -664,7 +664,7 @@ find_good_mod(struct zink_screen *screen, VkImageCreateInfo *ici, const struct p
+    for (unsigned i = 0; i < modifiers_count; i++) {
+       bool need_extended = false;
+ 
+-      if (modifiers[i] == DRM_FORMAT_MOD_LINEAR)
++      if (modifiers[i] == DRM_FORMAT_MOD_LINEAR || modifiers[i] == DRM_FORMAT_MOD_INVALID)
+          continue;
+ 
+       VkFormatFeatureFlags feats = find_modifier_feats(prop, modifiers[i]);
+@@ -1676,6 +1676,26 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
+          mesa_loge("zink: refusing to create possibly-srgb dmabuf due to missing driver support: %s not supported!", util_format_name(srgb));
+          return roc_fail_and_free_object;
+    }
++   /* An import must keep the exporter layout. For new images, submit the
++    * modifier negotiated for this exact usage and set of image flags.
++    */
++   if (winsys_modifier && (ici.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++                           mod != alloc_info->whandle->modifier))
++      return roc_fail_and_free_object;
++
++   if (ici.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && !alloc_info->whandle) {
++      if (mod == DRM_FORMAT_MOD_INVALID)
++         return roc_fail_and_free_object;
++
++      bool offered = false;
++      for (int i = 0; i < modifiers_count; i++)
++         offered |= modifiers[i] == mod || modifiers[i] == DRM_FORMAT_MOD_INVALID;
++      if (!offered)
++         return roc_fail_and_free_object;
++
++      modifiers = &mod;
++      modifiers_count = 1;
++   }
+    struct image_pnext_state pnext_state;
+    setup_image_pnext(screen, templ, obj, alloc_info, &ici, mod, winsys_modifier,
+                      modifiers, modifiers_count, &pnext_state);

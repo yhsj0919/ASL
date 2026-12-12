@@ -1,4 +1,4 @@
-"""Validate the ASL MediaCodec transport with a complete HEVC MP4 bitstream."""
+"""Validate the ASL MediaCodec transport with a complete HEVC or VVC MP4 bitstream."""
 import array
 import fcntl
 import json
@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from fractions import Fraction
 
@@ -24,6 +25,27 @@ def read_mp4(path):
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams",
         "-show_packets", "-show_data", "-of", "json", path]))
     video = probe["streams"][0]
+    if video["codec_name"] == "vvc":
+        # Preserve the container's packet timestamps. The raw muxer keeps
+        # decode order, and each parsed access unit must match a source packet.
+        with tempfile.TemporaryDirectory(prefix="asl-vvc-") as directory:
+            annex = os.path.join(directory, "stream.vvc")
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0",
+                "-c", "copy", "-bsf:v", "vvc_mp4toannexb", "-f", "vvc", annex
+            ], check=True)
+            raw = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_packets", "-show_data", "-of", "json", annex
+            ]))["packets"]
+        if len(raw) != len(probe["packets"]):
+            raise ValueError("VVC access units do not match the MP4 packet count")
+        time_base = Fraction(video["time_base"])
+        return video, [
+            (round(int(packet["pts"]) * time_base * 1_000_000), unhex(unit["data"]))
+            for packet, unit in zip(probe["packets"], raw)
+        ]
+    if video["codec_name"] != "hevc":
+        raise ValueError("Expected an HEVC or VVC video stream")
     config = unhex(video["extradata"])
     length_size = (config[21] & 3) + 1
     headers = bytearray()
@@ -59,6 +81,10 @@ def decode(path, output):
     video, packets = read_mp4(path)
     width, height = video["width"], video["height"]
     p010 = video["pix_fmt"] == "yuv420p10le"
+    vvc = video["codec_name"] == "vvc"
+    if vvc and not p010:
+        raise ValueError("The bridge supports VVC Main10 P010 output")
+    codec = 7 if vvc else (2 if p010 else 1)
     stride = width * (2 if p010 else 1)
     frame_bytes = stride * height * 3 // 2
     allocation = bytearray(struct.pack("=QIIQ", frame_bytes, 0, os.O_RDWR | os.O_CLOEXEC, 0))
@@ -74,7 +100,7 @@ def decode(path, output):
                 open(output, "wb") as decoded:
             channel.settimeout(5)
             channel.connect(os.environ["DD_VENC_SOCKET"])
-            send_fd(channel, struct.pack("=8I", 6, 2 if p010 else 1, width, height,
+            send_fd(channel, struct.pack("=8I", 6, codec, width, height,
                                          stride, height, 1, capacity), staging)
             assert struct.unpack("=IiI", channel.recv(12)) == (9, 0, 0)
             send_fd(channel, struct.pack("=3I", 7, 0, frame_bytes), capture)

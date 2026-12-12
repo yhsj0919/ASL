@@ -21,6 +21,11 @@ class GpuYuvTransfer {
     VkCommandPool commands{};
     VkCommandBuffer command{};
     VkFence fence{};
+    struct LinearPlane {
+        VkDeviceSize pitch{}, offset{}, alignment{}, size{};
+    };
+    uint32_t linear_width{}, linear_height{};
+    LinearPlane linear_planes[2]{};
     static constexpr auto dma = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
     static constexpr VkImageSubresourceRange color_range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     struct Source {
@@ -213,6 +218,51 @@ public:
             vkDestroyDevice(device,nullptr);
         }
         if (instance) vkDestroyInstance(instance,nullptr);
+    }
+
+    bool can_sample_linear_p010(uint32_t width, uint32_t height, uint32_t pitch,
+                                uint32_t uv_offset, uint32_t size) {
+        if (!p010 || !device || !width || !height || (width | height) & 1) return false;
+        if (width != linear_width || height != linear_height) {
+            linear_width = width;
+            linear_height = height;
+            for (unsigned i = 0; i < 2; ++i) {
+                auto &plane = linear_planes[i];
+                plane = {};
+                VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                ci.imageType = VK_IMAGE_TYPE_2D;
+                ci.format = i ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R16_UNORM;
+                ci.extent = {width >> i, height >> i, 1};
+                ci.mipLevels = ci.arrayLayers = 1;
+                ci.samples = VK_SAMPLE_COUNT_1_BIT;
+                ci.tiling = VK_IMAGE_TILING_LINEAR;
+                ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                           VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+                VkImage image{};
+                if (vkCreateImage(device, &ci, nullptr, &image) != VK_SUCCESS) continue;
+                VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+                VkSubresourceLayout layout{};
+                VkMemoryRequirements requirements{};
+                vkGetImageSubresourceLayout(device, image, &sub, &layout);
+                vkGetImageMemoryRequirements(device, image, &requirements);
+                vkDestroyImage(device, image, nullptr);
+                // Check the texel range of the existing DMA-BUF. A private Vulkan
+                // allocation may reserve additional space beyond that range.
+                plane = {layout.rowPitch, layout.offset, requirements.alignment, layout.size};
+            }
+        }
+        const VkDeviceSize offsets[]{0, uv_offset};
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto &plane = linear_planes[i];
+            if (pitch != plane.pitch || !plane.alignment || !plane.size ||
+                offsets[i] < plane.offset) return false;
+            const VkDeviceSize bind_offset = offsets[i] - plane.offset;
+            const VkDeviceSize limit = i ? size : uv_offset;
+            if (bind_offset % plane.alignment || bind_offset > limit ||
+                plane.size > limit - bind_offset) return false;
+        }
+        return true;
     }
 
     bool write(AHardwareBuffer *ahb,int fd,uint32_t w,uint32_t h,uint32_t stride,uint32_t rows) {
