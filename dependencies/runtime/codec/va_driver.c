@@ -24,14 +24,14 @@
 
 enum { MAX_SURFACES = VDEC_MAX_SURFACES, MAX_CONTEXTS = 8, MAX_BUFFERS = 256, MIN_DIMENSION = 16, MAX_DIMENSION = 4096, PACKET_CAPACITY = 8 * 1024 * 1024 };
 enum { SURFACE_FREE, SURFACE_IDLE, SURFACE_PENDING, SURFACE_READY, SURFACE_FAILED, SURFACE_REFERENCE_ONLY };
-static const VAProfile profiles[] = {VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High, VAProfileHEVCMain, VAProfileHEVCMain10, VAProfileVP9Profile0, VAProfileVP9Profile2, VAProfileAV1Profile0, VAProfileVVCMain10};
+static const VAProfile profiles[] = {VAProfileH264ConstrainedBaseline, VAProfileH264Main, VAProfileH264High, VAProfileHEVCMain, VAProfileHEVCMain10, VAProfileVP9Profile0, VAProfileVP9Profile2, VAProfileAV1Profile0, VAProfileVVCMain10, VAProfileH264High10};
 enum { AV1_MAIN10_CONFIG = sizeof(profiles)/sizeof(*profiles), AV1_AUTO_CONFIG };
 
 static VAProfile config_profile(VAConfigID id) {
     return id>=AV1_MAIN10_CONFIG ? VAProfileAV1Profile0 : profiles[id];
 }
 static unsigned rt_format(VAProfile p) {
-    return (p == VAProfileHEVCMain10 || p == VAProfileVP9Profile2 || p == VAProfileVVCMain10) ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+    return (p == VAProfileHEVCMain10 || p == VAProfileVP9Profile2 || p == VAProfileVVCMain10 || p == VAProfileH264High10) ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
 }
 static unsigned config_rt_format(VAConfigID id) {
     if (id==AV1_AUTO_CONFIG) return VA_RT_FORMAT_YUV420|VA_RT_FORMAT_YUV420_10;
@@ -117,6 +117,9 @@ static bool profile_enabled(VAProfile profile) {
         option=getenv("ASL_VVC_VA_MAIN10");
         break;
     }
+    case VAProfileH264High10:
+        option=getenv("ASL_H264_VA_HIGH10");
+        break;
     case VAProfileHEVCMain:
         option=getenv("ASL_HEVC_VA_MAIN");
         break;
@@ -316,6 +319,7 @@ static VAStatus create_context(VADriverContextP ctx, VAConfigID config, int w, i
     if (profile==VAProfileAV1Profile0 && !count) format=0;
     unsigned bytes=sample_bytes(format);
     unsigned codec=profile==VAProfileAV1Profile0 ? (bytes==2 ? VDEC_AV1_MAIN10 : VDEC_AV1_MAIN8) :
+        profile==VAProfileH264High10 ? VDEC_H264_HIGH10 :
         profile==VAProfileVVCMain10 ? VDEC_VVC_MAIN10 : profile==VAProfileHEVCMain10 ? VDEC_HEVC_MAIN10 :
                    profile==VAProfileHEVCMain ? VENC_HEVC :
         profile==VAProfileVP9Profile0 ? VDEC_VP9_PROFILE0 :
@@ -803,6 +807,11 @@ static VAStatus render(VADriverContextP ctx,VAContextID id,VABufferID *ids,int c
             }
             if (b->size!=sizeof(c->picture) || b->count!=1) return VA_STATUS_ERROR_INVALID_PARAMETER;
             memcpy(&c->picture,b->data,sizeof(c->picture));
+            if (c->profile==VAProfileH264High10 &&
+                (c->picture.bit_depth_luma_minus8!=2 ||
+                 c->picture.bit_depth_chroma_minus8!=2 ||
+                 c->picture.seq_fields.bits.chroma_format_idc!=1))
+                return VA_STATUS_ERROR_DECODING_ERROR;
             c->have_picture=1;
             break;
         case VAIQMatrixBufferType:

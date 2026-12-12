@@ -221,9 +221,6 @@ if [[ ( "$backend" == manet || "$backend" == malibridge || "$backend" == venus )
     export ASL_TEST_VA_MALI_CARRIER=1
     # Xwayland has no DRM render node. Use Vulkan WSI for the Zink X11 drawable.
     export LIBGL_KOPPER_DRI2="${LIBGL_KOPPER_DRI2:-1}"
-    if [[ "$backend" == manet || "$backend" == venus ]]; then
-        export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_VA_EGL_VENDOR"
-    fi
 elif [[ -n "${ASL_VA_LIBRARIES:-}" ]]; then
     unset DD_VENC_SOCKET LIBVA_DRIVER_NAME LIBVA_DRIVERS_PATH
 fi

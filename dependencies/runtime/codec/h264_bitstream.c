@@ -57,6 +57,9 @@ static unsigned int derive_profile_idc(VAProfile profile,
     unsigned int bd_luma = pp->bit_depth_luma_minus8;
     unsigned int bd_chroma = pp->bit_depth_chroma_minus8;
 
+    if (profile == VAProfileH264High10)
+        return 110;
+
     /* 非 4:2:0 或非 8-bit 只能用 High 系列表达。 */
     if (chroma != 1 || bd_luma != 0 || bd_chroma != 0)
         return 100;
@@ -326,8 +329,11 @@ static size_t build_pps_rbsp(const VAPictureParameterBufferH264 *pp,
 
     dmd_bw_put_flag(&bw, pp->pic_fields.bits.weighted_pred_flag);  /* A */
     dmd_bw_put_bits(&bw, pp->pic_fields.bits.weighted_bipred_idc, 2); /* A */
-    dmd_bw_put_se(&bw, pp->pic_init_qp_minus26);                   /* A */
-    dmd_bw_put_se(&bw, pp->pic_init_qs_minus26);                   /* A */
+    // VA decode clients submit the depth-biased quantizer. PPS syntax uses
+    // the unbiased value, with the decoder applying QpBdOffsetY separately.
+    const int qp_bd_offset = 6 * pp->bit_depth_luma_minus8;
+    dmd_bw_put_se(&bw, pp->pic_init_qp_minus26 - qp_bd_offset);
+    dmd_bw_put_se(&bw, pp->pic_init_qs_minus26 - qp_bd_offset);
     dmd_bw_put_se(&bw, pp->chroma_qp_index_offset);                /* A */
     /* A */
     dmd_bw_put_flag(&bw, pp->pic_fields.bits.deblocking_filter_control_present_flag);

@@ -27,6 +27,7 @@ internal object HostVideoCodecs {
             .toSet()
 
     private val vaProfiles by lazy {
+        val avc = decoderProfiles(MediaFormat.MIMETYPE_VIDEO_AVC)
         val vp9 = decoderProfiles(MediaFormat.MIMETYPE_VIDEO_VP9)
         val hevc = decoderProfiles(MediaFormat.MIMETYPE_VIDEO_HEVC)
         val vvc = decoderProfiles(VVC_MIME)
@@ -37,6 +38,7 @@ internal object HostVideoCodecs {
             ) {
                 put("ASL_EXPERIMENTAL_AV1_VA", "1")
             }
+            if (MediaCodecInfo.CodecProfileLevel.AVCProfileHigh10 in avc) put("ASL_H264_VA_HIGH10", "1")
             if (VVC_MAIN10_PROFILE in vvc) put("ASL_VVC_VA_MAIN10", "1")
             if (MediaCodecInfo.CodecProfileLevel.VP9Profile0 in vp9) put("ASL_VP9_VA_PROFILE0", "1")
             if (MediaCodecInfo.CodecProfileLevel.VP9Profile2 in vp9) put("ASL_VP9_VA_PROFILE2", "1")

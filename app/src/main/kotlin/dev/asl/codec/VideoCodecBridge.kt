@@ -12,7 +12,6 @@ internal class VideoCodecBridge private constructor(private val socket: File, pr
         "LIBVA_DRIVER_NAME" to "asl",
         "LIBVA_DRIVERS_PATH" to libraries.path,
         "ASL_VA_LIBRARIES" to libraries.path,
-        "ASL_VA_EGL_VENDOR" to File(libraries, "egl.json").path,
     ) + HostVideoCodecs.vaProfileEnvironment()
 
     fun close() = release()
@@ -41,7 +40,7 @@ internal class VideoCodecBridge private constructor(private val socket: File, pr
             val updated = File(context.applicationInfo.sourceDir).lastModified()
             val socket = File(context.cacheDir, "asl-codec-${android.os.Process.myPid()}.sock")
             try {
-                for (name in listOf("libva-wayland.so.2", "libva-drm.so.2", "libEGL_mesa.so.0.0.0", "asl_drv_video.so", "libasl-vvc-bridge.so", "libasl-va-carrier.so")) {
+                for (name in listOf("libva-wayland.so.2", "libva-drm.so.2", "asl_drv_video.so", "libasl-vvc-bridge.so", "libasl-va-carrier.so")) {
                     val target = File(libraries, name)
                     if (target.isFile && target.lastModified() >= updated) continue
                     val staged = File.createTempFile("codec-", ".tmp", libraries)
@@ -54,10 +53,6 @@ internal class VideoCodecBridge private constructor(private val socket: File, pr
                         staged.delete()
                     }
                 }
-                val manifest = org.json.JSONObject()
-                    .put("file_format_version", "1.0.0")
-                    .put("ICD", org.json.JSONObject().put("library_path", File(libraries, "libEGL_mesa.so.0.0.0").path))
-                File(libraries, "egl.json").writeText(manifest.toString())
                 System.loadLibrary("aslcodec")
                 if (!nativeStart(socket.path)) return null
                 return VideoCodecBridge(socket, libraries).also { active = it; users = 1 }

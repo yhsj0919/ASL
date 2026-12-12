@@ -4268,3 +4268,30 @@ logged repeated c2.xring.av1.decoder output during main playback.
 The earlier automatic Venus and MaliBridge validations were completed
 with the identical VA driver. The signed-package check was a short
 picture and hardware-decode smoke test.
+
+
+### 2026-12-12 · H.264 High 10 VA-API 与杜比视界边界
+
+ASL 的 VA 驱动新增 H.264 High 10 的 4:2:0 10-bit 解码入口。驱动重建 SPS/PPS 时写入 High 10 profile，并还原 VA 客户端按位深偏移后的 PPS 初始 QP/QS。会话开启视频硬件兼容模式、Android 硬解码器公布 AVC High 10 时，ASL 发布该 profile，并沿用玄戒 MediaCodec 和现有 P010 DMA-BUF 链路。
+
+小米平板使用此前验证过的 1920×1080p30、带 B 帧的 High 10 素材。系统 FFmpeg 的 P010 帧校验在单轮 60 帧、连续两轮 120 帧、跳到 0.5 秒后的 45 帧全部与软解一致，包含 PTS 和尾帧。原版 mpv 在 KDE/MaliBridge 的 X11 路径确认使用 vaapi 直出，宿主日志记录 c2.xring.avc.decoder 和 gralloc P010 直出。同一帧的 Android 截图对照在视频区域取样 27,090 个 RGB 通道值，平均绝对差 0.00354，最大差 1（8-bit RGB）。KDE 原生 Wayland 的 mpv 对照中，硬解和软解都出现视频区域黑屏，Wayland 呈现未通过。覆盖安装候选 APK 后，KDE 会话自动下发 High 10 能力，已部署 VA 驱动与 APK 内资源的 SHA-256 一致，X11 mpv 仍识别出 vaapi P010。
+
+杜比视界 Profile 5 和 8.1 的原生 MediaCodec 各交付 P010 10/10 帧，PTS 和 EOS 通过。标准 libva 没有独立 Dolby Vision profile，标准 HEVC VA 参数和切片接口也不交付 Dolby 配置与 RPU。用既有 HEVC VA 路径尝试读取 Profile 8.1 时，系统 FFmpeg 在候选驱动和升级前的已安装驱动上都以段错误退出，连 HEVC 基层对照也未通过。杜比视界的 VA-API 像素、seek 和实际色彩均未验收，继续保持禁用。
+
+参考 [libva VAProfile 和 VA 公共接口](https://github.com/intel/libva/blob/master/va/va.h) 与 [FFmpeg H.264 VA-API 参数构造](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/vaapi_h264.c)。
+
+
+#### 2026-12-12 · KDE 原生 Wayland 的 EGL 黑屏
+
+小米平板的 KDE/MaliBridge 会话使用同一段 1080p30 H.264 High 10。在原版 mpv 的 Wayland OpenGL/EGL 路径，软硬解的 Android 视频区域都为黑色，但 mpv 在交换前读回的 960×540 窗口截图已有彩条。Wayland 协议跟踪显示，旧 EGL 路径用 wl_shm 提交窗口缓冲，XRGB8888 和 XRGB2101010 两种格式都复现。相同会话的原生 Vulkan 和 wl_shm 输出对照可以显示视频。仅替换为 ASL 已有的兼容 EGL 构建后，OpenGL 输出仍使用 Mali Zink，Wayland 跟踪改为通过 linux-dmabuf 协议创建并提交窗口缓冲，实际画面恢复。故障范围定位在旧 EGL 的 Wayland 窗口缓冲交付路径，未进一步归因到共享内存复制的具体函数。
+
+APK 将兼容 EGL 构建移到 GPU 运行时作为唯一的 EGL vendor，图形会话统一使用这一份。VA-API 兼容开关继续控制解码相关能力。覆盖安装后用默认会话环境验证原版 mpv，无需指定额外 EGL vendor。原生 Wayland/EGL 和 X11/EGL 均在 0.700 秒开始，先 seek 到 1.400 秒，再回到 0.400 秒，三次均确认 vaapi 硬解和 P010 输出，宿主日志为玄戒 AVC 和 gralloc P010 直出。
+
+每个时间点在 Android 截图的视频区域采样 46,710 个 RGB 通道值，与同一路径、同一 PTS 的软解截图对照。Wayland 最大绝对差分别为 2、2、1（8-bit RGB），X11 三次均为 1。杜比视界仍按上一节记录，暂未启用。
+
+
+#### 2026-12-12 · v0.1.10 正式包部署回归
+
+签名 Release APK 内只有一份 Mesa EGL，位于 assets/runtime/gpu。KDE 和融合会话共用 SessionGraphics 的暂存入口，随会话从 APK 部署，首次初始化无需依赖单独的 VA EGL。平板复测从缺少已暂存 EGL 的状态启动 KDE，重新部署的文件与 APK 资源 SHA-256 相同，并清掉旧 VA 目录里的 EGL 库和 vendor JSON。这里只验证首次图形资源部署，没有清空用户数据重跑 Ubuntu 下载。
+
+同一平板覆盖安装签名的 v0.1.10 后，在 KDE 用原版 mpv 的原生 Wayland/EGL 播放同段 High 10 视频，Android 上屏识别到彩条，宿主日志确认 c2.xring.avc.decoder 和 gralloc P010 直出。KDE 保持运行时，从融合应用列表打开 Kate，独立窗口正常显示。杜比视界和掉帧留待后续。

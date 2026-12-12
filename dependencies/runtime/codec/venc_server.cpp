@@ -212,7 +212,8 @@ constexpr unsigned kP010DirectLeaseLimit = 3;
 
 static const char *decoder_mime(uint32_t codec) {
     switch (codec) {
-    case VENC_H264: return "video/avc";
+    case VENC_H264:
+    case VDEC_H264_HIGH10: return "video/avc";
     case VENC_HEVC:
     case VDEC_HEVC_MAIN10: return "video/hevc";
     case VDEC_VP9_PROFILE0:
@@ -226,7 +227,7 @@ static const char *decoder_mime(uint32_t codec) {
 
 static bool decoder_p010(uint32_t codec) {
     return codec == VDEC_HEVC_MAIN10 || codec == VDEC_VP9_PROFILE2 || codec == VDEC_AV1_MAIN10 ||
-           codec == VDEC_VVC_MAIN10;
+           codec == VDEC_VVC_MAIN10 || codec == VDEC_H264_HIGH10;
 }
 class Decoder {
 public:

@@ -62,6 +62,14 @@ internal class SessionGraphics(
         put("ASL_GPU_MODE", backend.name)
         if (backend != GraphicsBackend.SOFTWARE) {
             val egl = stageAsset("libEGL_mesa.so.0.0.0")
+            // The previous VA runtime staged its own EGL vendor in this directory.
+            val legacyCodec = File(assets.parentFile, "asl-codec")
+            for (name in listOf("egl.json", egl.name)) {
+                val obsolete = File(legacyCodec, name)
+                if (obsolete.exists() && !obsolete.delete()) {
+                    android.util.Log.w("ASL", "Could not remove obsolete EGL runtime file: ${obsolete.name}")
+                }
+            }
             stageAsset("libgallium-26.3.1.so")
             // GLVND resolves GLX separately from EGL. Use the same Mesa build for both.
             stageAsset("libGLX_mesa.so.0")
