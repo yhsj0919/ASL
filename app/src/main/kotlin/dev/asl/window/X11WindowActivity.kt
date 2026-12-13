@@ -82,7 +82,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Choreographer.FrameCallback {
     override fun onStart() {
         super.onStart()
-        updateNavigationBar(isInMultiWindowMode)
+        updateSystemBars(isInMultiWindowMode)
         windowControlsObserver = WindowControlsPreference.observe(this) {
             runOnUiThread { showFallbackClose = WindowControlsPreference.closeButtonEnabled(this) }
         }.also { it.startWatching() }
@@ -115,12 +115,12 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
 
     override fun onMultiWindowModeChanged(inMultiWindow: Boolean, newConfig: Configuration) {
         super.onMultiWindowModeChanged(inMultiWindow, newConfig)
-        updateNavigationBar(inMultiWindow)
+        updateSystemBars(inMultiWindow)
     }
 
     private var useWindowInsets by mutableStateOf(false)
 
-    private fun updateNavigationBar(inMultiWindow: Boolean) {
+    private fun updateSystemBars(inMultiWindow: Boolean) {
         useWindowInsets = inMultiWindow
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior = if (inMultiWindow) {
@@ -128,8 +128,9 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         } else {
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
-        val bar = WindowInsetsCompat.Type.navigationBars()
-        if (inMultiWindow) controller.show(bar) else controller.hide(bar)
+        val navigationBar = WindowInsetsCompat.Type.navigationBars()
+        val bars = if (desktopSession) navigationBar or WindowInsetsCompat.Type.statusBars() else navigationBar
+        if (inMultiWindow) controller.show(bars) else controller.hide(bars)
     }
 
     override fun onStop() {
@@ -412,9 +413,11 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
                     LinuxWindowCloseDialog(title, { showCloseConfirmation = false }, ::moveLinuxToBackground,
                         desktop = intent.data?.authority == "desktop", close = ::requestClose)
                 }
-                // Transient navigation bars overlay the fullscreen surface during task transitions.
+                // Transient system bars overlay the fullscreen surface without changing Linux dimensions.
                 val contentInsets = if (useWindowInsets) {
                     WindowInsets.safeDrawing
+                } else if (desktopSession) {
+                    WindowInsets.displayCutout.union(WindowInsets.captionBar).union(WindowInsets.ime)
                 } else {
                     WindowInsets.statusBarsIgnoringVisibility.union(WindowInsets.displayCutout)
                         .union(WindowInsets.captionBar).union(WindowInsets.ime)
@@ -551,7 +554,15 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
                 backMenuDeadline = 0
                 insetsController.hide(WindowInsetsCompat.Type.ime())
             }
-            intent.data?.authority == "desktop" -> moveLinuxToBackground()
+            desktopSession -> {
+                if (now < backMenuDeadline) {
+                    backMenuDeadline = 0
+                    moveLinuxToBackground()
+                } else {
+                    backMenuDeadline = now + 2000
+                    android.widget.Toast.makeText(this, "再返回一次断开桌面显示", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
             now < backMenuDeadline || !drawing || process?.isAlive != true || failure != null -> {
                 backMenuDeadline = 0
                 showCloseConfirmation = true

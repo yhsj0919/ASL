@@ -37,7 +37,8 @@ for change in \
     panvk-wsi-signaled-fence \
     panvk-g2-wsi-platform-headers \
     panvk-g2-dmabuf-present-blit \
-    panvk-g2-qualified-device-defaults; do
+    panvk-g2-qualified-device-defaults \
+    panvk-kbase-native-fence; do
     sed 's/\r$//' "$here/diagnostics/$change.patch" | patch -p1 --batch --forward --fuzz=0
 done
 
