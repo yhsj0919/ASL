@@ -1,0 +1,50 @@
+--- a/hook/fileops.c
++++ b/hook/fileops.c
+@@ -425,8 +425,39 @@
+     return (ssize_t)n;
+ }
+ 
++/* Library constructors can call readlink while their allocator is locked.
++ * Do not enter dlsym or the allocating path hook before setup completes. */
++static ssize_t early_readlinkat(int dirfd, const char *path, char *buf, size_t size) {
++    char guest[PATH_MAX];
++    const char *root = getenv("DDNATV_ROOT");
++    if (root && path && path[0] == '/' &&
++        !is_path_prefix(path, root, strlen(root)) &&
++        !is_path_prefix(path, "/proc", 5) &&
++        !is_path_prefix(path, "/sys", 4) &&
++        !is_path_prefix(path, "/dev", 4)) {
++        size_t root_len = strlen(root), path_len = strlen(path);
++        if (root_len + path_len >= sizeof(guest)) {
++            errno = ENAMETOOLONG;
++            return -1;
++        }
++        memcpy(guest, root, root_len);
++        memcpy(guest + root_len, path, path_len + 1);
++        path = guest;
++    }
++    register long x0 __asm__("x0") = dirfd;
++    register long x1 __asm__("x1") = (long)path;
++    register long x2 __asm__("x2") = (long)buf;
++    register long x3 __asm__("x3") = size;
++    register long x8 __asm__("x8") = SYS_readlinkat;
++    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
++    if (x0 >= 0) return x0;
++    errno = -x0;
++    return -1;
++}
++
+ // Hook readlink
+ ssize_t readlink(const char *pathname, char *buf, size_t bufsiz) {
++    if (!g_initialized) return early_readlinkat(AT_FDCWD, pathname, buf, bufsiz);
+     if (is_proc_self_exe(pathname)) {
+         ssize_t exe_len = handle_proc_self_exe(buf, bufsiz);
+         if (exe_len >= 0) return exe_len;
+@@ -452,6 +483,7 @@
+ 
+ // Hook readlinkat
+ ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
++    if (!g_initialized) return early_readlinkat(dirfd, pathname, buf, bufsiz);
+     static ssize_t (*orig_readlinkat)(int, const char *, char *, size_t) = NULL;
+     if (!orig_readlinkat) orig_readlinkat = (ssize_t (*)(int, const char *, char *, size_t))dlsym(RTLD_NEXT, "readlinkat");
+     DDNATV_AT_REMAP(dirfd, pathname);

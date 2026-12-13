@@ -15,6 +15,7 @@ for variant in base graphical; do
         tar -xf - --strip-components=2 -C "$work/$variant"
     (
         cd "$work/$variant"
+        find . -type f \( -name '*.c' -o -name '*.h' -o -name '*.sh' \) -exec sed -i 's/\r$//' {} +
         if [[ "$variant" = graphical ]]; then
             patch -p1 < "$here/nativeguest-ordinary-user.patch"
             patch -p1 < "$here/nativeguest-exec-root-alias.patch"
@@ -27,6 +28,7 @@ for variant in base graphical; do
             name=libddnatv-hook.so
         fi
         patch -p1 < "$here/nativeguest-unix-socket-root-alias.patch"
+        patch -p1 < "$here/nativeguest-early-readlink.patch"
         bash build.sh "$output/$name" aarch64-linux-gnu-gcc
     )
 done

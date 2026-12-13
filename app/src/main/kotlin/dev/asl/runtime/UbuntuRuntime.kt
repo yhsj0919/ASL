@@ -472,10 +472,11 @@ class UbuntuRuntime(private val context: Context) {
         val dark = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
             Configuration.UI_MODE_NIGHT_YES
         installWindowStyle(gtk, linuxWindowChromeColor(dark))
-        for (name in listOf("libasl-gettext.so", "libasl-xcb-shm.so", "libasl-net-if.so", "libasl-hostname.so", "libasl-sysv-sem.so", "open-target.py", "gpu-probe.py")) {
+        for (name in listOf("libasl-gettext.so", "libasl-xcb-shm.so", "libasl-net-if.so", "libasl-hostname.so", "libasl-sysv-sem.so", "open-target.py", "gpu-probe.py", "gpu-present-probe.py")) {
             installX11Asset(name, File(component, name))
         }
         installX11Asset("x11-session", File(component, "session"))
+        installX11Asset("desktop-client", File(component, "desktop-client"))
         installX11Asset("x11-tray.py", File(component, "x11-tray.py"))
         for (name in listOf("desktop-session", "desktop-apps.py", "desktop-apps.desktop", "launch-va-carrier")) {
             installX11Asset(name, File(component, name))
@@ -582,12 +583,14 @@ class UbuntuRuntime(private val context: Context) {
         val gettext = File(root, "opt/asl-x11/libasl-gettext.so")
         val directory = x11RuntimeDirectory(display)
         installX11Asset("x11-ibus.py", File(directory, "x11-ibus.py"))
+        if (backend == GraphicsBackend.AUTO) {
+            installX11Asset("gpu-present-probe.py", File(root, "opt/asl-x11/gpu-present-probe.py"))
+        }
         val shell = shell(root)
         val graphicalHook = File(root, "usr/lib/libddnatv-graphical.so")
         prepareGraphicalAccount()
         prepareUserDirectories(root)
-        val preferMaliBridge = desktopSize != null && backend == GraphicsBackend.AUTO && File("/dev/mali0").canRead()
-        val graphics = SessionGraphics(context, directory, backend, preferMaliBridge, desktopSession = desktopSize != null)
+        val graphics = SessionGraphics(context, directory, backend, desktopSession = desktopSize != null)
         val tpmEnvironment = softwareTpmEnvironment()
         val codec = dev.asl.codec.VideoCodecBridge.acquire(context)
         try {

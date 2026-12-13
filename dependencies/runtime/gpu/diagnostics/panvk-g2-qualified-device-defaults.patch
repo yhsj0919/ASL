@@ -1,0 +1,48 @@
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 287d961..e97caf2 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -1024,14 +1024,14 @@ panvk_per_arch(get_physical_device_properties)(
+        */
+       .maxComputeWorkGroupInvocations =
+          PAN_ARCH == 15 && pan_kmod_dev_is_kbase(device->kmod.dev) &&
+-               debug_get_bool_option("ASL_PANVK_TEST_LARGE_WORKGROUPS", false)
++               pan_prod_id(device->kmod.dev->props.gpu_id) == PAN_PROD_ID(15, 8, 0)
+             ? 1024 : device->kmod.dev->props.max_threads_per_wg,
+       .maxComputeWorkGroupSize = {
+          PAN_ARCH == 15 && pan_kmod_dev_is_kbase(device->kmod.dev) &&
+-               debug_get_bool_option("ASL_PANVK_TEST_LARGE_WORKGROUPS", false)
++               pan_prod_id(device->kmod.dev->props.gpu_id) == PAN_PROD_ID(15, 8, 0)
+             ? 1024 : device->kmod.dev->props.max_threads_per_wg,
+          PAN_ARCH == 15 && pan_kmod_dev_is_kbase(device->kmod.dev) &&
+-               debug_get_bool_option("ASL_PANVK_TEST_LARGE_WORKGROUPS", false)
++               pan_prod_id(device->kmod.dev->props.gpu_id) == PAN_PROD_ID(15, 8, 0)
+             ? 1024 : device->kmod.dev->props.max_threads_per_wg,
+          device->kmod.dev->props.max_threads_per_wg,
+       },
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 92c1b64..ffab856 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4931,7 +4931,7 @@ vt_run_compute(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_varian
+    cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_SRT), res_table);
+    cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_FAU), fau | ((uint64_t)fau_count << 56));
+ #if PAN_ARCH == 15
+-   if (!is_compute && debug_get_bool_option("ASL_PANVK_XFB_COMPUTE_SPD", false))
++   if (!is_compute)
+       spd |= pan_register_allocation(shader->info.work_reg_count);
+ #endif
+    cs_move64_to(b, cs_reg64(b, PANVK_COMPUTE_SPD), spd);
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index a568c66..4a973d8 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2759,7 +2759,7 @@ panvk_shader_upload(struct panvk_device *dev,
+                                 cfg) {
+          cfg.stage = pan_shader_stage(&shader->info);
+ #if PAN_ARCH == 15
+-         if (shader->gs.vs_for_gs && debug_get_bool_option("ASL_PANVK_XFB_COMPUTE_SPD", false))
++         if (shader->gs.vs_for_gs)
+             cfg.stage = MALI_SHADER_STAGE_COMPUTE;
+ #endif
+          cfg.register_allocation =

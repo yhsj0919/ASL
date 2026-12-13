@@ -1,0 +1,39 @@
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_v15_encode.py b/src/panfrost/compiler/bifrost/valhall/va_v15_encode.py
+index d4d99e8..3e8a377 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_v15_encode.py
++++ b/src/panfrost/compiler/bifrost/valhall/va_v15_encode.py
+@@ -67,6 +67,10 @@ class Generator:
+             old_key = key
+             if key not in old_defs and key in ('dest_width_narrow', 'dest_width_wide'):
+                 old_key = 'dest_width'
++            # The v15 CLPER source-byte selector was renamed and renumbered.
++            # Map the old enum so packed immediate selectors survive translation.
++            if source.get('name') == 'CLPER' and key == 'lane1':
++                old_key = 'lanes1'
+             if nf.get('exact') is not None:
+                 value = self.literal(self.new.number(nf.get('exact'), nf.get('type')))
+             elif old_key in old_defs:
+diff --git a/src/panfrost/compiler/bifrost/valhall/test_v15_encode.py b/src/panfrost/compiler/bifrost/valhall/test_v15_encode.py
+index e1e2138..2b3945e 100644
+--- a/src/panfrost/compiler/bifrost/valhall/test_v15_encode.py
++++ b/src/panfrost/compiler/bifrost/valhall/test_v15_encode.py
+@@ -29,6 +29,19 @@ class EncoderTest(unittest.TestCase):
+     def tearDownClass(cls):
+         cls.directory.cleanup()
+ 
++    def test_clper_preserves_lane_selector(self):
++        for lane in ('b0', 'b1', 'b2', 'b3'):
++            old = self.old.encode('CLPER', '', src0=0, src1=196, lanes1=lane,
++                                  inactive_result='zero', lane_op='xor',
++                                  subgroup='subgroup4', dest_register_index=1,
++                                  dest_width='none', fau_page_index=0, flow='none')
++            result = ctypes.c_uint64()
++            with self.subTest(lane=lane):
++                self.assertTrue(self.encode(old, ctypes.byref(result)))
++                entry, decoded = self.new.decode(result.value)
++                self.assertEqual(entry.get('name'), 'CLPER')
++                self.assertEqual(decoded['lane1'], self.new.enums['lane8_m'][lane])
++
+     def test_saturated_add_with_negative_zero(self):
+         old = self.old.encode('FADD', 'f32', src0=101, src1=192,
+                               dest_register_index=37, dest_width_narrow='none',

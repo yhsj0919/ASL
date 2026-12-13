@@ -53,6 +53,7 @@ internal object DesktopLaunchSettings {
         val directory = File(root, "opt/asl-desktop/share/applications")
         directory.mkdirs()
         val active = mutableSetOf<String>()
+        val useDesktopClientDriver = File("/dev/mali0").exists()
         val videoCompatibility = dev.asl.codec.VideoCodecBridge.isEnabled(context)
         for (app in applications) {
             val source = File(root, app.desktopFile.removePrefix("/"))
@@ -74,7 +75,10 @@ internal object DesktopLaunchSettings {
                 ) + configured else if (videoCompatibility) {
                     listOf("/bin/bash", "/opt/asl-x11/launch-va-carrier") + configured
                 } else configured
-                if (result == command) line else "Exec=" + result.joinToString(" ", transform = ::desktopArgument)
+                val launch = if (useDesktopClientDriver && !software) {
+                    listOf("/bin/bash", "/opt/asl-x11/desktop-client") + result
+                } else result
+                if (launch == command) line else "Exec=" + launch.joinToString(" ", transform = ::desktopArgument)
             }
             if (updated == original) continue
             // Only files in this ASL-owned directory are generated or removed.

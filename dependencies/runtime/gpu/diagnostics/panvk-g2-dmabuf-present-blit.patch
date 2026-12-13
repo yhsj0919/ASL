@@ -1,0 +1,67 @@
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -179,6 +179,12 @@ struct wsi_device {
+    /* Set to true if the implementation is ok with linear WSI images. */
+    bool wants_linear;
+ 
++   /* Render privately, then copy to an exportable DMA-BUF. */
++   bool force_drm_buffer_blit;
++
++   /* Driver override for an export layout shared with the display GPU. */
++   uint32_t prime_linear_stride_align;
++
+    /* Whether present_wait functionality is enabled on the device.
+     * In this case, we have to create an extra timeline semaphore
+     * to be able to synchronize with the WSI present semaphore being unsignalled.
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -894,9 +894,9 @@ wsi_configure_prime_image(UNUSED const struct wsi_swapchain *chain,
+ 
+    info->explicit_sync = params->explicit_sync;
+ 
+-   wsi_configure_buffer_image(chain, pCreateInfo,
+-                              WSI_PRIME_LINEAR_STRIDE_ALIGN, 4096,
+-                              info);
++   const uint32_t stride_align = chain->wsi->prime_linear_stride_align ?
++      chain->wsi->prime_linear_stride_align : WSI_PRIME_LINEAR_STRIDE_ALIGN;
++   wsi_configure_buffer_image(chain, pCreateInfo, stride_align, 4096, info);
+    info->prime_use_linear_modifier = use_modifier;
+ 
+    info->create_mem = wsi_create_prime_image_mem;
+@@ -910,7 +910,7 @@ bool
+ wsi_drm_image_needs_buffer_blit(const struct wsi_device *wsi,
+                                 const struct wsi_drm_image_params *params)
+ {
+-   if (WSI_DEBUG & WSI_DEBUG_BUFFER)
++   if ((WSI_DEBUG & WSI_DEBUG_BUFFER) || wsi->force_drm_buffer_blit)
+       return true;
+ 
+    if (!params->same_gpu)
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -9,6 +9,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "kmod/kbase_kmod.h"
++#include "model/pan_model.h"
+ #include "panvk_wsi.h"
+ #include "panvk_instance.h"
+ #include "panvk_physical_device.h"
+@@ -56,6 +58,13 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+       return result;
+ 
+    physical_device->wsi_device.supports_modifiers = true;
++   const struct pan_kmod_dev *kmod = physical_device->kmod.dev;
++   /* Direct rendering to exportable swapchain images can fault on G2 kbase.
++    * Keep presentation on DMA-BUF and isolate rendering in a private image. */
++   physical_device->wsi_device.force_drm_buffer_blit =
++      pan_arch(kmod->props.gpu_id) == 15 && pan_kmod_dev_is_kbase(kmod);
++   if (physical_device->wsi_device.force_drm_buffer_blit)
++      physical_device->wsi_device.prime_linear_stride_align = 64;
+    physical_device->wsi_device.can_present_on_device =
+       panvk_can_present_on_device;
+ 

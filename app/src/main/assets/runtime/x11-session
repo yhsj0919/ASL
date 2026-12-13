@@ -148,72 +148,84 @@ fi
 backend=software
 gpu_mode="${ASL_GPU_MODE:-AUTO}"
 case "$gpu_mode" in
-    AUTO)
-        # Use the Android Vulkan driver for the nested KDE compositor on Mali.
-        # Manet can report gigabyte-sized requirements for ordinary desktop textures.
-        # The Android VA display carrier needs Manet; ordinary sessions prefer Venus.
-        if [[ -n "${ASL_VA_LIBRARIES:-}" ]]; then
-            candidates=(manet venus)
-        else
-            candidates=(venus manet)
-        fi
-        ;;
+    AUTO) candidates=(manet venus malibridge) ;;
     MANET) candidates=(manet) ;;
     VENUS) candidates=(venus) ;;
     MALIBRIDGE) candidates=(malibridge) ;;
     *) candidates=() ;;
 esac
-if [[ "${ASL_GPU_MODE:-AUTO}" == AUTO && -n "${ASL_DESKTOP_SIZE:-}" && -n "${ASL_MALIBRIDGE_ICD:-}" ]]; then
-    candidates=(malibridge "${candidates[@]}")
+
+desktop_client_icd=
+if [[ -n "${ASL_DESKTOP_SIZE:-}" && -n "${ASL_PANVK_G2_ICD:-}" && -n "${ASL_MALIBRIDGE_ICD:-}" ]]; then
+    if device=$(VK_DRIVER_FILES="$ASL_PANVK_G2_ICD" timeout 3 python3 "$ASL_GPU_PROBE" 2>/dev/null) &&
+       [[ "$device" == "Mali-G2-Ultra-NX MC16" ]]; then
+        # KDE's nested compositor uses the host bridge. Desktop clients use
+        # the qualified PanVK ICD through the common desktop launcher.
+        desktop_client_icd=$ASL_PANVK_G2_ICD
+        candidates=(malibridge "${candidates[@]}")
+    fi
 fi
+
+configure_gpu() {
+    export VK_DRIVER_FILES="$icd" VN_DEBUG="$vn_debug"
+    export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+    export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_EGL_VENDOR"
+    export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES:${LD_LIBRARY_PATH:-}"
+    case "$1" in
+        venus) export LIBGL_KOPPER_DRI2="${LIBGL_KOPPER_DRI2:-1}" ;;
+        manet) export ZINK_DEBUG="${ZINK_DEBUG:-norp}" ;;
+        malibridge)
+            export ASL_X11_LINEAR_DRI3=1 ASL_X11_DRI3_FLIP=1
+            if [[ -n "${ASL_MALIBRIDGE_MESA_LIBRARIES:-}" ]]; then
+                export ASL_MALIBRIDGE_WSI_SYNC=1
+                export LD_LIBRARY_PATH="$ASL_MALIBRIDGE_MESA_LIBRARIES:$LD_LIBRARY_PATH"
+            fi
+            ;;
+    esac
+}
+
 for candidate in "${candidates[@]}"; do
     case "$candidate" in
         manet) icd="${ASL_MANET_ICD:-}"; vn_debug="" ;;
         malibridge) icd="${ASL_MALIBRIDGE_ICD:-}"; vn_debug="" ;;
         venus) icd="${ASL_VENUS_ICD:-}"; vn_debug=vtest ;;
     esac
+    [[ -n "$icd" ]] || continue
     if [[ "$candidate" == malibridge && -n "${VKBRIDGE_SOCKET:-}" ]]; then
         for ((attempt=0; attempt<30; attempt++)); do
             [[ -S "$VKBRIDGE_SOCKET" ]] && break
             sleep 0.1
         done
     fi
-    if [[ -n "$icd" ]] &&
-        device=$(VK_DRIVER_FILES="$icd" VN_DEBUG="$vn_debug" timeout 5 python3 "$ASL_GPU_PROBE" 2>/dev/null); then
-        backend="$candidate"
-        export VK_DRIVER_FILES="$icd"
-        if [[ "$candidate" == venus ]]; then
-            export VN_DEBUG=vtest
-        fi
-        break
+    if ! device=$(VK_DRIVER_FILES="$icd" VN_DEBUG="$vn_debug" timeout 3 python3 "$ASL_GPU_PROBE" 2>/dev/null); then
+        printf 'ASL graphics probe: %s unavailable\n' "$candidate"
+        continue
     fi
+    if [[ "$gpu_mode" == AUTO ]] &&
+       [[ "$candidate" != malibridge || -z "$desktop_client_icd" ]] && ! (
+        configure_gpu "$candidate"
+        export EGL_PLATFORM=x11 GDK_BACKEND=x11 GDK_GL=gles
+        timeout -k 1 5 python3 "$component/gpu-present-probe.py" "$XDG_RUNTIME_DIR"
+    ); then
+        printf 'ASL graphics probe: %s did not present the test colors\n' "$candidate"
+        continue
+    fi
+    backend="$candidate"
+    configure_gpu "$candidate"
+    break
 done
+if [[ "$gpu_mode" == AUTO ]]; then
+    printf 'done' > "$XDG_RUNTIME_DIR/gpu-probe-request"
+fi
 if [[ "$backend" == software ]]; then
     export LIBGL_ALWAYS_SOFTWARE=1
     export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
-else
-    export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
-    export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_EGL_VENDOR"
-    export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES:${LD_LIBRARY_PATH:-}"
-fi
-if [[ "$backend" == venus ]]; then
-    # This Xwayland server offers DRI3 pixmaps but has no render-node FD.
-    # Let X11 EGL reach Venus WSI, which can retry a rejected pixmap with CPU presentation.
-    export LIBGL_KOPPER_DRI2="${LIBGL_KOPPER_DRI2:-1}"
-fi
-if [[ "$backend" == manet ]]; then
-    # Preserve undamaged window pixels on the bundled Manet/Zink path.
-    export ZINK_DEBUG="${ZINK_DEBUG:-norp}"
-fi
-unset ASL_MALIBRIDGE_WSI_SYNC
-if [[ "$backend" == malibridge ]]; then
-    export ASL_X11_LINEAR_DRI3=1 ASL_X11_DRI3_FLIP=1
-    if [[ -n "${ASL_MALIBRIDGE_MESA_LIBRARIES:-}" ]]; then
-        export ASL_MALIBRIDGE_WSI_SYNC=1
-        export LD_LIBRARY_PATH="$ASL_MALIBRIDGE_MESA_LIBRARIES:${LD_LIBRARY_PATH:-}"
-    fi
+    device=llvmpipe
 fi
 export ASL_SELECTED_GPU_BACKEND="$backend"
+if [[ "$backend" == malibridge && -n "$desktop_client_icd" ]]; then
+    export ASL_DESKTOP_CLIENT_ICD="$desktop_client_icd"
+fi
 printf 'ASL graphics: requested=%s selected=%s device=%s\n' "${ASL_GPU_MODE:-AUTO}" "$backend" "${device:-llvmpipe}"
 # Relaunch requests reuse this session's display and authentication.
 if [[ ( "$backend" == manet || "$backend" == malibridge || "$backend" == venus ) && -n "${ASL_VA_LIBRARIES:-}" ]]; then

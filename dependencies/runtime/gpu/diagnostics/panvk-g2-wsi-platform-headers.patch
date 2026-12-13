@@ -1,0 +1,39 @@
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index 90f2b89..d12dfa2 100644
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -3087,7 +3087,7 @@ wsi_wl_presentation_update_present_id_locked(struct wsi_wl_present_id *id)
+ static void
+ presentation_handle_presented(void *data,
+                               uint64_t presentation_time,
+-                              uint32_t refresh)
++                              uint32_t refresh, uint32_t flags)
+ {
+    struct wsi_wl_present_id *id = data;
+    struct wsi_wl_swapchain *chain = id->chain;
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index cf2f130..67770bc 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -330,9 +330,10 @@ wsi_x11_connection_create(struct wsi_device *wsi_dev,
+ 
+       ver_cookie = xcb_present_query_version(conn, 1, 4);
+       ver_reply = xcb_present_query_version_reply(conn, ver_cookie, NULL);
+-      has_present_v1_2 =
++      wsi_conn->has_present = ver_reply != NULL;
++      has_present_v1_2 = ver_reply != NULL &&
+         (ver_reply->major_version > 1 || ver_reply->minor_version >= 2);
+-      has_present_v1_4 =
++      has_present_v1_4 = ver_reply != NULL &&
+         (ver_reply->major_version > 1 || ver_reply->minor_version >= 4);
+       free(ver_reply);
+    }
+@@ -345,7 +346,7 @@ wsi_x11_connection_create(struct wsi_device *wsi_dev,
+ 
+       ver_cookie = xcb_xfixes_query_version(conn, 6, 0);
+       ver_reply = xcb_xfixes_query_version_reply(conn, ver_cookie, NULL);
+-      wsi_conn->has_xfixes = (ver_reply->major_version >= 2);
++      wsi_conn->has_xfixes = ver_reply != NULL && ver_reply->major_version >= 2;
+       free(ver_reply);
+    }
+ 

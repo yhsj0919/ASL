@@ -1,0 +1,6 @@
+#!/bin/bash
+if [[ -n "${ASL_DESKTOP_CLIENT_ICD:-}" ]]; then
+    export VK_DRIVER_FILES="$ASL_DESKTOP_CLIENT_ICD"
+    unset ASL_MALIBRIDGE_WSI_SYNC
+fi
+exec "$@"

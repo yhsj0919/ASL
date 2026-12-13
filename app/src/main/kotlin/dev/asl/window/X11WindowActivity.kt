@@ -462,6 +462,14 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         renderer.nativeSetOutputRefreshRate(display?.refreshRate ?: 60f)
         if (launchRequested) return
         launchRequested = true
+        if (graphicsBackend == GraphicsBackend.AUTO) {
+            val directory = runtime.x11RuntimeDirectory(displayNumber)
+            File(directory, "gpu-probe-request").delete()
+            File(directory, "gpu-probe-reply").delete()
+            lifecycleScope.launch(Dispatchers.IO) {
+                acknowledgeGraphicsPresentation(holder.surface, directory)
+            }
+        }
         val dark = linuxDarkMode == true
         syncHostState(if (hasWindowFocus()) "active" else "inactive")
         lifecycleScope.launch {

@@ -1,0 +1,15 @@
+diff --git a/src/vulkan/wsi/wsi_common_drm.c b/src/vulkan/wsi/wsi_common_drm.c
+--- a/src/vulkan/wsi/wsi_common_drm.c
++++ b/src/vulkan/wsi/wsi_common_drm.c
+@@ -206,6 +206,11 @@ wsi_signal_dma_buf_from_semaphore(const struct wsi_swapchain *chain,
+    if (result != VK_SUCCESS)
+       return result;
+ 
++   /* A SYNC_FD of -1 represents a semaphore that has already signaled.
++    * There is no pending GPU work to attach to the dma-buf in this case. */
++   if (sync_file_fd == -1)
++      return VK_SUCCESS;
++
+    result = wsi_dma_buf_import_sync_file(image->dma_buf_fd, sync_file_fd);
+    close(sync_file_fd);
+    return result;

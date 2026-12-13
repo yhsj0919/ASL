@@ -1,0 +1,278 @@
+diff --git a/tools/vulkan_draw.c b/tools/vulkan_draw.c
+index 1bebf5b..16712b4 100644
+--- a/tools/vulkan_draw.c
++++ b/tools/vulkan_draw.c
+@@ -1,3 +1,7 @@
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
++#include <poll.h>
++#include <unistd.h>
+ #define VK_NO_PROTOTYPES
+ #define VK_USE_PLATFORM_ANDROID_KHR
+ #define ANDROID_API_LEVEL 31
+@@ -47,6 +51,9 @@ int main(int argc, char **argv)
+     setbuf(stdout, NULL);
+     if (argc < 4 || argc > 5) return 2;
+     int textured = argc == 5 && !strncmp(argv[4], "texture", 7);
++    int import_target = getenv("ASL_PROBE_IMPORT_TARGET") != NULL;
++    int export_target = getenv("ASL_PROBE_EXPORT_TARGET") != NULL;
++    int linear_texture = textured && !strcmp(argv[4], "texture-linear");
+     int tex5551 = textured && getenv("MALI_G2_TEST_TEX_FORMAT") &&
+                   !strcmp(getenv("MALI_G2_TEST_TEX_FORMAT"), "r5g5b5a1");
+     int vertex_store = argc == 5 && !strcmp(argv[4], "vertex_store");
+@@ -97,6 +104,7 @@ int main(int argc, char **argv)
+     LOAD(vkCreateBuffer);
+     LOAD(vkGetBufferMemoryRequirements);
+     LOAD(vkBindBufferMemory);
++    LOAD(vkGetImageSubresourceLayout);
+     LOAD(vkMapMemory);
+     LOAD(vkUnmapMemory);
+     LOAD(vkCreateImageView);
+@@ -185,7 +193,11 @@ int main(int argc, char **argv)
+         .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info};
+     const char *android_extensions[] = {"VK_ANDROID_native_buffer",
+         "VK_ANDROID_external_memory_android_hardware_buffer"};
+-    if (native_image || ahb_image) {
++    const char *dma_buf_extensions[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
++    if (export_target) {
++        device_info.enabledExtensionCount = 2;
++        device_info.ppEnabledExtensionNames = dma_buf_extensions;
++    } else if (native_image || ahb_image) {
+         device_info.enabledExtensionCount = 2;
+         device_info.ppEnabledExtensionNames = android_extensions;
+     }
+@@ -240,6 +252,13 @@ int main(int argc, char **argv)
+         .extent = {16, 16, 1}, .mipLevels = 1, .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
++    VkExternalMemoryImageCreateInfo dma_buf_image = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
++    if (export_target) {
++        image_info.pNext = &dma_buf_image;
++        image_info.tiling = VK_IMAGE_TILING_LINEAR;
++    }
+     VkImage image;
+     CHECK(vkCreateImage(device, &image_info, NULL, &image));
+     VkMemoryRequirements image_req = {0};
+@@ -266,11 +285,32 @@ int main(int argc, char **argv)
+         .pNext = &dedicated, .buffer = android_buffer};
+     if (ahb_image)
+         allocation.pNext = &import_info;
++    VkExportMemoryAllocateInfo dma_buf_alloc = {
++        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
++        .pNext = &dedicated,
++        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
++    if (export_target)
++        allocation.pNext = &dma_buf_alloc;
+     VkDeviceMemory image_memory = VK_NULL_HANDLE;
+     if (!native_image) {
+         CHECK(vkAllocateMemory(device, &allocation, NULL, &image_memory));
+         CHECK(vkBindImageMemory(device, image, image_memory, 0));
+     }
++    int shared_fd = -1;
++    if (export_target) {
++        PFN_vkGetMemoryFdKHR export_fd =
++            (PFN_vkGetMemoryFdKHR)get(instance, "vkGetMemoryFdKHR");
++        if (!export_fd) return 1;
++        const VkMemoryGetFdInfoKHR fd_info = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = image_memory,
++            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
++        int fd;
++        CHECK(export_fd(device, &fd_info, &fd));
++        if (fd < 0) return 1;
++        if (import_target) shared_fd = fd;
++        else close(fd);
++    }
++    if (import_target && shared_fd < 0) return 2;
+     VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = 4096,
+         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+@@ -333,6 +373,11 @@ int main(int argc, char **argv)
+         if (tex5551) ti.format = VK_FORMAT_R5G5B5A1_UNORM_PACK16;
+         ti.extent.width = ti.extent.height = 2;
+         ti.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++        if (linear_texture) {
++            ti.tiling = VK_IMAGE_TILING_LINEAR;
++            ti.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
++            ti.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++        }
+         CHECK(vkCreateImage(device, &ti, NULL, &texture_image));
+         VkMemoryRequirements tr;
+         vkGetImageMemoryRequirements(device, texture_image, &tr);
+@@ -340,9 +385,20 @@ int main(int argc, char **argv)
+         allocation.pNext = &dedicated;
+         allocation.allocationSize = tr.size;
+         allocation.memoryTypeIndex = memory_type(&memory, tr.memoryTypeBits,
+-                                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++            linear_texture ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
++                           : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+         CHECK(vkAllocateMemory(device, &allocation, NULL, &texture_memory));
+         CHECK(vkBindImageMemory(device, texture_image, texture_memory, 0));
++        if (linear_texture) {
++            VkImageSubresource sub = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++            VkSubresourceLayout layout;
++            void *mapping;
++            vkGetImageSubresourceLayout(device, texture_image, &sub, &layout);
++            CHECK(vkMapMemory(device, texture_memory, 0, VK_WHOLE_SIZE, 0, &mapping));
++            for (unsigned y = 0; y < 2; ++y)
++                memcpy((uint8_t *)mapping + layout.offset + y * layout.rowPitch, texels + y * 8, 8);
++            vkUnmapMemory(device, texture_memory);
++        }
+         VkImageViewCreateInfo tv = view_info;
+         tv.image = texture_image;
+         tv.format = ti.format;
+@@ -500,7 +556,17 @@ int main(int argc, char **argv)
+     CHECK(vkAllocateCommandBuffers(device, &command_info, &command));
+     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+     CHECK(vkBeginCommandBuffer(command, &begin));
+-    if (textured) {
++    if (linear_texture) {
++        VkImageMemoryBarrier tb = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
++            .oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED,
++            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = texture_image, .subresourceRange = view_info.subresourceRange};
++        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                             0, 0, NULL, 0, NULL, 1, &tb);
++    } else if (textured) {
+         VkImageMemoryBarrier tb = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+             .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+             .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+@@ -571,6 +637,15 @@ int main(int argc, char **argv)
+         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                              VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &memory_barrier, 0, NULL, 0, NULL);
+     }
++    VkImageMemoryBarrier handoff = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .srcQueueFamilyIndex = family, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++        .image = image, .subresourceRange = view_info.subresourceRange};
++    if (import_target)
++        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &handoff);
+     CHECK(vkEndCommandBuffer(command));
+     VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+     VkFence fence;
+@@ -581,7 +656,7 @@ int main(int argc, char **argv)
+     const uint8_t *bytes = pixels;
+     unsigned frames = getenv("MALI_G2_TEST_FRAMES") ?
+         strtoul(getenv("MALI_G2_TEST_FRAMES"), NULL, 0) : 1;
+-    if (!frames || frames > 120) return 2;
++    if (!frames || frames > 120 || ((linear_texture || import_target) && frames != 1)) return 2;
+     unsigned tested_frames = 0;
+     for (unsigned frame = 0; frame < frames; frame++) {
+         /* Poison the readback area (and the vertex_store results) so a copy or draw that never
+@@ -639,6 +714,109 @@ int main(int argc, char **argv)
+         tested_frames++;
+         if (correct != 256) break;
+     }
++    if (import_target && correct == 256) {
++        struct dma_buf_export_sync_file reservation = {.flags = DMA_BUF_SYNC_RW, .fd = -1};
++        if (ioctl(shared_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &reservation) < 0) {
++            perror("DMA_BUF_IOCTL_EXPORT_SYNC_FILE");
++            return 1;
++        }
++        struct dma_buf_import_sync_file attach = {.flags = DMA_BUF_SYNC_RW, .fd = reservation.fd};
++        if (ioctl(shared_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &attach) < 0) {
++            perror("DMA_BUF_IOCTL_IMPORT_SYNC_FILE");
++            close(reservation.fd);
++            return 1;
++        }
++        struct pollfd completed = {.fd = reservation.fd, .events = POLLIN};
++        int signaled = poll(&completed, 1, 1000);
++        close(reservation.fd);
++        if (signaled != 1 || !(completed.revents & POLLIN))
++            return 1;
++        puts("DMA_BUF_RESERVATION_SYNC_FILE_PASS");
++        VkDevice receiver;
++        CHECK(vkCreateDevice(physical, &device_info, NULL, &receiver));
++        VkQueue receiver_queue;
++        vkGetDeviceQueue(receiver, family, 0, &receiver_queue);
++        VkImage imported_image;
++        CHECK(vkCreateImage(receiver, &image_info, NULL, &imported_image));
++        VkMemoryRequirements imported_req;
++        vkGetImageMemoryRequirements(receiver, imported_image, &imported_req);
++        PFN_vkGetMemoryFdPropertiesKHR fd_props =
++            (PFN_vkGetMemoryFdPropertiesKHR)get(instance, "vkGetMemoryFdPropertiesKHR");
++        if (!fd_props) return 1;
++        VkMemoryFdPropertiesKHR shared_props = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
++        CHECK(fd_props(receiver, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, shared_fd,
++                       &shared_props));
++        VkMemoryDedicatedAllocateInfo imported_dedicated = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = imported_image};
++        VkImportMemoryFdInfoKHR import_fd = {
++            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .pNext = &imported_dedicated,
++            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = shared_fd};
++        VkMemoryAllocateInfo imported_alloc = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import_fd,
++            .allocationSize = imported_req.size,
++            .memoryTypeIndex = memory_type(&memory, imported_req.memoryTypeBits & shared_props.memoryTypeBits,
++                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
++        VkDeviceMemory imported_memory;
++        CHECK(vkAllocateMemory(receiver, &imported_alloc, NULL, &imported_memory));
++        CHECK(vkBindImageMemory(receiver, imported_image, imported_memory, 0));
++
++        VkBuffer receiver_buffer;
++        CHECK(vkCreateBuffer(receiver, &buffer_info, NULL, &receiver_buffer));
++        VkMemoryRequirements receiver_req;
++        vkGetBufferMemoryRequirements(receiver, receiver_buffer, &receiver_req);
++        VkMemoryAllocateInfo receiver_alloc = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = receiver_req.size,
++            .memoryTypeIndex = memory_type(&memory, receiver_req.memoryTypeBits,
++                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
++        VkDeviceMemory receiver_memory;
++        CHECK(vkAllocateMemory(receiver, &receiver_alloc, NULL, &receiver_memory));
++        CHECK(vkBindBufferMemory(receiver, receiver_buffer, receiver_memory, 0));
++        void *receiver_pixels;
++        CHECK(vkMapMemory(receiver, receiver_memory, 0, VK_WHOLE_SIZE, 0, &receiver_pixels));
++        memset(receiver_pixels, 0xa5, 4096);
++        VkCommandPool receiver_pool;
++        CHECK(vkCreateCommandPool(receiver, &pool_info, NULL, &receiver_pool));
++        VkCommandBufferAllocateInfo receiver_command_info = command_info;
++        receiver_command_info.commandPool = receiver_pool;
++        VkCommandBuffer receiver_command;
++        CHECK(vkAllocateCommandBuffers(receiver, &receiver_command_info, &receiver_command));
++        CHECK(vkBeginCommandBuffer(receiver_command, &begin));
++        VkImageMemoryBarrier acquire = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++            .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL, .dstQueueFamilyIndex = family,
++            .image = imported_image, .subresourceRange = view_info.subresourceRange};
++        vkCmdPipelineBarrier(receiver_command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &acquire);
++        vkCmdCopyImageToBuffer(receiver_command, imported_image, VK_IMAGE_LAYOUT_GENERAL,
++                              receiver_buffer, 1, &copy);
++        VkMemoryBarrier host_read = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
++        vkCmdPipelineBarrier(receiver_command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++                             0, 1, &host_read, 0, NULL, 0, NULL);
++        CHECK(vkEndCommandBuffer(receiver_command));
++        VkFence receiver_fence;
++        CHECK(vkCreateFence(receiver, &fence_info, NULL, &receiver_fence));
++        VkSubmitInfo receiver_submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++            .commandBufferCount = 1, .pCommandBuffers = &receiver_command};
++        CHECK(vkQueueSubmit(receiver_queue, 1, &receiver_submit, receiver_fence));
++        CHECK(vkWaitForFences(receiver, 1, &receiver_fence, VK_TRUE, UINT64_C(5000000000)));
++        unsigned match = 0;
++        const uint8_t *received = (uint8_t *)receiver_pixels + copy.bufferOffset;
++        for (unsigned i = 0; i < 256; ++i)
++            match += !memcmp(bytes + 4 * i, received + 4 * i, 4);
++        printf("DMA_BUF_IMPORT pixels=%u/256\n", match);
++        vkDestroyFence(receiver, receiver_fence, NULL);
++        vkDestroyCommandPool(receiver, receiver_pool, NULL);
++        vkUnmapMemory(receiver, receiver_memory);
++        vkDestroyBuffer(receiver, receiver_buffer, NULL);
++        vkFreeMemory(receiver, receiver_memory, NULL);
++        vkDestroyImage(receiver, imported_image, NULL);
++        vkFreeMemory(receiver, imported_memory, NULL);
++        vkDestroyDevice(receiver, NULL);
++        if (match != 256) return 1;
++    }
+     if (getenv("MALI_G2_TEST_DUMP_QUADS")) {
+         const unsigned q[4] = {4 * 16 + 4, 4 * 16 + 12, 12 * 16 + 4, 12 * 16 + 12};
+         printf("QUADS");

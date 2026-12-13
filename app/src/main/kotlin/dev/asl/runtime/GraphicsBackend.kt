@@ -7,7 +7,7 @@ import java.util.UUID
 import org.json.JSONObject
 
 internal enum class GraphicsBackend(val label: String, val description: String) {
-    AUTO("自动", "优先使用 Venus，启用视频硬解兼容时优先使用 Manet"),
+    AUTO("自动", "按 Manet、Venus、MaliBridge 顺序验证画面，失败时使用软件渲染"),
     MANET("Manet", "使用 Mali 开源 Vulkan 驱动"),
     VENUS("Venus", "通过 Venus 使用 Android Vulkan 驱动"),
     MALIBRIDGE("MaliBridge（实验）", "通过 ASL 内置桥接使用 Android Vulkan 驱动"),
@@ -49,14 +49,15 @@ internal class SessionGraphics(
     private val context: Context,
     private val runtime: File,
     private val backend: GraphicsBackend,
-    private val preferMaliBridge: Boolean = false,
     private val desktopSession: Boolean = false,
 ) : AutoCloseable {
     private var venus: Process? = null
     private var maliBridge: Process? = null
     private val assets = File(context.filesDir, "ubuntu/opt/asl-gpu").apply { mkdirs() }
     private val apkUpdated = File(context.applicationInfo.sourceDir).lastModified()
-    private val socket = File(context.cacheDir, "vk-${UUID.randomUUID().toString().take(8)}")
+    private val socketPrefix = "vk-${UUID.randomUUID().toString().take(8)}"
+    private val venusSocket = File(context.cacheDir, "$socketPrefix-venus")
+    private val bridgeSocket = File(context.cacheDir, "$socketPrefix-bridge")
 
     fun environment(): Map<String, String> = buildMap {
         put("ASL_GPU_MODE", backend.name)
@@ -84,13 +85,17 @@ internal class SessionGraphics(
         }
         if (backend == GraphicsBackend.AUTO || backend == GraphicsBackend.MANET) {
             put("ASL_MANET_ICD", stage("manet", "1.1.274"))
+            if (desktopSession && File("/dev/mali0").exists()) {
+                put("ASL_PANVK_G2_ICD", stage("panvk_g2", "1.4.0"))
+            }
         }
-        if (backend == GraphicsBackend.MALIBRIDGE || preferMaliBridge) {
+        if (backend == GraphicsBackend.MALIBRIDGE || backend == GraphicsBackend.AUTO ||
+            containsKey("ASL_PANVK_G2_ICD")) {
             val native = context.applicationInfo.nativeLibraryDir
             try {
                 val icd = stage("droidbridge", "1.4.341")
                 val gallium = stageAsset("malibridge/libgallium-26.3.1.so")
-                maliBridge = ProcessBuilder("$native/libvkbridge_server.so", "--socket", socket.path)
+                maliBridge = ProcessBuilder("$native/libvkbridge_server.so", "--socket", bridgeSocket.path)
                     .directory(context.cacheDir).redirectErrorStream(true)
                     .redirectOutput(File(runtime, "malibridge.log"))
                     .also { process ->
@@ -103,16 +108,17 @@ internal class SessionGraphics(
                     .start()
                 put("ASL_MALIBRIDGE_ICD", icd)
                 put("ASL_MALIBRIDGE_MESA_LIBRARIES", gallium.parentFile!!.path)
-                put("VKBRIDGE_SOCKET", socket.path)
+                put("VKBRIDGE_SOCKET", bridgeSocket.path)
             } catch (e: IOException) {
                 android.util.Log.w("ASL", "MaliBridge unavailable", e)
-                close()
+                maliBridge?.destroy()
+                bridgeSocket.delete()
             }
         }
         if (backend == GraphicsBackend.AUTO || backend == GraphicsBackend.VENUS) {
             val native = context.applicationInfo.nativeLibraryDir
             try {
-                venus = ProcessBuilder("$native/libvirgl_test_server.so", "--venus", "--no-virgl", "--socket-path", socket.path)
+                venus = ProcessBuilder("$native/libvirgl_test_server.so", "--venus", "--no-virgl", "--socket-path", venusSocket.path)
                     .directory(context.cacheDir).redirectErrorStream(true)
                     .redirectOutput(File(runtime, "venus.log"))
                     .also {
@@ -121,10 +127,11 @@ internal class SessionGraphics(
                         it.environment()["TMPDIR"] = context.cacheDir.path
                     }.start()
                 put("ASL_VENUS_ICD", stage("virtio", "1.4.354"))
-                put("VTEST_SOCKET_NAME", socket.path)
+                put("VTEST_SOCKET_NAME", venusSocket.path)
             } catch (e: IOException) {
                 android.util.Log.w("ASL", "Venus unavailable", e)
-                close()
+                venus?.destroy()
+                venusSocket.delete()
             }
         }
     }
@@ -163,6 +170,7 @@ internal class SessionGraphics(
         venus = null
         maliBridge?.destroy()
         maliBridge = null
-        socket.delete()
+        venusSocket.delete()
+        bridgeSocket.delete()
     }
 }
