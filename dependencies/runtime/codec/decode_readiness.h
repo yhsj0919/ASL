@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <list>
+#include <memory>
 #include <android/log.h>
 #include <android/trace.h>
 #include <sys/ioctl.h>
@@ -151,6 +152,13 @@ public:
         return status == 0;
     }
 
+    size_t pending() {
+        reap();
+        return waits_.size();
+    }
+
+    unsigned queue_count() const { return queue_count_; }
+
     bool signal(int64_t token) {
         for (auto &wait : waits_) {
             if (wait.token == token && !release(wait)) return false;
@@ -212,4 +220,41 @@ private:
     unsigned queue_count_ = 0;
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd_ = nullptr;
     std::list<Wait> waits_;
+};
+
+class DecodeReadinessPool {
+public:
+    ~DecodeReadinessPool() {
+        // Release gates on both devices before a device destructor waits for idle.
+        primary_.signal_all();
+        if (secondary_) secondary_->signal_all();
+    }
+
+    bool initialize() { return primary_.initialize(); }
+
+    bool arm(int dma_fd, int64_t token) {
+        const size_t primary_pending = primary_.pending();
+        if (!secondary_attempted_ && primary_pending >= primary_.queue_count()) {
+            secondary_attempted_ = true;
+            auto secondary = std::make_unique<DecodeReadiness>();
+            if (secondary->initialize()) secondary_ = std::move(secondary);
+        }
+
+        // HEVC and other reordered output can complete after a newer token.
+        // Additional queues prevent more completed pictures waiting behind it.
+        if (secondary_ && secondary_->pending() < primary_pending)
+            return secondary_->arm(dma_fd, token);
+        return primary_.arm(dma_fd, token);
+    }
+
+    bool signal(int64_t token) {
+        const bool primary = primary_.signal(token);
+        const bool secondary = !secondary_ || secondary_->signal(token);
+        return primary && secondary;
+    }
+
+private:
+    DecodeReadiness primary_;
+    std::unique_ptr<DecodeReadiness> secondary_;
+    bool secondary_attempted_ = false;
 };

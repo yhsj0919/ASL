@@ -372,7 +372,7 @@ public:
         if (ioctl(captures_[index].fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &probe) < 0) return false;
         if (probe.fd >= 0) close(probe.fd);
         if (readiness_) return true;
-        auto helper = std::make_unique<DecodeReadiness>();
+        auto helper = std::make_unique<DecodeReadinessPool>();
         if (!helper->initialize()) return false;
         readiness_ = std::move(helper);
         return true;
@@ -384,7 +384,7 @@ public:
         if (fenced && (p.capture >= VDEC_MAX_SURFACES || captures_[p.capture].fd < 0))
             return -1;
         if (fenced && !readiness_) {
-            auto helper = std::make_unique<DecodeReadiness>();
+            auto helper = std::make_unique<DecodeReadinessPool>();
             if (!helper->initialize()) {
                 LOG("ASL decode write fence unavailable");
                 return -1;
@@ -650,7 +650,7 @@ private:
         int64_t fenced_token = 0;
         bool cpu_write = false;
     };
-    std::unique_ptr<DecodeReadiness> readiness_;
+    std::unique_ptr<DecodeReadinessPool> readiness_;
     unsigned held_images_ = 0;
     bool raw_started_ = false;
 
