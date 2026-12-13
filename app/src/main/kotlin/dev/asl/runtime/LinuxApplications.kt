@@ -119,13 +119,30 @@ internal fun launchExecutableIndex(command: List<String>): Int? {
 
 private val environmentAssignment = Regex("[A-Za-z_][A-Za-z0-9_]*=.*", RegexOption.DOT_MATCHES_ALL)
 
-internal fun defaultsToSandboxCompatibility(command: List<String>): Boolean {
+internal fun defaultsToSandboxCompatibility(root: File, command: List<String>): Boolean {
     val index = launchExecutableIndex(command) ?: return false
-    return command[index].substringAfterLast('/') in setOf(
+    val executable = command[index]
+    if (executable.substringAfterLast('/') in setOf(
         "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",
         "chromium", "chromium-browser",
         "brave-browser", "brave-browser-stable", "brave-browser-beta", "brave-browser-nightly",
         "microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta", "microsoft-edge-dev",
         "vivaldi", "vivaldi-stable", "vivaldi-snapshot",
-    )
+    )) return true
+
+    val paths = if (executable.startsWith('/')) listOf(executable)
+        else listOf("/usr/local/bin/$executable", "/usr/bin/$executable", "/bin/$executable")
+    val entry = paths.asSequence().map { File(root, it.removePrefix("/")) }
+        .firstOrNull { it.isFile && it.canExecute() } ?: return false
+    val directory = try {
+        val resolved = entry.toPath().toRealPath()
+        if (!resolved.startsWith(root.toPath().toRealPath())) return false
+        resolved.parent.toFile()
+    } catch (_: java.io.IOException) {
+        return false
+    }
+    // Packaged Chromium apps can have a symlink to a launcher beside the browser resources.
+    return File(directory, "chrome_100_percent.pak").isFile &&
+        File(directory, "resources.pak").isFile &&
+        File(directory, "browser_crashpad_handler").isFile
 }

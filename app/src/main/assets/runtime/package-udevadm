@@ -1,0 +1,19 @@
+#!/bin/sh
+# Package hooks may activate rules, but ASL has no guest udev to receive them.
+# Leave queries and dry runs available, and preserve normal behavior with a daemon.
+if [ ! -S /run/udev/control ]; then
+    case "$1" in
+        control)
+            case "$2" in --reload|--reload-rules|-R) exit 0 ;; esac
+            ;;
+        trigger)
+            for arg do
+                case "$arg" in
+                    -n|--dry-run|-h|--help|-V|--version) exec /usr/bin/udevadm "$@" ;;
+                esac
+            done
+            exit 0
+            ;;
+    esac
+fi
+exec /usr/bin/udevadm "$@"

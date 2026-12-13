@@ -295,6 +295,30 @@ class UbuntuRuntime(private val context: Context) {
         }
     }
 
+    private fun softwareTpmEnvironment(): Map<String, String> =
+        runCatching { SoftwareTpm.environment(context, this) }.getOrElse {
+            android.util.Log.w("ASL", "Could not start software TPM", it)
+            emptyMap()
+        }
+
+    internal fun startSoftwareTpm(state: String, socket: String, log: File): Process {
+        val shell = shell(root)
+        // Android already confines this process and rejects loading the simulator's extra filter.
+        val command = listOf(
+            "/usr/bin/swtpm", "socket", "--tpm2", "--seccomp", "action=none",
+            "--tpmstate", "dir=$state,mode=0600,lock",
+            "--server", "type=unixio,path=$socket,mode=0600",
+            "--ctrl", "type=unixio,path=$socket.ctrl,mode=0600",
+            "--flags", "not-need-init,startup-clear",
+        )
+        return ProcessBuilder(shell.command + listOf("-c", "exec \"$@\"", "asl-tpm") + command)
+            .directory(shell.directory)
+            .redirectErrorStream(true)
+            .redirectOutput(log)
+            .also { it.environment().putAll(shell.environment) }
+            .start().also { it.outputStream.close() }
+    }
+
     fun terminalShell(): Shell {
         prepareTerminalPrompt(root)
         runCatching {
@@ -306,7 +330,7 @@ class UbuntuRuntime(private val context: Context) {
         installX11Asset("camera-stream.py", File(root, "opt/asl-camera/stream.py"))
         installX11Asset("camera-pipewire", File(root, "opt/asl-camera/pipewire"))
         val shell = shell(root)
-        return shell.copy(environment = shell.environment + userSessionEnvironment() + TerminalWelcome.prepare(context, root))
+        return shell.copy(environment = shell.environment + softwareTpmEnvironment() + userSessionEnvironment() + TerminalWelcome.prepare(context, root))
     }
 
     internal fun applications(): List<LinuxApplication> {
@@ -564,6 +588,7 @@ class UbuntuRuntime(private val context: Context) {
         prepareUserDirectories(root)
         val preferMaliBridge = desktopSize != null && backend == GraphicsBackend.AUTO && File("/dev/mali0").canRead()
         val graphics = SessionGraphics(context, directory, backend, preferMaliBridge, desktopSession = desktopSize != null)
+        val tpmEnvironment = softwareTpmEnvironment()
         val codec = dev.asl.codec.VideoCodecBridge.acquire(context)
         try {
             val child = ProcessBuilder(shell.command + listOf("/opt/asl-x11/session") + program)
@@ -583,6 +608,7 @@ class UbuntuRuntime(private val context: Context) {
                         it.environment()["ASL_GUEST_HOSTNAME"] = hostname
                         it.environment()["HOSTNAME"] = hostname
                     }
+                    it.environment().putAll(tpmEnvironment)
                     it.environment().putAll(userSessionEnvironment())
                     it.environment()["ASL_GPU_PROBE"] = "/opt/asl-x11/gpu-probe.py"
                     desktopId?.let { id -> it.environment()["ASL_DESKTOP_ID"] = id }
@@ -805,13 +831,18 @@ class UbuntuRuntime(private val context: Context) {
         captureAll: Boolean = false,
         onOutput: ((String) -> Unit)? = null,
     ): Pair<Int, String> {
+        installX11Asset("package-udevadm", File(system, "opt/asl-package-tools/udevadm"), executable = true)
+        val command = if (arguments.first() == "/usr/bin/apt-get") {
+            listOf(arguments.first(), "-o", "DPkg::Path=/opt/asl-package-tools:/usr/sbin:/usr/bin:/sbin:/bin") +
+                arguments.drop(1)
+        } else arguments
         val shell = shell(system)
-        val process = ProcessBuilder(shell.command + listOf("--noprofile", "--norc", "-c", "exec \"$@\"", "asl-package") + arguments)
+        val process = ProcessBuilder(shell.command + listOf("--noprofile", "--norc", "-c", "exec \"$@\"", "asl-package") + command)
             .directory(shell.directory)
             .redirectErrorStream(true)
             .also {
                 it.environment().putAll(shell.environment)
-                it.environment()["PATH"] = "/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+                it.environment()["PATH"] = "/opt/asl-package-tools:/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
                 it.environment()["DEBIAN_FRONTEND"] = "noninteractive"
                 it.environment()["LC_ALL"] = "C"
             }.start()
@@ -993,7 +1024,7 @@ class UbuntuRuntime(private val context: Context) {
                 "LD_LIBRARY_PATH" to listOf("pulseaudio", "libproxy").joinToString(":") {
                     File(system, "usr/lib/aarch64-linux-gnu/$it").path
                 },
-                "PATH" to "/usr/local/bin:/usr/bin:/bin",
+                "PATH" to "/usr/local/bin:/usr/bin:/bin:/home/asl/.local/bin",
                 "PIPEWIRE_RUNTIME_DIR" to "/run/asl-camera",
                 "PIPEWIRE_REMOTE" to "/run/asl-camera/pipewire-0",
                 "ASL_CAMERA_SOCKET" to "${context.packageName}-camera",

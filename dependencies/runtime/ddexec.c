@@ -265,6 +265,21 @@ static const char *guest_interp(char **envp, const char *interp, char *buf, size
     return buf;
 }
 
+// Static ELF programs cannot load the hook that translates guest paths.
+static void replace_static_directory(char **env, const char *setting, size_t key,
+                                     const char *root, char *buffer, size_t size) {
+    size_t prefix = slen(root), suffix = slen(setting + key);
+    if (key + prefix + suffix + 1 > size) return;
+    for (; *env; env++) {
+        if (!seq(*env, setting)) continue;
+        for (size_t i = 0; i < key; i++) buffer[i] = setting[i];
+        for (size_t i = 0; i < prefix; i++) buffer[key + i] = root[i];
+        for (size_t i = 0; i <= suffix; i++) buffer[key + prefix + i] = setting[key + i];
+        *env = buffer;
+        return;
+    }
+}
+
 __attribute__((used, noreturn)) void ddexec_main(uintptr_t *sp) {
     long argc = (long)sp[0];
     char **argv = (char **)(sp + 1);
@@ -322,6 +337,19 @@ __attribute__((used, noreturn)) void ddexec_main(uintptr_t *sp) {
     load(path, &prog, page);
     int has_interp = prog.interp[0] != 0;
     if (has_interp) load(reexec ? guest_interp(envp, prog.interp, interp_buf, sizeof(interp_buf)) : prog.interp, &interp, page);
+
+    char static_home[4096], static_tmp[4096];
+    const char *root = env_get(envp, "DDNATV_ROOT");
+    const char *basename = path;
+    for (const char *c = path; *c; c++) {
+        if (*c == '/') basename = c + 1;
+    }
+    if (!has_interp && root && !seq(basename, "ld-linux-aarch64.so.1")) {
+        replace_static_directory(envp, "HOME=/home/asl", sizeof("HOME=") - 1,
+                                 root, static_home, sizeof(static_home));
+        replace_static_directory(envp, "TMPDIR=/tmp", sizeof("TMPDIR=") - 1,
+                                 root, static_tmp, sizeof(static_tmp));
+    }
 
     // The new stack: argc, argv, envp and auxv as the kernel lays them out, below the current one.
     // The strings stay where the kernel put them.

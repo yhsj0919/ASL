@@ -55,7 +55,7 @@ internal class AptPackages(private val runtime: UbuntuRuntime) {
     }
 
     fun installCommand(packages: List<String>, vararg options: String): List<String> =
-        listOf("/usr/bin/apt-get", *options, "--no-remove", "--no-install-recommends", "-y", "install") + packages
+        listOf("/usr/bin/apt-get", "-o", "DPkg::Lock::Timeout=120", *options, "--no-remove", "--no-install-recommends", "-y", "install") + packages
 
     private companion object {
         val packageName = Regex("[a-z0-9][a-z0-9+.-]+")

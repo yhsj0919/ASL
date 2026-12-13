@@ -176,7 +176,10 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                             SharedStorageSettings()
                             dev.asl.devices.UsbStorageSetting()
                         }
-                        SettingsGroup("开发调试") { dev.asl.devices.HostDevelopmentSetting() }
+                        SettingsGroup("开发调试") {
+                            dev.asl.devices.HostDevelopmentSetting()
+                            SoftwareTpmSetting(runtime)
+                        }
                         SettingsGroup("图形渲染") {
                             GraphicsBackendSetting()
                             Card(Modifier.fillMaxWidth()) {

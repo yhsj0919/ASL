@@ -49,7 +49,7 @@ internal object ApplicationLauncher {
 
     fun usesSandboxCompatibility(context: Context, application: LinuxApplication): Boolean =
         sandboxPreference(context, application.id) ?: (
-            defaultsToSandboxCompatibility(application.command) ||
+            defaultsToSandboxCompatibility(java.io.File(context.filesDir, "ubuntu"), application.command) ||
                 noSandboxArgument in application.command.drop(1).takeWhile { it != "--" } ||
                 noSandboxArgument in splitLaunchArguments(launchArguments(context, application.id))
                     .orEmpty().takeWhile { it != "--" }
@@ -219,7 +219,7 @@ internal object ApplicationLauncher {
         val optionEnd = options.indexOf("--").takeIf { it >= 0 } ?: options.size
         val beforeSeparator = options.take(optionEnd)
         val preference = sandboxPreference(context, application.id)
-        val enabled = preference ?: (defaultsToSandboxCompatibility(command) ||
+        val enabled = preference ?: (defaultsToSandboxCompatibility(java.io.File(context.filesDir, "ubuntu"), command) ||
             noSandboxArgument in beforeSeparator)
         val configuredOptions = if (executable != null) {
             listOfNotNull(noSandboxArgument.takeIf { enabled }) +

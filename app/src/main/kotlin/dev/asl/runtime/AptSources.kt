@@ -67,7 +67,14 @@ internal class AptSources(root: File, private val command: (List<String>) -> Pai
 
     @Synchronized
     fun refresh() {
-        val (status, output) = command(listOf("/usr/bin/apt-get", "-o", "APT::Update::Error-Mode=any", "update"))
+        val update = listOf("/usr/bin/apt-get", "-o", "APT::Update::Error-Mode=any")
+        val first = command(update + "update")
+        // A mirror can briefly serve a stale compressed index alongside a newer signed Release.
+        val (status, output) = if (first.first != 0 &&
+            ("File has unexpected size" in first.second || "Hash Sum mismatch" in first.second)
+        ) {
+            command(update + listOf("-o", "Acquire::CompressionTypes::Order::=uncompressed", "update"))
+        } else first
         check(status == 0) { "刷新软件包索引失败\n$output" }
     }
 
