@@ -38,9 +38,14 @@ for change in \
     panvk-g2-wsi-platform-headers \
     panvk-g2-dmabuf-present-blit \
     panvk-g2-qualified-device-defaults \
-    panvk-kbase-native-fence; do
+    panvk-kbase-native-fence \
+    panvk-kbase-local-import; do
     sed 's/\r$//' "$here/diagnostics/$change.patch" | patch -p1 --batch --forward --fuzz=0
 done
+
+if [[ "${ASL_PANVK_FAULT_TRACE:-0}" == 1 ]]; then
+    sed 's/\r$//' "$here/diagnostics/panvk-kbase-fault-trace.patch" | patch -p1 --batch --forward --fuzz=0
+fi
 
 meson setup build -Dbuildtype=release -Dvulkan-drivers=panfrost \
     -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=enabled \

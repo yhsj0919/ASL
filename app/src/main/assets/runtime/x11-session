@@ -159,8 +159,7 @@ desktop_client_icd=
 if [[ -n "${ASL_DESKTOP_SIZE:-}" && -n "${ASL_PANVK_G2_ICD:-}" && -n "${ASL_MALIBRIDGE_ICD:-}" ]]; then
     if device=$(VK_DRIVER_FILES="$ASL_PANVK_G2_ICD" timeout 3 python3 "$ASL_GPU_PROBE" 2>/dev/null) &&
        [[ "$device" == "Mali-G2-Ultra-NX MC16" ]]; then
-        # KDE's nested compositor uses the host bridge. Desktop clients use
-        # the qualified PanVK ICD through the common desktop launcher.
+        # Keep KWin on the linear bridge and use the qualified G2 ICD for clients.
         desktop_client_icd=$ASL_PANVK_G2_ICD
         candidates=(malibridge "${candidates[@]}")
     fi

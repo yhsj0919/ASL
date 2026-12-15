@@ -63,6 +63,8 @@ class UbuntuRuntime(private val context: Context) {
     }
 
     private val sharedRuntimeFiles = mapOf(
+        "gpu/libvulkan_panvk_g2.so" to "opt/asl-gpu/libvulkan_panvk_g2.so",
+        "codec/asl_drv_video.so" to "opt/asl-codec/asl_drv_video.so",
         "camera-stream.py" to "opt/asl-camera/stream.py",
         "camera-pipewire" to "opt/asl-camera/pipewire",
         "camera-session" to "opt/asl-camera/session",

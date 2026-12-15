@@ -663,7 +663,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (desktopSession && intent.getBooleanExtra("disconnectDesktopDisplay", false)) {
-            finishAndRemoveTask()
+            moveLinuxToBackground()
         } else if (intent.getBooleanExtra("showCloseConfirmation", false)) {
             showCloseConfirmation = true
         } else if (intent.getBooleanExtra("openTrayMenu", false)) {

@@ -114,7 +114,6 @@ struct driver {
 static void trace_surface(struct driver *drv, const char *event, VASurfaceID id) {
     if (!drv->trace_surface) return;
     const struct surface *s = &drv->surfaces[id];
-    if (s->format != VA_RT_FORMAT_YUV420) return;
     struct stat backing = {0};
     struct timespec now;
     fstat(s->raw_fd >= 0 ? s->raw_fd : s->allocation.fd, &backing);
@@ -304,6 +303,7 @@ static VAStatus destroy_surfaces(VADriverContextP ctx, VASurfaceID *ids, int cou
             if (asl_decoder_unbind_surface(c->decoder,s->slot)<0) return VA_STATUS_ERROR_OPERATION_FAILED;
             c->surfaces[s->slot]=0;
         }
+        trace_surface(drv,"destroy",ids[i]);
         if (s->raw_fd>=0) close(s->raw_fd);
         close(s->allocation.fd);
         s->state=SURFACE_FREE;
@@ -451,6 +451,7 @@ static VAStatus destroy_context(VADriverContextP ctx, VAContextID id) {
     for (unsigned i=0;i<VDEC_MAX_SURFACES;i++) {
         if (!c->surfaces[i]) continue;
         struct surface *s=&drv->surfaces[c->surfaces[i]-1];
+        trace_surface(drv,"detach-context",c->surfaces[i]-1);
         // Completed frames can still be exported after their context is destroyed.
         // The surface owns its DMA-BUF FD until reuse or surface destruction.
         s->owner=0;
@@ -543,15 +544,24 @@ static VAStatus buffer_elements(VADriverContextP ctx,VABufferID id,unsigned n) {
 }
 static VAStatus sync2(VADriverContextP ctx,VASurfaceID id,uint64_t timeout);
 
+static VAStatus begin_error(VAContextID context,VASurfaceID surface,const char *stage,VAStatus status) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC,&now);
+    fprintf(stderr,"ASL VA ns=%lld event=begin-failed pid=%ld context=%u surface=%u stage=%s status=0x%x\n",
+            (long long)now.tv_sec*1000000000LL+now.tv_nsec,(long)getpid(),context,surface,stage,(unsigned)status);
+    return status;
+}
+
 static VAStatus begin(VADriverContextP ctx,VAContextID id,VASurfaceID target) {
     LOCK_DRIVER();
     struct driver *drv=ctx->pDriverData;
     struct context *c=find_context(drv,id);
-    if (!c) return VA_STATUS_ERROR_INVALID_CONTEXT;
-    if (c->drain_requested) return VA_STATUS_ERROR_OPERATION_FAILED;
-    if (target>=MAX_SURFACES || !drv->surfaces[target].state) return VA_STATUS_ERROR_INVALID_SURFACE;
+    if (!c) return begin_error(id,target,"context",VA_STATUS_ERROR_INVALID_CONTEXT);
+    if (c->drain_requested) return begin_error(id,target,"drained",VA_STATUS_ERROR_OPERATION_FAILED);
+    if (target>=MAX_SURFACES || !drv->surfaces[target].state) return begin_error(id,target,"surface",VA_STATUS_ERROR_INVALID_SURFACE);
     struct surface *s=&drv->surfaces[target];
-    if (s->owner && s->owner!=id+1) return VA_STATUS_ERROR_SURFACE_BUSY;
+    if (s->owner && s->owner!=id+1) return begin_error(id,target,"owner",VA_STATUS_ERROR_SURFACE_BUSY);
+    if (s->owner) trace_surface(drv,"reuse-request",target);
     if (s->state==SURFACE_PENDING) {
         if (s->av1_undisplayed) {
             // The caller has recycled this surface without requesting its pixels.
@@ -559,7 +569,10 @@ static VAStatus begin(VADriverContextP ctx,VAContextID id,VASurfaceID target) {
             s->state=SURFACE_IDLE;
         } else {
             VAStatus status=sync2(ctx,target,UINT64_C(2000000000));
-            if (status) return status;
+            if (status) {
+                trace_surface(drv,"reuse-wait-failed",target);
+                return begin_error(id,target,"wait-for-reuse",status);
+            }
         }
     }
     if (!c->decoder) {
@@ -567,23 +580,24 @@ static VAStatus begin(VADriverContextP ctx,VAContextID id,VASurfaceID target) {
         unsigned codec=bytes==2 ? VDEC_AV1_MAIN10 : VDEC_AV1_MAIN8;
         c->decoder=asl_decoder_open(getenv("DD_VENC_SOCKET"),c->width,c->height,
             (c->width*bytes+63)&~63u,(c->height+15)&~15u,PACKET_CAPACITY,codec);
-        if (!c->decoder) return VA_STATUS_ERROR_OPERATION_FAILED;
+        if (!c->decoder) return begin_error(id,target,"decoder-open",VA_STATUS_ERROR_OPERATION_FAILED);
         c->format=s->format;
     }
-    if (s->format != c->format) return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+    if (s->format != c->format) return begin_error(id,target,"format",VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
     const int previously_bound = s->owner != 0;
     if (!s->owner) {
         unsigned slot=0;
         while (slot<VDEC_MAX_SURFACES && c->surfaces[slot]) slot++;
-        if (slot==VDEC_MAX_SURFACES) return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
-        if (asl_decoder_bind_surface(c->decoder,slot,&s->allocation)<0) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        if (slot==VDEC_MAX_SURFACES) return begin_error(id,target,"slot",VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
+        if (asl_decoder_bind_surface(c->decoder,slot,&s->allocation)<0) return begin_error(id,target,"bind",VA_STATUS_ERROR_ALLOCATION_FAILED);
         s->slot=slot;
         s->owner=id+1;
         c->surfaces[slot]=target+1;
     }
     if (s->raw_fd>=0) {
         if (previously_bound && asl_decoder_release_raw(c->decoder,s->slot)<0)
-            return VA_STATUS_ERROR_OPERATION_FAILED;
+            return begin_error(id,target,"release-raw",VA_STATUS_ERROR_OPERATION_FAILED);
+        trace_surface(drv,"release",target);
         if (drv->trace_raw) fprintf(stderr,"ASL RAW release slot=%u token=%lld\n",s->slot,(long long)s->token);
         close(s->raw_fd);
         s->raw_fd=-1;
@@ -890,6 +904,11 @@ static VAStatus render(VADriverContextP ctx,VAContextID id,VABufferID *ids,int c
                 if (c->unit.size || c->slice_count!=1 || slice->slice_data_flag!=VA_SLICE_DATA_FLAG_ALL ||
                     offset>bytes || !length || length>bytes-offset || length>c->unit.capacity)
                     return VA_STATUS_ERROR_INVALID_PARAMETER;
+                if (((struct driver *)ctx->pDriverData)->trace_surface && c->sequence < 4) {
+                    const uint8_t *packet=(const uint8_t *)b->data+offset;
+                    fprintf(stderr, "ASL VA event=vp9-header pid=%ld context=%u surface=%u token=%lld bytes=%zu header=0x%02x\n",
+                            (long)getpid(), id, c->target, (long long)c->sequence+1, length, packet[0]);
+                }
                 memcpy(c->unit.data,(const uint8_t *)b->data+offset,length);
                 c->unit.size=length;
                 c->slice_count=0;
@@ -1061,6 +1080,38 @@ static void vvc_reset(void *opaque, unsigned id, int eof) {
     fprintf(stderr, "ASL VVC reset eof=%d\n", eof);
 }
 
+/* Materialize hidden inter references for clients that reuse the same VA
+ * surface when show_existing_frame appears. MediaCodec only returns shown frames. */
+static VAStatus vp9_output_reference(struct asl_h264_access_unit *unit, bool *reference_only) {
+    const uint8_t header=unit->data[0];
+    // Match frame_marker=2, show_existing_frame=0, frame_type=inter, show_frame=0.
+    if ((header&0xce)!=0x84) return VA_STATUS_SUCCESS;
+    if (unit->size<3) return VA_STATUS_ERROR_INVALID_PARAMETER;
+    // A hidden intra-only frame carries additional syntax before the refresh mask.
+    if (unit->data[1]&0x80) return VA_STATUS_SUCCESS;
+    unsigned refresh=((unsigned)unit->data[1]<<8)|unit->data[2];
+    // Intra-only is followed by two context-reset bits unless error-resilient mode is set.
+    refresh=(refresh>>(header&1 ? 7 : 5))&0xff;
+    if (!refresh) {
+        *reference_only=true;
+        return VA_STATUS_SUCCESS;
+    }
+    const unsigned slot=__builtin_ctz(refresh);
+    const size_t size=unit->size;
+    unsigned bytes=1;
+    for (size_t remaining=size>>8;remaining;remaining>>=8) ++bytes;
+    if (bytes>4 || unit->capacity-size<3+2*bytes) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    const uint8_t marker=0xc1|((bytes-1)<<3);
+    uint8_t *dest=unit->data+size;
+    *dest++=(header&0xf0)|8|slot;
+    *dest++=marker;
+    for (unsigned i=0;i<bytes;i++) *dest++=(uint8_t)(size>>(8*i));
+    *dest++=1;
+    for (unsigned i=1;i<bytes;i++) *dest++=0;
+    *dest++=marker;
+    unit->size=dest-unit->data;
+    return VA_STATUS_SUCCESS;
+}
 static VAStatus end(VADriverContextP ctx,VAContextID id) {
     LOCK_DRIVER();
     struct driver *drv=ctx->pDriverData;
@@ -1105,6 +1156,10 @@ static VAStatus end(VADriverContextP ctx,VAContextID id) {
         struct av1_headers headers={0};
         if (!av1_complete_frame(c->unit.data,c->unit.size,(struct av1_tile_range){0},NULL,&headers))
             return VA_STATUS_ERROR_DECODING_ERROR;
+        if (drv->trace_surface && c->sequence < 4)
+            fprintf(stderr, "ASL VA event=av1-header pid=%ld context=%u surface=%u token=%lld original=%d show=%d header=0x%02x\n",
+                    (long)getpid(), id, c->target, (long long)c->sequence+1,
+                    c->av1_original_obus, c->av1_show_frame, *headers.frame);
         // A non-showable frame has no pixels to export from MediaCodec.
         reference_only=!c->av1_show_frame && !(*headers.frame&0x98);
         if (headers.sequence)
@@ -1119,7 +1174,10 @@ static VAStatus end(VADriverContextP ctx,VAContextID id) {
                 av1_requested_reference=true;
             }
         }
-    } else if (c->profile!=VAProfileVP9Profile0 && c->profile!=VAProfileVP9Profile2 && c->profile!=VAProfileVVCMain10) {
+    } else if (c->profile==VAProfileVP9Profile0 || c->profile==VAProfileVP9Profile2) {
+        VAStatus status=vp9_output_reference(&c->unit,&reference_only);
+        if (status) return status;
+    } else if (c->profile!=VAProfileVVCMain10) {
         VAStatus status=asl_h264_prepend_parameters(&c->unit,&c->picture,c->profile,c->width,c->height);
         if (status) return status;
     }

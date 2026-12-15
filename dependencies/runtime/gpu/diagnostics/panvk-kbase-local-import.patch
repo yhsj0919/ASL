@@ -1,0 +1,14 @@
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -847,8 +847,8 @@
+-   /* CPU and GPU read/write, SAME_VA. Not COHERENT_LOCAL: that is a property of memory kbase
+-    * allocates, and an import is the exporter's. */
++   /* Request inner shareability for GPU accesses to the imported mapping.
++    * This does not provide CPU cache synchronization or replace fences. */
+    int dmabuf = fd;
+    union kbase_ioctl_mem_import req = {
+       .in = {
+-         .flags = 0xfull | BASE_MEM_SAME_VA,
++         .flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_COHERENT_LOCAL,
+          .phandle = (uint64_t)(uintptr_t)&dmabuf,
+          .type = BASE_MEM_IMPORT_TYPE_UMM,

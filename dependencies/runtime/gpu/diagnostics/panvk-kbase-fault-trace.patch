@@ -1,0 +1,265 @@
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -30,6 +30,7 @@
+ #include <assert.h>
+ #include <poll.h>
+ #include <sys/ioctl.h>
++#include <sys/stat.h>
+ #include <sys/eventfd.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+@@ -787,7 +788,18 @@
+    } else if (kbase_bo->anchor) {
+       /* Dropping the anchor IS the free for a SAME_VA region. MEM_FREE refuses these. */
+-      if (munmap(kbase_bo->anchor, bo->size))
++      const int result = munmap(kbase_bo->anchor, bo->size);
++      if (result)
+          mesa_loge("kbase: releasing the anchor at %p failed (err=%d)", kbase_bo->anchor, errno);
++      if (kbase_bo->dmabuf >= 0 && debug_get_option_kbase_g2_diagnostics()) {
++         struct timespec now;
++         struct stat st = {0};
++         clock_gettime(CLOCK_MONOTONIC, &now);
++         fstat(kbase_bo->dmabuf, &st);
++         mesa_logw("ASL PANVK ns=%" PRIu64 " pid=%d event=unmap inode=%" PRIu64
++                   " va=0x%" PRIx64 " result=%d",
++                   (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec, getpid(),
++                   (uint64_t)st.st_ino, (uint64_t)kbase_bo->gpu_va, result);
++      }
+ 
+    }
+    if (kbase_bo->dmabuf >= 0)
+@@ -887,6 +899,17 @@
+       return 0;
+    }
+ 
++   if (debug_get_option_kbase_g2_diagnostics()) {
++      struct stat st = {0};
++      struct timespec now;
++      fstat(fd, &st);
++      clock_gettime(CLOCK_MONOTONIC, &now);
++      mesa_logw("ASL PANVK ns=%" PRIu64 " pid=%d event=import inode=%" PRIu64
++                " bytes=%" PRIu64 " flags=0x%" PRIx64 " va=0x%" PRIxPTR,
++                (uint64_t)((uint64_t)now.tv_sec * 1000000000ull + now.tv_nsec), getpid(),
++                (uint64_t)st.st_ino, (uint64_t)size, (uint64_t)req.out.flags,
++                (uintptr_t)anchor);
++   }
+    *anchor_out = anchor;
+    return pages;
+ }
+@@ -2361,11 +2384,28 @@
+    uint64_t signals;                /* SYNC_ADD64s emitted */
+ };
+ 
++/* The opt-in snapshot owns a copy, so the event thread never reads a
++ * command buffer that the submitting thread could already have reset. */
++#define KBASE_TRACE_CALLS 12
++#define KBASE_TRACE_WORDS 2048
++
++struct kbase_trace_call {
++   uint64_t offset;
++   uint64_t addr;
++   uint32_t queue;
++   uint32_t size;
++   uint64_t words[KBASE_TRACE_WORDS];
++};
++
+ struct kbase_csf_sub {
+    uint64_t seq;
+    uint32_t mask;
+    int fence_fd;
+    uint64_t target[PAN_KMOD_KBASE_CSF_MAX_QUEUES];
++   uint64_t trace_begin[PAN_KMOD_KBASE_CSF_MAX_QUEUES];
++   uint64_t trace_end[PAN_KMOD_KBASE_CSF_MAX_QUEUES];
++   struct kbase_trace_call *trace_calls;
++   unsigned nr_trace_calls;
+    pan_kmod_kbase_done_cb done;
+    void *data;
+ };
+@@ -2672,10 +2712,82 @@
+                       "sideband 0x%016" PRIx64 ", queue %u",
+                       handle, kind < ARRAY_SIZE(kinds) ? kinds[kind] : "unknown", kind, status,
+                       status & 0xff, sideband, kind == 1 ? notes[o + 36] : 0);
++            mesa_loge("ASL PANVK ns=%" PRIu64 " pid=%d event=fault group=%u status=0x%x kind=%u sideband=0x%016" PRIx64 " cs=%d",
++                      ks_now(), getpid(), handle, status, kind, sideband, kind == 1 ? (int)notes[o + 36] : -1);
+             pthread_mutex_lock(&c->lock);
+             list_for_each_entry(struct pan_kmod_kbase_csf_group, g, &c->groups, link) {
+-               if (g->handle == handle)
+-                  g->faulted = true;
++               if (g->handle != handle)
++                  continue;
++               g->faulted = true;
++               if (!debug_get_option_kbase_g2_diagnostics())
++                  continue;
++               for (unsigned q = 0; q < g->nr_queues; q++)
++                  mesa_loge("ASL PANVK ns=%" PRIu64 " pid=%d event=fault-progress group=%u queue=%u"
++                            " pending=%u completed=%" PRIu64 " published=%" PRIu64 " extract=%" PRIu64,
++                            ks_now(), getpid(), handle, q, (unsigned)g->nr_subs,
++                            (uint64_t)g->seqno[q * 8], (uint64_t)g->ring[q].input[0],
++                            (uint64_t)g->ring[q].output[0]);
++               if (g->nr_subs) {
++                  const struct kbase_csf_sub *sub = &g->subs[g->first_sub];
++                  for (unsigned q = 0; q < g->nr_queues; q++) {
++                     if (!(sub->mask & BITFIELD_BIT(q)))
++                        continue;
++                     const struct kbase_csf_ring *r = &g->ring[q];
++                     const uint64_t extract = r->output[0];
++                     const uint64_t published = r->input[0];
++                     const struct kbase_csf_sub *cursor_sub = NULL;
++                     uint64_t cursor_seq = 0;
++                     if (extract < published) {
++                        for (unsigned i = 0; i < g->nr_subs; i++) {
++                           const struct kbase_csf_sub *pending =
++                              &g->subs[(g->first_sub + i) % KBASE_CSF_MAX_SUBS];
++                           if ((pending->mask & BITFIELD_BIT(q)) &&
++                               pending->trace_begin[q] <= extract && extract < pending->trace_end[q]) {
++                              cursor_sub = pending;
++                              cursor_seq = pending->seq;
++                              break;
++                           }
++                        }
++                     }
++                     mesa_loge("ASL PANVK ns=%" PRIu64 " pid=%d event=fault-ring"
++                               " group=%u seq=%" PRIu64 " queue=%u completed=%" PRIu64
++                               " target=%" PRIu64 " insert=%" PRIu64 " extract=%" PRIu64
++                               " active=%" PRIu64 " error=0x%x cursor_seq=%" PRIu64,
++                               ks_now(), getpid(), handle, sub->seq, q,
++                               (uint64_t)g->seqno[q * 8], sub->target[q], (uint64_t)r->input[0],
++                               extract, (uint64_t)r->output[1],
++                               ((volatile uint32_t *)&g->seqno[q * 8])[2], cursor_seq);
++                     if (cursor_sub) {
++                        for (unsigned i = 0; i < cursor_sub->nr_trace_calls; i++) {
++                           const struct kbase_trace_call *call = &cursor_sub->trace_calls[i];
++                           if (call->queue != q)
++                              continue;
++                           const unsigned words = MIN2(call->size / sizeof(uint64_t), KBASE_TRACE_WORDS);
++                           mesa_loge("ASL PANVK event=fault-callee pid=%d group=%u seq=%" PRIu64
++                                     " queue=%u offset=%" PRIu64 " addr=0x%" PRIx64 " bytes=%u words=%u",
++                                     getpid(), handle, cursor_seq, q, (uint64_t)call->offset, call->addr, call->size, words);
++                           for (unsigned word = 0; word < words; word += 32) {
++                              char block[32 * 16 + 1];
++                              const unsigned n = MIN2(32u, words - word);
++                              for (unsigned j = 0; j < n; j++)
++                                 snprintf(block + j * 16, 17, "%016" PRIx64, call->words[word + j]);
++                              mesa_loge("ASL PANVK event=callee-block pid=%d group=%u seq=%" PRIu64
++                                        " queue=%u offset=%" PRIu64 " byte=%u data=%s",
++                                        getpid(), handle, cursor_seq, q, (uint64_t)call->offset, word * 8, block);
++                           }
++                        }
++                     }
++                     const uint64_t oldest_word = published > KBASE_CSF_RING_SIZE
++                        ? published - KBASE_CSF_RING_SIZE : 0;
++                     const uint64_t first = MAX2(extract & ~UINT64_C(63), oldest_word);
++                     for (uint64_t offset = first; offset < first + 128 && offset < published; offset += 8) {
++                        const uint64_t word = r->cpu[(offset % KBASE_CSF_RING_SIZE) / 8];
++                        mesa_loge("ASL PANVK event=fault-insn pid=%d group=%u seq=%" PRIu64 " queue=%u offset=%" PRIu64
++                                  " opcode=%u word=0x%016" PRIx64,
++                                  getpid(), handle, sub->seq, q, offset, (unsigned)(word >> 56), word);
++                     }
++                  }
++               }
+             }
+             pthread_mutex_unlock(&c->lock);
+          }
+@@ -2737,6 +2849,10 @@
+          }
+          if (fin[i].fence_fd >= 0)
+             close(fin[i].fence_fd);
++         if (debug_get_option_kbase_g2_diagnostics())
++            mesa_logw("ASL PANVK ns=%" PRIu64 " pid=%d event=retire group=%u seq=%" PRIu64 " ok=%d",
++                      ks_now(), getpid(), fin_group[i]->handle, fin[i].seq, fin_ok[i]);
++         free(fin[i].trace_calls);
+          if (fin[i].done)
+             fin[i].done(fin[i].data, fin_ok[i]);
+       }
+@@ -3029,6 +3145,12 @@
+    if (faulted || !mask)
+       return 0;
+ 
++   struct kbase_csf_sub sub = {.mask = mask, .fence_fd = -1, .done = done, .data = data};
++   if (debug_get_option_kbase_g2_diagnostics()) {
++      u_foreach_bit(q, mask)
++         sub.trace_begin[q] = g->ring[q].insert;
++   }
++
+    /* Same-group semaphore waits, on the GPU: each queue of this submission first waits until
+     * every queue of the waited one has signaled. */
+    if (wait_mask) {
+@@ -3044,6 +3166,9 @@
+       }
+    }
+ 
++   uint64_t call_offsets[KBASE_TRACE_CALLS] = {0};
++   const bool trace = debug_get_option_kbase_g2_diagnostics();
++
+    /* The rings are only written from here, one submission at a time per group: the caller
+     * (a vk_queue) serialises submissions. */
+    for (unsigned i = 0; i < nr_calls; i++) {
+@@ -3054,10 +3179,11 @@
+          return 0;
+       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | calls[i].addr));
+       kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (V << 48) | calls[i].size));
++      if (trace && i < ARRAY_SIZE(call_offsets))
++         call_offsets[i] = r->insert;
+       kbase_csf_emit(r, cs_ins(CS_OP_CALL, (A << 40) | (V << 32)));
+    }
+ 
+-   struct kbase_csf_sub sub = {.mask = mask, .fence_fd = -1, .done = done, .data = data};
+    u_foreach_bit(q, mask) {
+       struct kbase_csf_ring *r = &g->ring[q];
+       /* After a fault the firmware skips everything up to the next ERROR_BARRIER, so a signal
+@@ -3088,6 +3214,25 @@
+       while (r->insert % 64)
+          kbase_csf_emit(r, 0);
+       sub.target[q] = ++r->signals;
++      if (debug_get_option_kbase_g2_diagnostics())
++         sub.trace_end[q] = r->insert;
++   }
++
++   if (trace && nr_calls) {
++      const unsigned count = MIN2(nr_calls, ARRAY_SIZE(call_offsets));
++      sub.trace_calls = malloc(count * sizeof(*sub.trace_calls));
++      if (sub.trace_calls) {
++         for (unsigned i = 0; i < count; i++) {
++            if (!calls[i].size || !calls[i].trace_cpu)
++               continue;
++            struct kbase_trace_call *call = &sub.trace_calls[sub.nr_trace_calls++];
++            call->offset = call_offsets[i];
++            call->addr = calls[i].addr;
++            call->queue = calls[i].queue;
++            call->size = calls[i].size;
++            memcpy(call->words, calls[i].trace_cpu, MIN2(call->size, sizeof(call->words)));
++         }
++      }
+    }
+ 
+    pthread_mutex_lock(&c->lock);
+@@ -3108,6 +3253,9 @@
+          mesa_loge("kbase: CS_QUEUE_KICK of queue %u failed (err=%d)", q, errno);
+    }
+    kbase_csf_wake(c);
++   if (debug_get_option_kbase_g2_diagnostics())
++      mesa_logw("ASL PANVK ns=%" PRIu64 " pid=%d event=kick group=%u seq=%" PRIu64
++                " mask=0x%x", ks_now(), getpid(), g->handle, sub.seq, mask);
+    return sub.seq;
+ }
+ 
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -178,6 +178,7 @@
+    uint32_t queue;
+    uint32_t size;
+    uint64_t addr;
++   const uint64_t *trace_cpu;
+ };
+ 
+ /* Writes the calls into the rings in order, then a completion signal on every queue that has a
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -1765,6 +1765,7 @@
+             .queue = j,
+             .size = cs_root_chunk_size(b),
+             .addr = cs_root_chunk_gpu_addr(b),
++            .trace_cpu = b->root_chunk.buffer.cpu,
+          };
+       }
+    }

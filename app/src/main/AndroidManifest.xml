@@ -26,7 +26,7 @@
         </service>
         <activity android:name=".window.DesktopSessionActivity" android:process=":x11"
             android:taskAffinity="dev.asl.desktop" android:documentLaunchMode="intoExisting"
-            android:excludeFromRecents="true" android:exported="false" android:resizeableActivity="true"
+            android:label="Linux 桌面" android:exported="false" android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode" />
         <activity android:name=".window.WaylandToplevelActivity" android:process=":x11"
             android:taskAffinity="dev.asl.x11" android:documentLaunchMode="intoExisting"
