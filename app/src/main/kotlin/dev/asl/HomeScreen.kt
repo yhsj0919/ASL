@@ -202,7 +202,13 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                         }
                         SettingsGroup("窗口") {
                             dev.asl.window.WindowControlsSetting()
-                            dev.asl.window.WindowDpiSetting()
+                            dev.asl.window.WindowDisplaySettings()
+                            Text(
+                                "更改缩放或分辨率后，融合应用需退出后重新打开。KDE 桌面需选择「结束桌面会话」后重新打开，仅断开显示不会生效。",
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                                style = MiuixTheme.textStyles.body2,
+                            )
                         }
                         SettingsGroup("触屏操作") { dev.asl.window.TouchModeSetting() }
                         SettingsGroup("应用") {

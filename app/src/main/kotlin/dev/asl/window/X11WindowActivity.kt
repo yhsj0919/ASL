@@ -27,7 +27,7 @@ import android.view.WindowManager
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
-import android.view.SurfaceView
+import kotlin.math.roundToInt
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.enableEdgeToEdge
@@ -145,6 +145,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         super.onStop()
     }
 
+    private val resolution by lazy { resumedDesktop?.resolution ?: RenderResolution.read(this) }
     private var resumedDesktop: RetainedDesktop? = null
     private var desktopExitRequested = false
     private val desktopSession get() = intent.data?.authority == "desktop"
@@ -156,6 +157,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         val display: Int,
         val openSocket: String,
         val ibusSocket: String,
+        val resolution: RenderResolution,
     )
 
 
@@ -216,7 +218,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         trayPanelSize = if (!standaloneApplication || !marker.isFile) null else {
             try {
                 val (width, height) = marker.readText().trim().split(' ').map(String::toInt)
-                IntSize(width, height)
+                IntSize(resolution.viewPixels(width), resolution.viewPixels(height))
             } catch (_: java.io.FileNotFoundException) {
                 null
             } catch (_: IllegalArgumentException) {
@@ -444,7 +446,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
-        val dpi = WindowDpiPreference.effectiveDpi(this)
+        val dpi = WindowDpiPreference.effectiveDpi(this, resolution)
         renderer.nativeResizeOutput(width, height)
         if (!drawing) {
             val directory = runtime.x11RuntimeDirectory(displayNumber)
@@ -458,7 +460,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
             } else {
                 renderer.nativeSetSurface(holder.surface)
             }
-            if (waylandHosts == null) waylandHosts = WaylandWindowHosts(this, renderer).also { it.start() }
+            if (waylandHosts == null) waylandHosts = WaylandWindowHosts(this, renderer, resolution).also { it.start() }
             drawing = true
             Choreographer.getInstance().postFrameCallback(this)
         }
@@ -652,7 +654,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         }
         if (retained) {
             renderer.nativeSetSurface(null)
-            detachedDesktop = RetainedDesktop(renderer, checkNotNull(process), displayNumber, openSocketName, ibus.socketName)
+            detachedDesktop = RetainedDesktop(renderer, checkNotNull(process), displayNumber, openSocketName, ibus.socketName, resolution)
         } else {
             process?.destroy()
             if (compositorStarted) renderer.close()
@@ -749,7 +751,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         return super.dispatchKeyEvent(event)
     }
 
-    private inner class X11Surface : SurfaceView(this@X11WindowActivity) {
+    private inner class X11Surface : RenderSurface(this@X11WindowActivity, resolution) {
         init { isFocusableInTouchMode = true }
 
 
@@ -759,7 +761,17 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         private var textFocusDeadline = 0L
         private var textCursor: Rect? = null
         private var ibusCursor: Rect? = null
-        private val activeCursor get() = if (waylandTextFocused) textCursor else ibusCursor
+        private val activeCursor: Rect?
+            get() {
+                val rect = (if (waylandTextFocused) textCursor else ibusCursor) ?: return null
+                if (resolution.isNative) return rect
+                val frame = holder.surfaceFrame
+                if (frame.isEmpty) return null
+                val sx = width.toFloat() / frame.width()
+                val sy = height.toFloat() / frame.height()
+                return Rect((rect.left * sx).roundToInt(), (rect.top * sy).roundToInt(),
+                    (rect.right * sx).roundToInt(), (rect.bottom * sy).roundToInt())
+            }
         private var cursorBeforeClick: Rect? = null
         private var clickSerial = 0
         private var editableHitConfirmed = false

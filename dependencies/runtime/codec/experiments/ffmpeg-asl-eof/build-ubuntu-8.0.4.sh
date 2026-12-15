@@ -19,9 +19,10 @@ dpkg-checkbuilddeps
 patch --batch --forward --fuzz=0 -p1 < "$here/ffmpeg-8.0.4-explicit-drain.patch"
 patch --batch --forward --fuzz=0 -p1 < "$here/ffmpeg-8.0.4-hevc-explicit-drain.patch"
 patch --batch --forward --fuzz=0 -p1 < "$here/ffmpeg-8.0.4-hevc-parameter-sets.patch"
+patch --batch --forward --fuzz=0 -p1 < "$here/ffmpeg-8.0.4-av1-original-obu.patch"
 {
-    printf '%s\n\n' 'ffmpeg (7:8.0.4-3ubuntu2+asl3) resolute; urgency=medium'
-    printf '%s\n\n' '  * Update FFmpeg to 8.0.4 and retain ASL VA-API drain and reset.'
+    printf '%s\n\n' 'ffmpeg (7:8.0.4-3ubuntu2+asl4) resolute; urgency=medium'
+    printf '%s\n\n' '  * Pass AV1 OBUs to capable VA drivers and drain delayed frames at EOF.'
     printf ' -- ASL <asl@localhost>  %s\n\n' "$(LC_ALL=C date -R)"
     cat debian/changelog
 } > debian/changelog.asl

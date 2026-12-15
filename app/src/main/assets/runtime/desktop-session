@@ -133,7 +133,11 @@ PY
     kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false
     if [ -n "${ASL_MESA_LIBRARIES:-}" ] && [ -n "${ASL_EGL_VENDOR:-}" ]; then
         export GBM_BACKENDS_PATH="$ASL_MESA_LIBRARIES" GBM_BACKEND=dri
-        export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES:$LD_LIBRARY_PATH"
+        # Keep the backend order selected by x11-session. Prepending the
+        # common directory here shadows MaliBridge's Wayland fence handling.
+        if [[ ":${LD_LIBRARY_PATH:-}:" != *":$ASL_MESA_LIBRARIES:"* ]]; then
+            export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
         export DDNATV_LIBRARY_PATH="$ASL_MESA_LIBRARIES:$DDNATV_LIBRARY_PATH"
         export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_EGL_VENDOR"
     fi

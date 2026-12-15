@@ -6,7 +6,7 @@
 #define VENC_MAX_BUFFERS 16
 #define VDEC_MAX_SURFACES 128
 
-enum venc_msg { VENC_CONFIG = 1, VENC_FRAME = 2, VENC_DONE = 3, VENC_BITRATE = 4, VENC_TOUCH = 5, VDEC_CONFIG = 6, VDEC_CAPTURE = 7, VDEC_PACKET = 8, VDEC_RESULT = 9, VDEC_SUBMIT = 10, VDEC_RECEIVE = 11, VDEC_DRAIN = 12, VDEC_FLUSH = 13, VDEC_EVENT = 14, VDEC_PEEK = 15, VDEC_RECEIVE_PENDING = 16, VDEC_CONFIG_SURFACE = 17, VDEC_RAW_GET = 18, VDEC_RAW_RELEASE = 19, VDEC_SUBMIT_FENCED = 20, VDEC_TRY_RECEIVE_PENDING = 21, VDEC_CHECK_FENCES = 22 };
+enum venc_msg { VENC_CONFIG = 1, VENC_FRAME = 2, VENC_DONE = 3, VENC_BITRATE = 4, VENC_TOUCH = 5, VDEC_CONFIG = 6, VDEC_CAPTURE = 7, VDEC_PACKET = 8, VDEC_RESULT = 9, VDEC_SUBMIT = 10, VDEC_RECEIVE = 11, VDEC_DRAIN = 12, VDEC_FLUSH = 13, VDEC_EVENT = 14, VDEC_PEEK = 15, VDEC_RECEIVE_PENDING = 16, VDEC_CONFIG_SURFACE = 17, VDEC_RAW_GET = 18, VDEC_RAW_RELEASE = 19, VDEC_SUBMIT_FENCED = 20, VDEC_TRY_RECEIVE_PENDING = 21, VDEC_CHECK_FENCES = 22, VENC_CONFIG_VA = 24, VENC_FRAME_DMABUF = 25, VENC_CONFIG_VA_SURFACE = 26 };
 enum venc_touch_action { VENC_TOUCH_DOWN = 0, VENC_TOUCH_MOVE = 1, VENC_TOUCH_UP = 2 };
 enum venc_codec { VENC_H264 = 0, VENC_HEVC = 1, VDEC_HEVC_MAIN10 = 2, VDEC_VP9_PROFILE0 = 3, VDEC_VP9_PROFILE2 = 4, VDEC_AV1_MAIN8 = 5, VDEC_AV1_MAIN10 = 6, VDEC_VVC_MAIN10 = 7, VDEC_H264_HIGH10 = 8 };
 
@@ -22,12 +22,23 @@ struct venc_config {
     uint32_t input_size, output_size;
 };
 
+// The VA client must use the hardware component whose capabilities were advertised.
+struct venc_va_config {
+    struct venc_config config;
+    char component[128];
+};
+
 struct venc_frame {
     uint32_t type;
     uint32_t input, output;
     uint32_t bytes;
     uint32_t keyframe;
     int64_t pts_us;
+};
+
+struct venc_dmabuf {
+    struct venc_frame frame;
+    uint32_t stride, uv_offset;
 };
 
 struct venc_done {

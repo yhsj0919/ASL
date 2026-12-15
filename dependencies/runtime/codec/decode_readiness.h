@@ -81,9 +81,6 @@ public:
 
     bool arm(int dma_fd, int64_t token) {
         const bool tracing = ATrace_isEnabled();
-        if (tracing) ATrace_beginSection("ASL fence reap");
-        reap();
-        if (tracing) ATrace_endSection();
         Wait wait{};
         wait.token = token;
         // An earlier access unit may complete after later pictures. Spread
@@ -122,7 +119,7 @@ public:
         const VkResult submitted = vkQueueSubmit(queues_[wait.queue].handle, 1, &submit, wait.fence);
         if (tracing) ATrace_endSection();
         if (submitted != VK_SUCCESS) {
-            __android_log_print(ANDROID_LOG_ERROR, "DroidDeckVenc", "Decode fence submit: %d", submitted);
+            fail("submit", submitted, wait);
             destroy(wait);
             return false;
         }
@@ -142,6 +139,7 @@ public:
             while (status < 0 && errno == EINTR);
             if (tracing) ATrace_endSection();
         }
+        if (exported == VK_ERROR_DEVICE_LOST) fail("export", exported, wait);
         if (status != 0)
             __android_log_print(ANDROID_LOG_ERROR, "DroidDeckVenc", "Decode fence export=%d import=%d errno=%d",
                                 exported, status, errno);
@@ -152,8 +150,7 @@ public:
         return status == 0;
     }
 
-    size_t pending() {
-        reap();
+    size_t pending() const {
         return waits_.size();
     }
 
@@ -185,23 +182,42 @@ private:
         VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
         signal.semaphore = wait.gate;
         signal.value = 1;
-        wait.released = vkSignalSemaphore(device_, &signal) == VK_SUCCESS;
+        const VkResult result = vkSignalSemaphore(device_, &signal);
+        if (result != VK_SUCCESS) fail("signal", result, wait);
+        wait.released = result == VK_SUCCESS;
         return wait.released;
     }
 
-    void reap() {
+public:
+    bool reap() {
+        if (failed_) return false;
         for (auto it = waits_.begin(); it != waits_.end();) {
             // Exporting SYNC_FD transfers the semaphore payload. Keep the
             // Vulkan objects until the independent submission fence completes.
-            const bool done = it->released && vkGetFenceStatus(device_, it->fence) == VK_SUCCESS;
-            if (done) {
+            const VkResult status = it->released ? vkGetFenceStatus(device_, it->fence) : VK_NOT_READY;
+            if (status == VK_SUCCESS) {
                 --queues_[it->queue].pending;
                 destroy(*it);
                 it = waits_.erase(it);
-            } else {
+            } else if (status == VK_NOT_READY) {
                 ++it;
+            } else {
+                fail("status", status, *it);
+                return false;
             }
         }
+        return true;
+    }
+
+private:
+    bool failed_ = false;
+
+    void fail(const char *operation, VkResult result, const Wait &wait) {
+        if (failed_) return;
+        failed_ = true;
+        __android_log_print(ANDROID_LOG_ERROR, "DroidDeckVenc",
+                            "Decode fence %s: %d queue=%u token=%lld pending=%zu",
+                            operation, result, wait.queue, static_cast<long long>(wait.token), waits_.size());
     }
 
     void destroy(const Wait &wait) {
@@ -233,6 +249,13 @@ public:
     bool initialize() { return primary_.initialize(); }
 
     bool arm(int dma_fd, int64_t token) {
+        // Both devices share the capture stream. Stop accepting pictures on a
+        // failed stream, but keep signaling outstanding gates during teardown.
+        const bool tracing = ATrace_isEnabled();
+        if (tracing) ATrace_beginSection("ASL fence reap");
+        const bool healthy = primary_.reap() && (!secondary_ || secondary_->reap());
+        if (tracing) ATrace_endSection();
+        if (!healthy) return false;
         const size_t primary_pending = primary_.pending();
         if (!secondary_attempted_ && primary_pending >= primary_.queue_count()) {
             secondary_attempted_ = true;

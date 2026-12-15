@@ -117,7 +117,9 @@ failed:
 
 int asl_nv12_allocate(uint32_t width, uint32_t height, uint32_t stride, uint32_t rows,
                       struct asl_nv12_surface *surface) {
-    size_t plane = (size_t)stride * rows;
+    uint64_t plane = (uint64_t)stride * rows;
+    if (!width || !height || stride<width || rows<height || (rows&1) ||
+        plane>UINT32_MAX || plane+plane/2>UINT32_MAX) return invalid(EINVAL);
     int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
     if (heap < 0) return -1;
     struct dma_heap_allocation_data allocation = {

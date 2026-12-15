@@ -20,6 +20,33 @@ internal object HostVideoCodecs {
             }
     }
 
+    // Width and height maxima are not necessarily valid together. Encode runs of
+    // aligned widths sharing the same height ceiling, independently for each MIME.
+    private fun limits(video: MediaCodecInfo.VideoCapabilities): String {
+        val widths = video.supportedWidths
+        val heights = video.supportedHeights
+        val runs = mutableListOf<String>()
+        var lastHeight = 0
+        for (w in widths.lower..widths.upper step video.widthAlignment) {
+            val h = try {
+                video.getSupportedHeightsFor(w).upper
+            } catch (_: IllegalArgumentException) {
+                0
+            }
+            if (h != lastHeight && w > widths.lower) runs.add("${w - video.widthAlignment}:$lastHeight")
+            lastHeight = h
+        }
+        runs.add("${widths.upper}:$lastHeight")
+        val rates = listOf(1280 to 720, 1920 to 1080, 3840 to 2160, 7680 to 4320, 8192 to 4320)
+            .mapNotNull { (w, h) ->
+                if (!video.isSizeSupported(w, h)) return@mapNotNull null
+                val fps = video.getSupportedFrameRatesFor(w, h).upper.toInt()
+                "${w}x$h@$fps"
+            }
+        return "${widths.lower},${heights.lower},${widths.upper},${heights.upper};" +
+            runs.joinToString(",") + ";" + rates.joinToString(",")
+    }
+
     private fun decoderProfiles(mime: String): Set<Int> =
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             .filter { it.isHardwareAccelerated && !it.isAlias && !it.isEncoder && mime in it.supportedTypes }
@@ -33,6 +60,36 @@ internal object HostVideoCodecs {
         val vvc = decoderProfiles(VVC_MIME)
         val av1 = decoderProfiles(MediaFormat.MIMETYPE_VIDEO_AV1)
         buildMap {
+            val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            fun publishEncoder(key: String, mime: String, profile: Int, format: Int) {
+                for (codec in codecs) {
+                    if (!codec.isEncoder || codec.isAlias || !codec.isHardwareAccelerated || mime !in codec.supportedTypes) continue
+                    val caps = codec.getCapabilitiesForType(mime)
+                    if (caps.profileLevels.none { it.profile == profile } || format !in caps.colorFormats) continue
+                    if (caps.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) != true) continue
+                    val video = caps.videoCapabilities ?: continue
+                    put("ASL_VA_CAPS_${key}_ENC", limits(video))
+                    put("ASL_VA_${key}_ENCODER", codec.name)
+                    if (MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface in caps.colorFormats) {
+                        put("ASL_VA_${key}_SURFACE", "1")
+                    }
+                    return
+                }
+            }
+            val nv12 = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+            publishEncoder("AVC", MediaFormat.MIMETYPE_VIDEO_AVC, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, nv12)
+            publishEncoder("HEVC", MediaFormat.MIMETYPE_VIDEO_HEVC, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, nv12)
+            publishEncoder("HEVC10", MediaFormat.MIMETYPE_VIDEO_HEVC, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010)
+            for ((key, mime) in mapOf("AVC" to MediaFormat.MIMETYPE_VIDEO_AVC,
+                "HEVC" to MediaFormat.MIMETYPE_VIDEO_HEVC, "VP9" to MediaFormat.MIMETYPE_VIDEO_VP9,
+                "AV1" to MediaFormat.MIMETYPE_VIDEO_AV1, "VVC" to VVC_MIME)) {
+                val decoder = codecs.firstOrNull {
+                    !it.isEncoder && !it.isAlias && it.isHardwareAccelerated && mime in it.supportedTypes
+                } ?: continue
+                val video = decoder.getCapabilitiesForType(mime).videoCapabilities ?: continue
+                put("ASL_VA_CAPS_$key", limits(video))
+            }
             if (MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8 in av1 &&
                 MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10 in av1
             ) {

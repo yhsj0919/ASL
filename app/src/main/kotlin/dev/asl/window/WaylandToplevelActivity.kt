@@ -11,7 +11,6 @@ import android.view.InputDevice
 import android.view.ViewConfiguration
 import android.view.MotionEvent
 import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.os.FileObserver
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -51,6 +50,7 @@ import kotlinx.coroutines.launch
 internal class WaylandWindowHosts(
     private val owner: X11WindowActivity,
     val renderer: CompositorSession,
+    val resolution: RenderResolution,
 ) {
     private val opened = mutableSetOf<Long>()
     private val mappedSince = mutableMapOf<Long, Long>()
@@ -195,7 +195,7 @@ open class WaylandToplevelActivity : ComponentActivity(), SurfaceHolder.Callback
             }
         }
         updateTaskDescription()
-        val surface = SurfaceView(this).apply {
+        val surface = RenderSurface(this, hosts.resolution).apply {
             holder.addCallback(this@WaylandToplevelActivity)
             setOnTouchListener { view, event ->
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -288,8 +288,8 @@ open class WaylandToplevelActivity : ComponentActivity(), SurfaceHolder.Callback
     private fun layoutDialog() {
         val bounds = hosts.ownerBounds
         val size = hosts.renderer.nativeHostSize(id, false)
-        val width = (size ushr 32).toInt().takeIf { it > 0 } ?: bounds.width() * 3 / 4
-        val height = size.toInt().takeIf { it > 0 } ?: bounds.height() * 3 / 4
+        val width = hosts.resolution.viewPixels((size ushr 32).toInt()).takeIf { it > 0 } ?: bounds.width() * 3 / 4
+        val height = hosts.resolution.viewPixels(size.toInt()).takeIf { it > 0 } ?: bounds.height() * 3 / 4
         val bars = dialogToolbarHeight()
         val scale = minOf(1f, bounds.width().toFloat() / width,
             (bounds.height() - bars).coerceAtLeast(1).toFloat() / height)
@@ -409,8 +409,8 @@ open class WaylandToplevelActivity : ComponentActivity(), SurfaceHolder.Callback
                     val bounds = hosts.ownerBounds
                     val density = resources.displayMetrics.density
                     val minimum = hosts.renderer.nativeHostSize(this@WaylandToplevelActivity.id, true)
-                    val minWidth = maxOf((280 * density).toInt(), (minimum ushr 32).toInt())
-                    val minHeight = maxOf((200 * density).toInt(), minimum.toInt() + dialogToolbarHeight())
+                    val minWidth = maxOf((280 * density).toInt(), hosts.resolution.viewPixels((minimum ushr 32).toInt()))
+                    val minHeight = maxOf((200 * density).toInt(), hosts.resolution.viewPixels(minimum.toInt()) + dialogToolbarHeight())
                     val dx = (event.rawX - startX).toInt()
                     val dy = (event.rawY - startY).toInt()
                     val left = if (horizontal < 0) (start.left + dx).coerceIn(0, (start.right - minWidth).coerceAtLeast(0))

@@ -61,12 +61,17 @@ internal object WindowDpiPreference {
     private fun systemDpi(context: Context): Int =
         (context.resources.displayMetrics.densityDpi * BASE_DPI + 80) / 160
 
-    fun automaticPercent(context: Context): Int =
-        (systemDpi(context) * 100.0 / BASE_DPI).roundToInt()
+    private fun automaticDpi(context: Context, resolution: RenderResolution) =
+        resolution.pixels(systemDpi(context))
+
+    fun automaticPercent(context: Context, resolution: RenderResolution): Int =
+        (automaticDpi(context, resolution) * 100.0 / BASE_DPI).roundToInt()
 
     private fun configuredDpi(context: Context): Int? {
         val prefs = preferences(context)
-        val absolute = prefs.getInt("absolute-scale-percent", 0)
+        val saved = scaleFile(context).readIntOrNull()
+        if (saved == 0) return null
+        val absolute = saved ?: prefs.getInt("absolute-scale-percent", 0)
         if (absolute in 100..500) return (BASE_DPI * absolute / 100.0).roundToInt()
         val relative = prefs.getInt("scale-percent", 0)
         return if (relative > 0) {
@@ -77,32 +82,30 @@ internal object WindowDpiPreference {
     }
 
     fun percent(context: Context): Int? {
-        val absolute = preferences(context).getInt("absolute-scale-percent", 0)
+        val absolute = scaleFile(context).readIntOrNull() ?: preferences(context).getInt("absolute-scale-percent", 0)
         return absolute.takeIf { it in 100..500 }
             ?: configuredDpi(context)?.let { (it * 100.0 / BASE_DPI).roundToInt() }
     }
 
-    fun effectiveDpi(context: Context): Int = configuredDpi(context) ?: systemDpi(context)
+    fun effectiveDpi(context: Context, resolution: RenderResolution): Int =
+        configuredDpi(context) ?: automaticDpi(context, resolution)
 
-    fun save(context: Context, percent: Int?) {
-        preferences(context).edit().remove("dpi").remove("scale-percent").apply {
-            if (percent == null) remove("absolute-scale-percent")
-            else putInt("absolute-scale-percent", percent)
-        }.apply()
-    }
+    private fun scaleFile(context: Context) = android.util.AtomicFile(File(context.filesDir, "window-scale-percent"))
+
+    fun save(context: Context, percent: Int?) = scaleFile(context).writeInt(percent ?: 0)
 }
 
 @Composable
-internal fun WindowDpiSetting() {
+internal fun WindowDpiSetting(resolution: RenderResolution) {
     val context = LocalContext.current
     var percent by remember { mutableStateOf(WindowDpiPreference.percent(context)) }
     val presets = (listOf(100, 120, 125, 150, 175, 200, 225, 250, 275, 300, 350, 400, 450, 500) +
         listOfNotNull(percent)).distinct().sorted()
-    val automatic = WindowDpiPreference.automaticPercent(context)
+    val automatic = WindowDpiPreference.automaticPercent(context, resolution)
     Card(Modifier.fillMaxWidth()) {
         SuperDropdown(
             title = "Linux 界面缩放",
-            summary = "重新打开 Linux 窗口后生效",
+            summary = "自动跟随渲染分辨率，手动保持所选比例",
             items = listOf("自动 · $automatic%") + presets.map { "$it%" },
             selectedIndex = percent?.let { presets.indexOf(it) + 1 } ?: 0,
             showValue = true,

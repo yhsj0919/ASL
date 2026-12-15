@@ -8,6 +8,8 @@
 #include "experiments/p010-gralloc/IMapper.h"
 #include <dirent.h>
 #include <jni.h>
+#include <android/native_window_jni.h>
+#include <android/hardware_buffer_jni.h>
 #include <poll.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
@@ -26,6 +28,7 @@
 #include <cstdio>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,8 +69,8 @@ constexpr unsigned long kDmaBufIoctlSync = _IOW('b', 0, DmaBufSync);
 constexpr uint64_t kDmaBufSyncWrite = 2, kDmaBufSyncStart = 0, kDmaBufSyncEnd = 4;
 constexpr int32_t kColorFormatYuv420Planar = 19;
 constexpr int32_t kColorFormatYuvP010 = 54;
-std::atomic_bool hevc_nv12_surface_failed{false};
-std::atomic_bool p010_surface_failed{false};
+// A failed output format must not disable Surface decoding for other profiles.
+struct SurfaceFailures { std::atomic_bool codec[VDEC_H264_HIGH10 + 1]{}; };
 
 
 
@@ -139,15 +142,15 @@ static bool read_mapper_metadata(AIMapper &mapper, buffer_handle_t handle, int64
     return true;
 }
 
-static int linear_yuv_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned height, bool p010,
-                            LinearYuvLayout &layout) {
-    using GetHandle = buffer_handle_t (*)(const AHardwareBuffer *);
-    static const auto get_handle = reinterpret_cast<GetHandle>(
-        dlsym(RTLD_DEFAULT,"AHardwareBuffer_getNativeHandle"));
-    static AIMapper *mapper = load_graphics_mapper();
-    if (!mapper || !get_handle || (width|height)&1) return -1;
-    auto handle = get_handle(buffer);
-    if (!handle || handle->numFds<1 || handle->numFds>16) return -1;
+struct PlaneMetadata {
+    uint64_t id;
+    unsigned width, height;
+    bool p010;
+    uint32_t pitch, uv, allocation;
+};
+
+static bool read_linear_planes(AIMapper *mapper, buffer_handle_t handle,
+                               unsigned width, unsigned height, bool p010, PlaneMetadata &out) {
     uint8_t metadata[1024];
     MetadataReader reader{};
     uint32_t fourcc{};
@@ -163,15 +166,15 @@ static int linear_yuv_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned h
         !read_mapper_metadata(*mapper,handle,10,metadata,sizeof(metadata),reader) ||
         !reader.number(allocation) || reader.length || !allocation || allocation>UINT32_MAX ||
         !read_mapper_metadata(*mapper,handle,15,metadata,sizeof(metadata),reader))
-        return -1;
+        return false;
     uint64_t count{};
-    if (!reader.number(count) || count!=2) return -1;
+    if (!reader.number(count) || count!=2) return false;
     uint64_t offset[2], pitch[2], size[2];
     for (unsigned plane=0; plane<2; ++plane) {
         uint64_t components{}, step{}, samples{}, rows{}, sx{}, sy{};
-        if (!reader.number(components) || components!=plane+1) return -1;
+        if (!reader.number(components) || components!=plane+1) return false;
         for (unsigned i=0; i<components; ++i)
-            if (!reader.skip_name() || !reader.read(nullptr,3*sizeof(uint64_t))) return -1;
+            if (!reader.skip_name() || !reader.read(nullptr,3*sizeof(uint64_t))) return false;
         if (!reader.number(offset[plane]) || !reader.number(step) || !reader.number(pitch[plane]) ||
             !reader.number(samples) || !reader.number(rows) || !reader.number(size[plane]) ||
             !reader.number(sx) || !reader.number(sy) || step!=8*sample_bytes*(plane+1) ||
@@ -179,10 +182,54 @@ static int linear_yuv_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned h
             pitch[plane]<row_bytes || pitch[plane]>allocation ||
             offset[plane]>allocation || size[plane]>allocation-offset[plane] ||
             pitch[plane]*(height/(plane+1)-1)+row_bytes>size[plane])
-            return -1;
+            return false;
     }
     if (reader.length || offset[0] || offset[1]<size[0] || pitch[0]!=pitch[1] || offset[1]%pitch[0])
-        return -1;
+        return false;
+    out={0,width,height,p010,static_cast<uint32_t>(pitch[0]),
+         static_cast<uint32_t>(offset[1]),static_cast<uint32_t>(allocation)};
+    return true;
+}
+
+// Only immutable gralloc geometry is shared across leases. A new native handle
+// can have different FD numbers. Validate it and synchronize every time.
+struct PlaneCache {
+    PlaneMetadata entries[32]{};
+    unsigned next{}, hits{}, misses{};
+};
+
+static int linear_yuv_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned height, bool p010,
+                            LinearYuvLayout &layout, PlaneCache &cache) {
+    using GetHandle = buffer_handle_t (*)(const AHardwareBuffer *);
+    static const auto get_handle = reinterpret_cast<GetHandle>(
+        dlsym(RTLD_DEFAULT,"AHardwareBuffer_getNativeHandle"));
+    static AIMapper *mapper = load_graphics_mapper();
+    if (!mapper || !get_handle || (width|height)&1) return -1;
+    auto handle = get_handle(buffer);
+    if (!handle || handle->numFds<1 || handle->numFds>16) return -1;
+    using GetId = int (*)(const AHardwareBuffer *, uint64_t *);
+    static const auto get_id = reinterpret_cast<GetId>(dlsym(RTLD_DEFAULT,"AHardwareBuffer_getId"));
+    uint64_t id{};
+    PlaneMetadata m{};
+    const bool keyed = get_id && !get_id(buffer,&id) && id;
+    if (keyed) {
+        for (const auto &entry : cache.entries) {
+            if (entry.id==id && entry.width==width && entry.height==height && entry.p010==p010) {
+                m=entry;
+                ++cache.hits;
+                break;
+            }
+        }
+    }
+    if (!m.id) {
+        if (!read_linear_planes(mapper,handle,width,height,p010,m)) return -1;
+        ++cache.misses;
+        if (keyed) {
+            m.id=id;
+            cache.entries[cache.next++ % (sizeof(cache.entries)/sizeof(cache.entries[0]))]=m;
+        }
+    }
+    const uint64_t allocation=m.allocation;
     // Mapper reports the pixel allocation. The DMA heap can page-align its FD size.
     const uint64_t page_size = getpagesize();
     const uint64_t padded_size = (allocation + page_size - 1) / page_size * page_size;
@@ -193,7 +240,7 @@ static int linear_yuv_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned h
         const off_t size = lseek(fd,0,SEEK_END);
         if (size < 0 || static_cast<uint64_t>(size)>UINT32_MAX) continue;
         const auto bytes = static_cast<uint64_t>(size);
-        if (bytes!=allocation && (!p010 || bytes!=padded_size)) continue;
+        if (bytes!=allocation && bytes!=padded_size) continue;
         DmaBufSync sync={kDmaBufSyncStart | 1};
         if (ioctl(fd,kDmaBufIoctlSync,&sync)) continue;
         sync.flags=kDmaBufSyncEnd | 1;
@@ -202,7 +249,7 @@ static int linear_yuv_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned h
         fd_size=static_cast<uint32_t>(size);
     }
     if (unique<0) return -1;
-    layout={static_cast<uint32_t>(pitch[0]),static_cast<uint32_t>(offset[1]),fd_size};
+    layout={m.pitch,m.uv,fd_size};
     return unique;
 }
 
@@ -232,9 +279,22 @@ static bool decoder_p010(uint32_t codec) {
     return codec == VDEC_HEVC_MAIN10 || codec == VDEC_VP9_PROFILE2 || codec == VDEC_AV1_MAIN10 ||
            codec == VDEC_VVC_MAIN10 || codec == VDEC_H264_HIGH10;
 }
+static void log_codec_name(AMediaCodec *codec, const char *operation, const char *mime,
+                           uint32_t width, uint32_t height) {
+    using GetName = media_status_t (*)(AMediaCodec *, char **);
+    using ReleaseName = void (*)(AMediaCodec *, char *);
+    static auto get_name = (GetName)dlsym(RTLD_DEFAULT, "AMediaCodec_getName");
+    static auto release_name = (ReleaseName)dlsym(RTLD_DEFAULT, "AMediaCodec_releaseName");
+    char *name = nullptr;
+    if (get_name && get_name(codec, &name) != AMEDIA_OK) name = nullptr;
+    LOG("%s %s %ux%u with %s", operation, mime, width, height,
+        name ? name : "MediaCodec");
+    if (name && release_name) release_name(codec, name);
+}
+
 class Decoder {
 public:
-    explicit Decoder(std::atomic_bool &surface_failed) : surface_failed_(surface_failed) {}
+    explicit Decoder(SurfaceFailures &surface_failed) : surface_failed_(surface_failed) {}
     ~Decoder() { release(); }
 
     void release() {
@@ -270,9 +330,10 @@ public:
         }
         bitstream_ = (const uint8_t *)p;
         config_ = c;
-        if (c.type == VDEC_CONFIG_SURFACE && (c.codec == VENC_H264 || c.codec == VENC_HEVC) &&
+        const bool use_surface = c.type == VDEC_CONFIG_SURFACE && !surface_failed_.codec[c.codec].load();
+        if (use_surface && !decoder_p010(c.codec) &&
             c.width % 4 == 0 && c.height % 2 == 0 && c.stride % 4 == 0 &&
-            c.rows % 2 == 0 && !(c.codec == VENC_H264 ? surface_failed_ : hevc_nv12_surface_failed).load()) {
+            c.rows % 2 == 0) {
             gpu_ = std::make_unique<GpuYuvTransfer>();
             if (gpu_->available() &&
                 AImageReader_newWithUsage(c.width, c.height, AIMAGE_FORMAT_PRIVATE,
@@ -283,8 +344,7 @@ public:
             }
             if (!codec_) release_surface();
         }
-        if (!codec_ && c.type == VDEC_CONFIG_SURFACE && decoder_p010(c.codec) &&
-            !p010_surface_failed.load()) {
+        if (!codec_ && use_surface && decoder_p010(c.codec)) {
             if (c.width % 4 == 0 && c.height % 2 == 0 && c.stride % 4 == 0 && c.rows % 2 == 0) {
                 gpu_ = std::make_unique<GpuYuvTransfer>(true);
                 if (gpu_->available())
@@ -311,15 +371,7 @@ public:
         src_p010_ = false;
         shown_ = false;
         eos_ = false;
-        using GetName = media_status_t (*)(AMediaCodec *, char **);
-        using ReleaseName = void (*)(AMediaCodec *, char *);
-        static auto get_name = (GetName)dlsym(RTLD_DEFAULT, "AMediaCodec_getName");
-        static auto release_name = (ReleaseName)dlsym(RTLD_DEFAULT, "AMediaCodec_releaseName");
-        char *name = nullptr;
-        if (get_name && get_name(codec_, &name) != AMEDIA_OK) name = nullptr;
-        LOG("decoding %s %ux%u with %s", decoder_mime(c.codec), c.width, c.height,
-            name ? name : "MediaCodec");
-        if (name && release_name) release_name(codec_, name);
+        log_codec_name(codec_, "decoding", decoder_mime(c.codec), c.width, c.height);
         LOG("ASL decode output configured: %s", surface_ ? (gpu_ ? (decoder_p010(config_.codec) ? "Mali P010" : "Mali NV12") : "P010 surface") : "byte buffer");
         return true;
     }
@@ -357,6 +409,11 @@ public:
         }
         Capture &cap = captures_[c.index];
         release_capture(c.index);
+        // NV12 surface decode only exports an AImage or writes the DMA-BUF via Vulkan.
+        if (surface_ && gpu_ && !decoder_p010(config_.codec)) {
+            cap = {fd, nullptr, c.size};
+            return;
+        }
         void *p = mmap(nullptr, c.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p == MAP_FAILED) {
             LOG("could not map capture buffer %u: %s", c.index, strerror(errno));
@@ -470,7 +527,7 @@ public:
     vdec_event receive(uint32_t capture, bool peek = false, ssize_t *deferred_release = nullptr,
                        bool keep_backing = false, int64_t timeout_us = 20000) {
         vdec_event event{VDEC_EVENT, -1, 0, 0, 0};
-        if (!codec_ || (!peek && (capture >= VDEC_MAX_SURFACES || !captures_[capture].data)))
+        if (!codec_ || (!peek && (capture >= VDEC_MAX_SURFACES || captures_[capture].fd < 0)))
             return event;
         AMediaCodecBufferInfo info{};
         for (;;) {
@@ -536,9 +593,7 @@ public:
                 } else {
                     // Once packets have been submitted, the current decoder's
                     // references cannot be carried to a byte-buffer decoder.
-                    if (config_.codec == VENC_H264) surface_failed_.store(true);
-                    else if (config_.codec == VENC_HEVC) hevc_nv12_surface_failed.store(true);
-                    else p010_surface_failed.store(true);
+                    surface_failed_.codec[config_.codec].store(true);
                     event.status = -1;
                     LOG("ASL %s delivery failed", gpu_ ? (decoder_p010(config_.codec) ? "Mali P010" : "Mali NV12") : "P010 surface");
                 }
@@ -652,6 +707,7 @@ private:
     };
     std::unique_ptr<DecodeReadinessPool> readiness_;
     unsigned held_images_ = 0;
+    PlaneCache planes_{};
     bool raw_started_ = false;
 
     bool arm_capture_write(Capture &capture, int64_t token) {
@@ -746,14 +802,18 @@ private:
     }
 
     void release_surface() {
+        if (planes_.hits || planes_.misses)
+            LOG("YUV plane layout hits=%u misses=%u",planes_.hits,planes_.misses);
+        planes_={};
+        raw_started_=false;
+        for (uint32_t i=0; i<VDEC_MAX_SURFACES; ++i) release_raw(i);
         if (nv12_direct_frames_ || nv12_transferred_frames_) {
-            LOG("NV12 output summary direct=%llu transferred=%llu",
+            LOG("NV12 output summary direct=%llu transferred=%llu held=%u",
                 static_cast<unsigned long long>(nv12_direct_frames_),
-                static_cast<unsigned long long>(nv12_transferred_frames_));
+                static_cast<unsigned long long>(nv12_transferred_frames_), held_images_);
             nv12_direct_frames_ = 0;
             nv12_transferred_frames_ = 0;
         }
-        for (uint32_t i=0; i<VDEC_MAX_SURFACES; ++i) release_raw(i);
         gpu_.reset();
         if (reader_) AImageReader_delete(reader_);
         reader_ = nullptr;
@@ -806,9 +866,9 @@ private:
         const unsigned lease_limit = p010 ? kP010DirectLeaseLimit : kNv12DirectLeaseLimit;
         if (valid && !keep_backing && held_images_ < lease_limit && !capture.image) {
             LinearYuvLayout layout{};
-            const int fd=linear_yuv_dmabuf(buffer,crop.right,crop.bottom,p010,layout);
-            if (fd>=0 && (!p010 || (gpu_ && gpu_->can_sample_linear_p010(
-                    crop.right,crop.bottom,layout.stride,layout.uv_offset,layout.size)))) {
+            const int fd=linear_yuv_dmabuf(buffer,crop.right,crop.bottom,p010,layout,planes_);
+            if (fd>=0 && gpu_ && gpu_->can_sample_linear_yuv(
+                    crop.right,crop.bottom,layout.stride,layout.uv_offset,layout.size)) {
                 capture.image=image;
                 capture.raw_fd=fd;
                 capture.layout=layout;
@@ -931,7 +991,7 @@ private:
     vdec_config config_ = {};
     const uint8_t *bitstream_ = nullptr;
     size_t bitstream_size_ = 0;
-    std::atomic_bool &surface_failed_;
+    SurfaceFailures &surface_failed_;
     std::unique_ptr<GpuYuvTransfer> gpu_;
     AImageReader *reader_ = nullptr;
     ANativeWindow *surface_ = nullptr;
@@ -948,9 +1008,11 @@ private:
     bool eos_ = false;
 };
 
+#include "encoder_input.h"
+
 class Session {
 public:
-    Session(int fd, std::atomic_bool &surface_failed) : fd_(fd), decoder_(surface_failed) {}
+    Session(int fd, SurfaceFailures &surface_failed) : fd_(fd), decoder_(surface_failed) {}
     ~Session() {
         release();
         close(fd_);
@@ -965,12 +1027,31 @@ public:
             if (n <= 0) return;
             uint32_t type;
             memcpy(&type, buf, sizeof type);
-            if (type == VENC_CONFIG && n == (ssize_t)sizeof(venc_config)) {
+            if ((type == VENC_CONFIG_VA || type == VENC_CONFIG_VA_SURFACE) && n == (ssize_t)sizeof(venc_va_config)) {
+                venc_va_config request;
+                memcpy(&request, buf, sizeof request);
+                bool surface = type == VENC_CONFIG_VA_SURFACE;
+                request.config.type = VENC_CONFIG_VA;
+                bool ok = request.component[0] && !request.component[sizeof(request.component)-1] &&
+                    (request.config.codec == VENC_H264 || request.config.codec == VENC_HEVC) &&
+                    request.config.inputs == 0 && request.config.outputs == 1 &&
+                    configure(request.config, fds, nfds, request.component, surface);
+                for (int i = 0; i < nfds; i++) close(fds[i]);
+                reply(ok ? 0 : -1, 0, false);
+            } else if (type == VENC_CONFIG && n == (ssize_t)sizeof(venc_config)) {
                 venc_config c;
                 memcpy(&c, buf, sizeof c);
                 bool ok = configure(c, fds, nfds);
                 for (int i = 0; i < nfds; i++) close(fds[i]);
                 reply(ok ? 0 : -1, 0, false);
+            } else if (type == VENC_FRAME_DMABUF && n == sizeof(venc_dmabuf)) {
+                venc_dmabuf frame;
+                memcpy(&frame, buf, sizeof frame);
+                uint32_t bytes = 0;
+                bool key = false;
+                bool ok = nfds == 1 && encode_dmabuf(frame, fds[0], &bytes, &key);
+                for (int i = 0; i < nfds; i++) close(fds[i]);
+                reply(ok ? 0 : -1, bytes, key);
             } else if (type == VENC_FRAME && n == (ssize_t)sizeof(venc_frame)) {
                 venc_frame f;
                 memcpy(&f, buf, sizeof f);
@@ -1099,28 +1180,39 @@ private:
 
     void release() {
         decoder_.release();
+        surface_input_.reset();
         if (codec_) {
-            AMediaCodec_stop(codec_);
-            AMediaCodec_delete(codec_);
+            media_status_t stopped = AMediaCodec_stop(codec_);
+            media_status_t deleted = AMediaCodec_delete(codec_);
+            LOG("encoder release frames=%u returned=%u stop=%d delete=%d", frames_, returned_, stopped, deleted);
+            LOG("encoder DMA-BUF inputs unmapped=%u", unmapped_inputs_);
+            frames_ = returned_ = unmapped_inputs_ = 0;
             codec_ = nullptr;
         }
-        for (auto &m : inputs_) munmap(m.data, m.size);
-        for (auto &m : outputs_) munmap(m.data, m.size);
+        unsigned unmapped = 0;
+        for (auto &m : inputs_) unmapped += munmap(m.data, m.size) == 0;
+        for (auto &m : outputs_) unmapped += munmap(m.data, m.size) == 0;
+        if (!inputs_.empty() || !outputs_.empty())
+            LOG("encoder unmapped %u/%zu", unmapped, inputs_.size()+outputs_.size());
         inputs_.clear();
         outputs_.clear();
         header_.clear();
     }
 
-    AMediaCodec *create(const venc_config &c, bool with_profile) {
+    static bool is_p010(const venc_config &c) {
+        return c.type == VENC_CONFIG_VA && c.codec == VENC_HEVC && c.profile == 2;
+    }
+
+    AMediaCodec *create(const venc_config &c, bool with_profile, const char *component, bool surface=false) {
         const char *mime = c.codec == VENC_HEVC ? "video/hevc" : "video/avc";
-        AMediaCodec *codec = AMediaCodec_createEncoderByType(mime);
+        AMediaCodec *codec = component ? AMediaCodec_createCodecByName(component) : AMediaCodec_createEncoderByType(mime);
         if (!codec) return nullptr;
         float fps = c.fps_num ? (float)c.fps_den / (float)c.fps_num : 60.0f;
         AMediaFormat *f = AMediaFormat_new();
         AMediaFormat_setString(f, AMEDIAFORMAT_KEY_MIME, mime);
         AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_WIDTH, (int32_t)c.width);
         AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_HEIGHT, (int32_t)c.height);
-        AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatYuv420SemiPlanar);
+        AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_COLOR_FORMAT, surface ? 0x7f000789 : is_p010(c) ? kColorFormatYuvP010 : kColorFormatYuv420SemiPlanar);
         AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_BIT_RATE, (int32_t)std::max(c.bitrate, 500000u));
         AMediaFormat_setInt32(f, "bitrate-mode", c.vbr ? 1 : 2);
         AMediaFormat_setFloat(f, AMEDIAFORMAT_KEY_FRAME_RATE, fps);
@@ -1137,15 +1229,21 @@ private:
         }
         media_status_t s = AMediaCodec_configure(codec, f, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
         AMediaFormat_delete(f);
+        if (s==AMEDIA_OK && surface) {
+            surface_input_=std::make_unique<EncoderInput>();
+            if (!surface_input_->open(codec,c,is_p010(c))) s=AMEDIA_ERROR_UNSUPPORTED;
+        }
         if (s == AMEDIA_OK) s = AMediaCodec_start(codec);
         if (s != AMEDIA_OK) {
+            surface_input_.reset();
             AMediaCodec_delete(codec);
             return nullptr;
         }
+        log_codec_name(codec, "encoding", mime, c.width, c.height);
         return codec;
     }
 
-    bool configure(const venc_config &c, const int *fds, int nfds) {
+    bool configure(const venc_config &c, const int *fds, int nfds, const char *component = nullptr, bool surface=false) {
         release();
         if (c.inputs + c.outputs != (uint32_t)nfds || c.width < 64 || c.height < 64 || c.stride < c.width ||
             c.rows < c.height || (uint64_t)c.stride * c.rows * 3 / 2 > c.input_size) {
@@ -1164,28 +1262,37 @@ private:
             }
             (input ? inputs_ : outputs_).push_back({(uint8_t *)p, size});
         }
-        codec_ = create(c, true);
-        if (!codec_) codec_ = create(c, false);
+        if (surface) {
+            component_=component;
+            codec_=create(c,true,component,true);
+            LOG("VA encoder surface %s",codec_ ? "ready" : "fallback");
+        }
+        if (!codec_) codec_ = create(c, true, component);
+        if (!codec_ && !component) codec_ = create(c, false, nullptr);
         if (!codec_) {
             LOG("no %s encoder for %ux%u", decoder_mime(c.codec), c.width, c.height);
             release();
             return false;
         }
         config_ = c;
-        dst_stride_ = (int32_t)c.width;
+        read_input_layout(c);
+        return true;
+    }
+
+    void read_input_layout(const venc_config &c) {
+        dst_stride_ = (int32_t)c.width * (is_p010(c) ? 2 : 1);
         dst_rows_ = (int32_t)c.height;
         using InputFormat = AMediaFormat *(*)(AMediaCodec *);
         static auto input_format = (InputFormat)dlsym(RTLD_DEFAULT, "AMediaCodec_getInputFormat");
         if (AMediaFormat *in = input_format ? input_format(codec_) : nullptr) {
             int32_t v;
-            if (AMediaFormat_getInt32(in, "stride", &v) && v >= (int32_t)c.width) dst_stride_ = v;
+            if (AMediaFormat_getInt32(in, "stride", &v) && v >= dst_stride_) dst_stride_ = v;
             if (AMediaFormat_getInt32(in, "slice-height", &v) && v >= (int32_t)c.height) dst_rows_ = v;
             AMediaFormat_delete(in);
         }
         LOG("%s %ux%u at %.2f fps, %u kbit/s %s, input stride %d rows %d", c.codec == VENC_H264 ? "H.264" : "HEVC",
             c.width, c.height, c.fps_num ? (double)c.fps_den / c.fps_num : 0.0, c.bitrate / 1000,
             c.vbr ? "VBR" : "CBR", dst_stride_, dst_rows_);
-        return true;
     }
 
     static void touch(const venc_touch &t) {
@@ -1210,30 +1317,80 @@ private:
         AMediaFormat_delete(p);
     }
 
-    bool encode(const venc_frame &f, uint32_t *bytes, bool *key) {
-        if (!codec_ || f.input >= inputs_.size() || f.output >= outputs_.size()) return false;
-        if (f.keyframe) {
-            AMediaFormat *p = AMediaFormat_new();
-            AMediaFormat_setInt32(p, "request-sync", 0);
-            AMediaCodec_setParameters(codec_, p);
-            AMediaFormat_delete(p);
+    bool encode_dmabuf(const venc_dmabuf &in, int fd, uint32_t *bytes, bool *key) {
+        const uint32_t w = config_.width * (is_p010(config_) ? 2 : 1);
+        const uint32_t h = config_.height;
+        struct stat st{};
+        if (!codec_ || config_.type != VENC_CONFIG_VA || !h || (h & 1) || in.stride < w ||
+            uint64_t(in.stride) * h > in.uv_offset ||
+            in.uv_offset + uint64_t(in.stride) * (h / 2 - 1) + w > in.frame.bytes ||
+            fstat(fd, &st) || st.st_size < in.frame.bytes) return false;
+        if (surface_input_) {
+            if (in.frame.output>=outputs_.size()) return false;
+            if (in.frame.keyframe) request_sync();
+            if (surface_input_->write(fd,in,config_,is_p010(config_)))
+                return collect(in.frame,bytes,key);
+            LOG("VA encoder surface transfer failed, restarting with byte buffers");
+            surface_input_.reset();
+            AMediaCodec_stop(codec_);
+            AMediaCodec_delete(codec_);
+            header_.clear();
+            codec_=create(config_,true,component_.c_str());
+            if (!codec_) return false;
+            read_input_layout(config_);
         }
+        void *src = mmap(nullptr, in.frame.bytes, PROT_READ, MAP_SHARED, fd, 0);
+        if (src == MAP_FAILED) return false;
+        dma_buf_sync sync{DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+        bool ok = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == 0;
+        if (ok) {
+            ok = encode(in.frame, bytes, key, static_cast<const uint8_t *>(src), in.stride, in.uv_offset);
+            sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+            if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) ok = false;
+        }
+        if (munmap(src, in.frame.bytes)) return false;
+        ++unmapped_inputs_;
+        return ok;
+    }
+
+    bool encode(const venc_frame &f, uint32_t *bytes, bool *key, const uint8_t *src = nullptr,
+                uint32_t stride = 0, size_t uv_offset = 0) {
+        if (!codec_ || f.output >= outputs_.size()) return false;
+        if (!src) {
+            if (f.input >= inputs_.size()) return false;
+            src = inputs_[f.input].data;
+            stride = config_.stride;
+            uv_offset = (size_t)stride * config_.rows;
+        }
+        if (f.keyframe) request_sync();
         ssize_t in = AMediaCodec_dequeueInputBuffer(codec_, 100000);
         if (in < 0) return false;
         size_t capacity = 0;
         uint8_t *dst = AMediaCodec_getInputBuffer(codec_, (size_t)in, &capacity);
         size_t need = (size_t)dst_stride_ * dst_rows_ + (size_t)dst_stride_ * ((config_.height + 1) / 2);
         if (!dst || capacity < need) return false;
-        const uint8_t *src = inputs_[f.input].data;
+        const size_t row_bytes = config_.width * (is_p010(config_) ? 2 : 1);
         for (uint32_t y = 0; y < config_.height; y++)
-            memcpy(dst + (size_t)y * dst_stride_, src + (size_t)y * config_.stride, config_.width);
-        const uint8_t *src_uv = src + (size_t)config_.stride * config_.rows;
+            memcpy(dst + (size_t)y * dst_stride_, src + (size_t)y * stride, row_bytes);
+        const uint8_t *src_uv = src + uv_offset;
         uint8_t *dst_uv = dst + (size_t)dst_stride_ * dst_rows_;
         for (uint32_t y = 0; y < (config_.height + 1) / 2; y++)
-            memcpy(dst_uv + (size_t)y * dst_stride_, src_uv + (size_t)y * config_.stride, config_.width);
+            memcpy(dst_uv + (size_t)y * dst_stride_, src_uv + (size_t)y * stride, row_bytes);
         if (AMediaCodec_queueInputBuffer(codec_, (size_t)in, 0, need, (uint64_t)std::max<int64_t>(f.pts_us, 0), 0) !=
             AMEDIA_OK)
             return false;
+        return collect(f,bytes,key);
+    }
+
+    void request_sync() {
+        AMediaFormat *p=AMediaFormat_new();
+        AMediaFormat_setInt32(p,"request-sync",0);
+        AMediaCodec_setParameters(codec_,p);
+        AMediaFormat_delete(p);
+    }
+
+    bool collect(const venc_frame &f, uint32_t *bytes, bool *key) {
+        ++frames_;
         Mapping &out = outputs_[f.output];
         for (int tries = 0; tries < 20; tries++) {
             AMediaCodecBufferInfo info;
@@ -1244,8 +1401,14 @@ private:
             if (o < 0) return false;
             size_t size = 0;
             uint8_t *data = AMediaCodec_getOutputBuffer(codec_, (size_t)o, &size);
-            const uint8_t *payload = data ? data + info.offset : nullptr;
-            size_t length = data ? (size_t)info.size : 0;
+            if (!data || info.offset < 0 || info.size <= 0 ||
+                static_cast<size_t>(info.offset) > size ||
+                static_cast<size_t>(info.size) > size - static_cast<size_t>(info.offset)) {
+                AMediaCodec_releaseOutputBuffer(codec_, (size_t)o, false);
+                return false;
+            }
+            const uint8_t *payload = data + info.offset;
+            const size_t length = static_cast<size_t>(info.size);
             if (info.flags & kBufferFlagCodecConfig) {
                 header_.assign(payload, payload + length);
                 AMediaCodec_releaseOutputBuffer(codec_, (size_t)o, false);
@@ -1255,20 +1418,24 @@ private:
             bool prepend = *key && !header_.empty() &&
                            (length < header_.size() || memcmp(payload, header_.data(), header_.size()) != 0);
             size_t total = length + (prepend ? header_.size() : 0);
-            bool fits = payload && total <= out.size;
+            bool fits = total <= out.size;
             if (fits) {
                 if (prepend) memcpy(out.data, header_.data(), header_.size());
                 memcpy(out.data + (prepend ? header_.size() : 0), payload, length);
                 *bytes = (uint32_t)total;
             }
-            AMediaCodec_releaseOutputBuffer(codec_, (size_t)o, false);
-            return fits;
+            if (AMediaCodec_releaseOutputBuffer(codec_, (size_t)o, false) != AMEDIA_OK) return false;
+            ++returned_;
+            return fits && (config_.type != VENC_CONFIG_VA || info.presentationTimeUs == f.pts_us);
         }
         return false;
     }
 
     int fd_;
     AMediaCodec *codec_ = nullptr;
+    std::unique_ptr<EncoderInput> surface_input_;
+    std::string component_;
+    unsigned frames_ = 0, returned_ = 0, unmapped_inputs_ = 0;
     venc_config config_ = {};
     int32_t dst_stride_ = 0, dst_rows_ = 0;
     std::vector<Mapping> inputs_, outputs_;
@@ -1279,7 +1446,7 @@ private:
 std::atomic<int> g_listener{-1};
 
 void serve(int listener) {
-    const auto surface_failed = std::make_shared<std::atomic_bool>(false);
+    const auto surface_failed = std::make_shared<SurfaceFailures>();
     for (;;) {
         int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
         if (fd < 0) {
@@ -1298,6 +1465,13 @@ void serve(int listener) {
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_asl_codec_VideoCodecBridge_nativeStart(JNIEnv *env, jobject, jstring jpath) {
     if (g_listener.load() >= 0) return JNI_TRUE;
+    static std::once_flag init_encoder;
+    std::call_once(init_encoder,[env] {
+        if (env->GetJavaVM(&encoder_vm)!=JNI_OK) return;
+        auto cls=env->FindClass("dev/asl/codec/EncoderSurface");
+        if (cls) encoder_class=(jclass)env->NewGlobalRef(cls);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    });
     const char *path = env->GetStringUTFChars(jpath, nullptr);
     sockaddr_un addr = {};
     addr.sun_family = AF_UNIX;

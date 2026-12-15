@@ -1,5 +1,7 @@
 # ASL 原生运行验证
 
+[视频驱动验收清单与编解码格式支持情况](video-driver-checklist.md)
+
 项目全名为 Android Subsystem for Linux（安卓子系统 for Linux），简称 ASL。
 
 - 上游：DroidDeck 0.7.11，c6169cba808d82f4d247b00bf01827506c1db54d。

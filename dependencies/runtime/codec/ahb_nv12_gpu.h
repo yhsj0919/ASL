@@ -167,12 +167,12 @@ class GpuYuvTransfer {
         return true;
     }
 
-    bool import_target(Target &f, int fd, VkDeviceSize bytes) {
+    bool import_target(Target &f, int fd, VkDeviceSize bytes, bool copy=false) {
         auto fd_props=(PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(device,"vkGetMemoryFdPropertiesKHR");
         if (!fd_props) return false;
         VkExternalMemoryBufferCreateInfo ext_buffer{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO}; ext_buffer.handleTypes=dma;
         VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,&ext_buffer};
-        buffer.size=bytes; buffer.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        buffer.size=bytes; buffer.usage=copy ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         GPU_TRY(vkCreateBuffer(device,&buffer,nullptr,&f.buffer));
         VkMemoryRequirements req{}; vkGetBufferMemoryRequirements(device,f.buffer,&req);
         VkMemoryFdPropertiesKHR fp{VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
@@ -193,6 +193,93 @@ class GpuYuvTransfer {
 public:
     explicit GpuYuvTransfer(bool ten_bit = false) : p010(ten_bit) {}
     bool available() { return init(); }
+
+    // Used only by the encoder. Both buffers have verified linear Y/UV layout.
+    bool copy_linear(int src, int dst, unsigned width_bytes, unsigned height,
+                     unsigned sp, unsigned suv, unsigned dp, unsigned duv) {
+        if (failed || !width_bytes || !height || height%2 || (width_bytes|sp|dp|suv|duv)%4 ||
+            width_bytes>sp || width_bytes>dp || uint64_t(sp)*height>suv || uint64_t(dp)*height>duv)
+            return false;
+        failed=true;
+        if (!init()) return false;
+        if (!commands) {
+            VkPhysicalDeviceExternalBufferInfo info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+            info.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            info.handleType=dma;
+            VkExternalBufferProperties props{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+            vkGetPhysicalDeviceExternalBufferProperties(physical,&info,&props);
+            if (!(props.externalMemoryProperties.externalMemoryFeatures &
+                VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) return false;
+            VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pi.queueFamilyIndex=family;
+            pi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            GPU_TRY(vkCreateCommandPool(device,&pi,nullptr,&commands));
+            VkCommandBufferAllocateInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            bi.commandPool=commands;
+            bi.commandBufferCount=1;
+            GPU_TRY(vkAllocateCommandBuffers(device,&bi,&command));
+            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            GPU_TRY(vkCreateFence(device,&fi,nullptr,&fence));
+        }
+        const int fds[]={src,dst};
+        VkBuffer buffers[2];
+        VkBufferMemoryBarrier barriers[2]{};
+        struct stat ids[2]{};
+        for (unsigned i=0;i<2;i++) {
+            if (fstat(fds[i],&ids[i])) return false;
+            if (i && ids[0].st_dev==ids[1].st_dev && ids[0].st_ino==ids[1].st_ino) return false;
+            const VkDeviceSize bytes=(i?duv:suv)+VkDeviceSize(i?dp:sp)*(height/2-1)+width_bytes;
+            if (ids[i].st_size<0 || bytes>VkDeviceSize(ids[i].st_size)) return false;
+            auto it=std::find_if(targets.begin(),targets.end(),[&](auto &t){
+                return t->bytes==bytes && t->identity.st_dev==ids[i].st_dev && t->identity.st_ino==ids[i].st_ino;
+            });
+            if (it==targets.end()) {
+                auto item=std::unique_ptr<Target>(new Target{device,ids[i],bytes});
+                if (!import_target(*item,fds[i],bytes,true)) return false;
+                targets.push_front(std::move(item));
+                if (targets.size()>16) targets.pop_back();
+            } else targets.splice(targets.begin(),targets,it);
+            buffers[i]=targets.front()->buffer;
+            auto &b=barriers[i];
+            b.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            b.srcQueueFamilyIndex=VK_QUEUE_FAMILY_FOREIGN_EXT;
+            b.dstQueueFamilyIndex=family;
+            b.buffer=buffers[i];
+            b.size=VK_WHOLE_SIZE;
+            b.dstAccessMask=i?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_TRANSFER_READ_BIT;
+        }
+        GPU_TRY(vkResetCommandBuffer(command,0));
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        GPU_TRY(vkBeginCommandBuffer(command,&begin));
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0,0,nullptr,2,barriers,0,nullptr);
+        for (unsigned plane=0;plane<2;plane++) {
+            const unsigned h=height>>plane;
+            VkBufferCopy region{plane?suv:0u,plane?duv:0u,width_bytes};
+            if (sp==dp && dp==width_bytes) region.size*=h;
+            for (unsigned y=0;y<h;y++) {
+                vkCmdCopyBuffer(command,buffers[0],buffers[1],1,&region);
+                if (region.size!=width_bytes) break;
+                region.srcOffset+=sp;
+                region.dstOffset+=dp;
+            }
+        }
+        for (auto &b:barriers) {
+            std::swap(b.srcQueueFamilyIndex,b.dstQueueFamilyIndex);
+            std::swap(b.srcAccessMask,b.dstAccessMask);
+        }
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0,0,nullptr,2,barriers,0,nullptr);
+        GPU_TRY(vkEndCommandBuffer(command));
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount=1;
+        submit.pCommandBuffers=&command;
+        GPU_TRY(vkResetFences(device,1,&fence));
+        GPU_TRY(vkQueueSubmit(queue,1,&submit,fence));
+        GPU_TRY(vkWaitForFences(device,1,&fence,VK_TRUE,UINT64_MAX));
+        failed=false;
+        return true;
+    }
 
     void release_target(int fd) {
         struct stat identity{};
@@ -220,9 +307,9 @@ public:
         if (instance) vkDestroyInstance(instance,nullptr);
     }
 
-    bool can_sample_linear_p010(uint32_t width, uint32_t height, uint32_t pitch,
+    bool can_sample_linear_yuv(uint32_t width, uint32_t height, uint32_t pitch,
                                 uint32_t uv_offset, uint32_t size) {
-        if (!p010 || !device || !width || !height || (width | height) & 1) return false;
+        if (!device || !width || !height || (width | height) & 1) return false;
         if (width != linear_width || height != linear_height) {
             linear_width = width;
             linear_height = height;
@@ -231,7 +318,8 @@ public:
                 plane = {};
                 VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
                 ci.imageType = VK_IMAGE_TYPE_2D;
-                ci.format = i ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R16_UNORM;
+                ci.format = p010 ? (i ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R16_UNORM)
+                                 : (i ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8_UNORM);
                 ci.extent = {width >> i, height >> i, 1};
                 ci.mipLevels = ci.arrayLayers = 1;
                 ci.samples = VK_SAMPLE_COUNT_1_BIT;

@@ -1,4 +1,14 @@
+#include <vulkan/vulkan.h>
+
+static bool inject_loss = false;
+static VkResult probe_status(VkDevice device, VkFence fence) {
+    if (inject_loss) return VK_ERROR_DEVICE_LOST;
+    return vkGetFenceStatus(device, fence);
+}
+
+#define vkGetFenceStatus probe_status
 #include "decode_readiness.h"
+#undef vkGetFenceStatus
 
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +67,12 @@ int main() {
             check(pool.signal(5), "signaling the first token on the second device");
             check(wait_readable(fences[4]), "second device must publish independently");
             check(poll(&fences[0], 1, 0) == 0, "oldest token must remain pending");
+            if (round % 2) {
+                inject_loss = true;
+                check(!pool.arm(buffers[4], 9), "reject submission after secondary fence loss");
+                inject_loss = false;
+                check(!pool.arm(buffers[4], 10), "failed pool must stay closed");
+            }
         }
         for (unsigned i = 0; i < count; ++i) {
             check(wait_readable(fences[i]), "destroying the pool must release every gate");

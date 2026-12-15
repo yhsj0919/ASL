@@ -97,7 +97,7 @@ ASL 用完整的 Ubuntu FFmpeg 包替换自带包，默认入口是
 
 在 ARM64 Ubuntu 环境运行 `sh build-ubuntu-8.0.4.sh`。脚本读取
 `source` 中的 8.0.4 上游源码及 Ubuntu 8.0.1 打包基线，校验
-8.0.4 归档 SHA-256，直接应用 `ffmpeg-8.0.4-explicit-drain.patch`，
-并用 Ubuntu 的标准版和扩展版规则构建。补丁保留 H.264 VA-API 的
-显式排空及 seek 重置，并对齐 8.0.4 的硬件回调注册表。
-仓库只保留最新的 FFmpeg 8.0.4 +asl3 构建包，旧版源码和补丁仍可重新构建。最新 ASL 调试 APK 和校验和位于项目根目录的 artifacts。
+8.0.4 归档 SHA-256，应用 H.264 和 HEVC 排空、HEVC 参数集和 AV1 完整 OBU 补丁。
++asl4 使用 vaASLAv1ObuV1 协商原始 OBU 输入，需配套支持隐藏参考帧显示的 ASL VA 驱动。
+运行 bash validate-av1.sh main8.mp4 main10.mp4 比较两种位深的单轮、循环和 seek。
+APK 资源位于 app/src/main/assets/runtime/ffmpeg，版本和所有包必须一致。+asl3 预构建包留作回滚。
