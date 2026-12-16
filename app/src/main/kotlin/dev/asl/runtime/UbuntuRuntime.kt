@@ -86,7 +86,7 @@ class UbuntuRuntime(private val context: Context) {
         }
     }
 
-    private val graphicsBuild get() = context.applicationInfo.sourceDir
+    private val graphicsBuild get() = context.applicationInfo.sourceDir + ":mesa-26.3.2-g2-927435d"
     private fun graphicsMarker(system: File) = File(system, ".asl-window-components")
     private fun graphicsReady(system: File): Boolean =
         graphicsMarker(system).takeIf { it.isFile }?.readText() == graphicsBuild &&

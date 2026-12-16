@@ -7,6 +7,7 @@
     "libGLX_mesa.so.0": "39d076dfdcc2550686361369a24e942195e5da5c8e0cfde748be2edd60f510fe",
     "libgbm.so.1": "c6c449743f31fbd747f4750d730ef21267ea42ed094a70ac896d8e354355f99a",
     "libEGL_mesa.so.0.0.0": "3d2b5134ac8b4fb017cddd5b5bc806fef490777c36eeb0fb20911ac2b284a863",
-    "malibridge/libgallium-26.3.2.so": "40b67de0b38d182adb92dd2a5befc0807687b1a3363f82a57b9f97fe1cfeefd2"
+    "malibridge/libgallium-26.3.2.so": "40b67de0b38d182adb92dd2a5befc0807687b1a3363f82a57b9f97fe1cfeefd2",
+    "libvulkan_panvk_g2.so": "e4589721a6b0c7c264c8d7b206602048a82e09daefd472a1696955c5cc466e63"
   }
 }

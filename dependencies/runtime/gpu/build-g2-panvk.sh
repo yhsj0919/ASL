@@ -2,7 +2,7 @@
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-panvk="$here/panvk-g2-6c81aa8.tar.gz"
+panvk="$here/panvk-g2-927435d.tar.gz"
 platform="$here/mesa-wsi-cad5ef5.tar.gz"
 destination=${1:?output directory}
 
@@ -15,8 +15,8 @@ check_archive() {
     fi
 }
 
-# freefrank/mali-g2-panvk 6c81aa8, and the WSI subset of Mesa cad5ef5.
-check_archive f8a9d26ed48ca81b47c7a6fb0f8f21c40bfaf2cccce61cfe2c630d590a68b99d "$panvk"
+# freefrank/mali-g2-panvk 927435d, and the WSI subset of Mesa cad5ef5.
+check_archive 6063d90b2c8d44baab0610891a2926930dfa5a5272bb1abcb857c8fb6b236095 "$panvk"
 check_archive ba000a02b6ba483af9d7280e187060e9d690c876fa7b27ddc0e9a53a90c3be68 "$platform"
 mkdir -p -- "$destination"
 destination=$(cd -- "$destination" && pwd)

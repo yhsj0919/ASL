@@ -5037,3 +5037,10 @@ The same GPU process then alternated the YouTube homepage with a 3840x2160 30 fp
 - Venus GLX 和 Wayland EGL 均报告 Zink / Mali-G2-Ultra-NX / OpenGL 4.4 Mesa 26.3.2。mpv 播放 180 帧，Wayland DRM 设备查询有警告，随后 VA-API NV12 硬解成功，直出 185、转写 0、持有 0。
 - Blender 打开 1110×640 的 3D 视口，EEVEE 渲染 480×270 测试图，亮度范围 60–163。融合模式 Kate 独立窗口有缓冲挂载和释放，KWin 和 Plasma 同时存活。
 - 首次部署及已有环境刷新共用 installMesa，七个文件到位后清理旧 Gallium。未清空正式用户重跑首次初始化。G2 PanVK ICD 与基线逐字节一致，独立 GLX 探测出现的 BadLength 留到下一轮排查。
+
+## 2026-12-16 · G2 PanVK 927435d
+
+- [上游变更](https://github.com/freefrank/mali-g2-panvk/compare/6c81aa8...927435d)。适配 XFB 补丁，保留 ASL 的精度控制、BC 纹理刷新、kbase 栅栏和 DMA-BUF 补丁。队列容量覆盖刷新命令及 u_trace 克隆。没有手动跳过 GPU 等待。
+- 用户 11 同一 KDE 会话交替三轮，原 ICD 均先报 CreateSwapchainKHR / VK_ERROR_INITIALIZATION_FAILED，再报 X_GLXCreateContext / BadLength。新 ICD 三轮均通过。未定位到单一上游提交。移除诊断输出后重新链接验证。
+- mpv 的 x11egl 和 wayland 各播放 120 帧 1080p60，均报告 MESA_PANVK 和 VA-API NV12，正常结束。Blender 3D 视口及 EEVEE 渲染通过。Chrome 和 Firefox 的 WebGL2 读回均为 RGBA 51/178/255/255，均收到 120 次视频回调。浏览器未逐进程确认 ICD，未测试长期设备丢失。
+- 覆盖安装后 /opt/asl-gpu/libvulkan_panvk_g2.so 的 SHA-256 与构建清单一致。desktop-client 默认 GLX 返回 Zink / MESA_PANVK，KDE 与融合模式 Kate 同时运行。首次安装和升级共用 installWindowComponents，未清空环境实测新装。
