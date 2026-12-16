@@ -25,3 +25,4 @@ dependencies/runtime/codec/experiments/ffmpeg-asl-eof/ffmpeg-8.1.4-asl.patch tex
 dependencies/runtime/android/libsndfile/build.sh text eol=lf
 dependencies/runtime/codec/experiments/ffmpeg-asl-eof/validate-system-ffmpeg.sh text eol=lf
 dependencies/runtime/android/wayland/generate.sh text eol=lf
+dependencies/runtime/pipewire/*.sh text eol=lf

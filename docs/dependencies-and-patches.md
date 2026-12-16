@@ -37,7 +37,21 @@
 | FFmpeg 8.0.4+asl4、libva 2.23.0 | 8.0 分支保留。8.1.4 另测排空、seek、AV1、VVC 和编码。libva 2.24.1 评估见后文。 |
 | 终端和解压 | Termux 0.118.0 → 0.118.3 先比较两个终端模块，保留 16 KB 对齐。zstd-jni 1.5.7-4 → 1.6.0-2、Commons Compress 1.27.1 → 1.28.0 单测首次解包和损坏包处理。 |
 | UI 和构建 | Compose BOM 2026.03.01 → 2026.12.00。Activity Compose 1.13.0、Miuix 0.8.8、AndroidSVG 1.4 在现用坐标下未见更高稳定版。AGP 8.13.2 → 9.5.3、Kotlin 2.3.20 → 2.5.0、Gradle 8.13 → 9.9.4 各为独立候选，组合待验。 |
-| 原生库 | PulseAudio 13.0 → 17.0 已与私有模块同步更新。以下仅核对上游标签，待补本地源码指纹。Wayland 1.26.0、PipeWire 1.6.12、libffi 3.8.3、libepoxy 1.5.10、libsndfile 1.2.2、libtool/libltdl 2.6.2。libc++_shared 随 NDK 核对。 |
+| 原生库 | 宿主 PulseAudio 17.0、Wayland server 1.26.0、libffi 3.8.3、libepoxy 1.5.10、libsndfile 1.2.2、libltdl 2.6.2。libc++_shared 的 ELF Build ID 与 NDK 30.0.16248370 一致（48896bc02543d915439f872cc76d2a751e62fd98）。Ubuntu KDE 的 PipeWire 见下文。 |
+
+### 2026-12-16 同步进度
+
+上表为初次盘点。DroidDeck 启动、音频恢复和页缓存补丁，Mesa 26.3.2、G2 927435d、FFmpeg 8.1.4+asl2、libva、终端、解压与构建工具链已分批合入。暂缓两组版本迁移，KWin 6.8 随 Plasma/Qt/KF 整体验证，Xwayland 26 等稳定版。JimVulkan 和 DroidDeck 开发分支仅供逐项参考，不代表全部移植。
+
+### PipeWire 1.6.12
+
+[上游 1.6.12](https://github.com/PipeWire/pipewire/tree/d3069f761fe7d6e54980d55d59de22ce8cdf6bb4) 主要采用 MIT，例外见上游 LICENSE 及包内 copyright。[Ubuntu 打包配置](https://ports.ubuntu.com/pool/main/p/pipewire/pipewire_1.6.2-1ubuntu1.4.debian.tar.xz) 保留 BlueZ MIDI 代理析构补丁，补充线程循环符号清单和 nodoc 构建条件。[构建脚本](../dependencies/runtime/pipewire/build.sh) 用于已装构建依赖的 Ubuntu 26.04 arm64。平板隔离编译使用单独解出的构建依赖，未运行完整上游测试。
+
+KDE 安装和已有桌面升级共用七个 1.6.12-0ubuntu1+asl1 包，交由 APT 一次处理，禁止移除其他包。仅处理已知的 Ubuntu 1.6.2-1ubuntu1 系列及本版本，保留手动锁定的其他版本。不随基础 Ubuntu 强装。已自行安装额外且严格绑定版本的 PipeWire 插件可能阻止升级，需要同版本配套包。
+
+隔离用户 11 实测覆盖。Ubuntu 签名源当时提供 1.6.2-1ubuntu1.3。预演升级 7、新增 0、移除 0，APK 安装后七包版本一致，dpkg --audit 无输出，旧库和安装暂存目录已清除。KDE Konsole 下 ASL 摄像头兼容库和 GStreamer 插件加载系统 PipeWire 1.6.12。[合成视频测试](../dependencies/runtime/pipewire/verify.sh) 读回 320×240 YUY2 红帧 12 帧，1843200 字节逐字节一致。融合 Kate 和 KWin 同时运行。未开启实体摄像头，未清空环境重装 KDE。
+
+另记一项独立问题。隔离 Konsole 中 /usr/local/bin/apt-get update 经 sudo 包装器调用缺失的 /usr/local/bin/droiddeck-root。应用内升级直接调用 /usr/bin/apt-get，本次升级未受影响。
 
 ### DroidDeck 首批移植验收（2026-12-16）
 

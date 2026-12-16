@@ -11,37 +11,7 @@ internal class KwinPackages(private val assets: AssetManager) {
 
     private val cachePath = "var/cache/asl-kwin"
 
-    private data class PackageState(val version: String, val status: String)
-
-    private fun versions(system: File): Map<String, PackageState> {
-        val status = File(system, "var/lib/dpkg/status")
-        if (!status.isFile) return emptyMap()
-        val versions = mutableMapOf<String, PackageState>()
-        status.useLines { lines ->
-            var name = ""
-            var version = ""
-            var packageStatus = ""
-            fun finish() {
-                if (name in packageNames && packageStatus.isNotEmpty() &&
-                    !packageStatus.endsWith("not-installed") && !packageStatus.endsWith("config-files")) {
-                    versions[name] = PackageState(version, packageStatus)
-                }
-                name = ""
-                version = ""
-                packageStatus = ""
-            }
-            for (line in lines) {
-                when {
-                    line.isEmpty() -> finish()
-                    line.startsWith("Package: ") -> name = line.substringAfter("Package: ")
-                    line.startsWith("Version: ") -> version = line.substringAfter("Version: ")
-                    line.startsWith("Status: ") -> packageStatus = line.substringAfter("Status: ")
-                }
-            }
-            finish()
-        }
-        return versions
-    }
+    private fun versions(system: File) = desktopPackageVersions(system, packageNames)
 
     fun needsUpgrade(system: File): Boolean {
         if (assetNames.isEmpty()) return false

@@ -24,7 +24,7 @@ enum class InstallStep(val title: String, val description: String) {
     XWAYLAND("安装图形组件", "安装 Xwayland、窗口样式和图形会话组件"),
     CHINESE("安装中文支持", "安装简体中文翻译和中文字体，生成 UTF-8 区域设置"),
     FFMPEG("安装 FFmpeg", "安装 ASL 维护的 FFmpeg 和配套库"),
-    KWIN("更新 KDE 窗口管理器", "安装新版 KWin 和与之配套的库"),
+    KWIN("更新 KDE 桌面组件", "安装 KWin、PipeWire 和配套库"),
     CHECK("检查运行时", "启动 Ubuntu 命令并验证文件读写"),
 }
 
@@ -92,9 +92,10 @@ class UbuntuRuntime(private val context: Context) {
             sharedRuntimeFiles.values.all { File(system, it).isFile }
 
     private val kwin = KwinPackages(context.assets)
+    private val pipeWire = PipeWirePackages(context.assets)
 
     val upgradeSteps get() = buildList {
-        if (kwin.needsUpgrade(root) || desktopNeedsComponents()) add(InstallStep.KWIN)
+        if (kwin.needsUpgrade(root) || desktopNeedsComponents() || (desktopInstalled() && pipeWire.needsUpgrade(root))) add(InstallStep.KWIN)
         if (!chineseReady) add(InstallStep.CHINESE)
         if (!ffmpegReady) add(InstallStep.FFMPEG)
         if (!graphicsReady(root)) add(InstallStep.XWAYLAND)
@@ -121,12 +122,15 @@ class UbuntuRuntime(private val context: Context) {
                 report(InstallStep.KWIN, null)
                 installKwin(root)
             }
-            if (desktopNeedsComponents()) {
+            if (desktopNeedsComponents() || (desktopInstalled() && pipeWire.needsUpgrade(root))) {
                 report(InstallStep.KWIN, null)
-                val (code, output) = packageCommand(AptPackages(this).installCommand(
-                    desktopComponentPackages, "-o", "DPkg::Lock::Timeout=120",
-                ), root)
-                check(code == 0 && !desktopNeedsComponents()) { "桌面兼容组件安装失败\n$output" }
+                pipeWire.withPackages(root) { local ->
+                    val packages = if (desktopNeedsComponents()) desktopComponentPackages else emptyList()
+                    val (code, output) = packageCommand(AptPackages(this).installCommand(
+                        local + packages, "-o", "DPkg::Options::=--force-confold",
+                    ), root)
+                    check(code == 0 && !desktopNeedsComponents()) { "桌面兼容组件安装失败\n$output" }
+                }
             }
             prepareTerminalPrompt(root)
             DesktopLaunchSettings.settingsChanged(context)
@@ -544,7 +548,13 @@ class UbuntuRuntime(private val context: Context) {
     ).any { !File(root, it).isFile }
 
     internal fun installDesktop(onDownloadSize: (Long) -> Unit, onOutput: (String) -> Unit) {
-        val packages = listOf(
+        pipeWire.withPackages(root) { local ->
+            installDesktopPackages(local, onDownloadSize, onOutput)
+        }
+    }
+
+    private fun installDesktopPackages(local: List<String>, onDownloadSize: (Long) -> Unit, onOutput: (String) -> Unit) {
+        val packages = local + listOf(
             "plasma-desktop", "plasma-workspace", "kscreen", "systemsettings",
             "plasma-pa", "dolphin", "kio-extras", "konsole", "kate", "ark", "kde-spectacle",
             "xdg-desktop-portal-kde", "xdg-user-dirs", "qtwayland5",
