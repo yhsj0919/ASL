@@ -5027,3 +5027,13 @@ The same GPU process then alternated the YouTube homepage with a 3840x2160 30 fp
 当前 Chrome 播放 3840×2080 HEVC，宿主 5161，c2.xring.hevc.decoder 实例 4。122 个约 5 秒统计窗均为 Drop=0，平均每窗 119.51 帧。仅相邻两窗低于 112 帧，单调时间 189504.804 和约 189509.8 秒分别入队 87、79 帧，输出 88、76 帧。不能区分上游断供与反压，未见等周期反复降速。
 
 189429.28 至 189489.54 秒录屏，邻近 12 个解码统计窗共 1442 帧。960×640 录屏 59.96 秒共 3825 帧，PTS 间隔中位数 14 ms、P99 36 ms、最大 53 ms。中央 576×210 降采样至 80×32 灰度，前后差均值超过 0.15 的变化共 1440 次。超过 99 ms 的变化间隔集中在 6.32–12.50 秒，最长两段仍检测到低幅度变化。连续运动筛选（两端差值大于 0.6，中间小于 0.25）未发现超过 97 ms 的间隔。录屏不覆盖上述两窗降速，无法排除偶发短顿挫。录屏采样和解码计数都不能替代浏览器实际丢帧统计或物理屏呈现时间。
+
+## 2026-12-16 · Mesa 26.3.2 隔离回归
+
+小米平板 Android 用户 11，Release APK SHA-256 为 1b6dc81bb3bf8d2b383e95098f9e9fdcfc0835fe24254d38af1f9cea7e337b93。干净源码打包与实测 APK 一致。
+
+- EGL、GLX、GBM、Zink 和 Guest Venus 同步更新。保留 vtest 协议 5、DMA-BUF modifier、无 DRM 设备兼容和 MaliBridge 单独的 WSI 同步补丁。首轮未启用 GLES，浏览器 WebGL 失败，重编开启 GLES1/2 后复测通过。未启用全局 CPU 呈现。
+- KDE 的 Chrome 和 Firefox 均读到预期 WebGL2 蓝色像素，1080p60 H.264 均收到 120 次视频帧回调，日志出现 c2.xring.avc.decoder。Firefox 第 120 次回调媒体时间为 4.75 秒，旧库对照 4.77 秒，Chrome 为 2.05 秒。回调不能替代物理屏帧率。
+- Venus GLX 和 Wayland EGL 均报告 Zink / Mali-G2-Ultra-NX / OpenGL 4.4 Mesa 26.3.2。mpv 播放 180 帧，Wayland DRM 设备查询有警告，随后 VA-API NV12 硬解成功，直出 185、转写 0、持有 0。
+- Blender 打开 1110×640 的 3D 视口，EEVEE 渲染 480×270 测试图，亮度范围 60–163。融合模式 Kate 独立窗口有缓冲挂载和释放，KWin 和 Plasma 同时存活。
+- 首次部署及已有环境刷新共用 installMesa，七个文件到位后清理旧 Gallium。未清空正式用户重跑首次初始化。G2 PanVK ICD 与基线逐字节一致，独立 GLX 探测出现的 BadLength 留到下一轮排查。

@@ -75,7 +75,8 @@ verifyOrdinaryCompositor.configure {
 }
 def guestScripts = fileTree("src/main/assets/runtime") {
     include "**/*.sh", "**/*.py", "asl-devices", "camera-pipewire", "camera-session",
-            "desktop-session", "restore-chinese-catalogs", "terminal.rc", "x11-session"
+            "desktop-session", "desktop-client", "launch-va-carrier", "package-udevadm",
+            "restore-chinese-catalogs", "terminal.rc", "x11-session"
 }
 def verifyGuestScripts = tasks.register("verifyGuestScripts") {
     inputs.files(guestScripts)
@@ -91,8 +92,13 @@ tasks.named("preBuild") { dependsOn verifyGuestScripts }
 
 def nativeGuestManifest = rootProject.file("dependencies/runtime/nativeguest-build.json")
 def nativeGuestHashes = new groovy.json.JsonSlurper().parse(nativeGuestManifest).sha256
+def mesaManifest = rootProject.file("dependencies/runtime/gpu/mesa-assets.json")
+new groovy.json.JsonSlurper().parse(mesaManifest).sha256.each { name, hash ->
+    nativeGuestHashes["app/src/main/assets/runtime/gpu/$name".toString()] = hash
+}
 def verifyNativeGuest = tasks.register("verifyNativeGuest") {
     inputs.file(nativeGuestManifest)
+    inputs.file(mesaManifest)
     inputs.files(nativeGuestHashes.keySet().collect { rootProject.file(it) })
     doLast {
         nativeGuestHashes.each { path, expected ->

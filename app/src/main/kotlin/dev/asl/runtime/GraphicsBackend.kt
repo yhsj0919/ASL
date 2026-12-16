@@ -71,7 +71,7 @@ internal class SessionGraphics(
                     android.util.Log.w("ASL", "Could not remove obsolete EGL runtime file: ${obsolete.name}")
                 }
             }
-            stageAsset("libgallium-26.3.1.so")
+            stageAsset("libgallium-26.3.2.so")
             // GLVND resolves GLX separately from EGL. Use the same Mesa build for both.
             stageAsset("libGLX_mesa.so.0")
             val vendor = File(runtime, "egl.json")
@@ -94,7 +94,7 @@ internal class SessionGraphics(
             val native = context.applicationInfo.nativeLibraryDir
             try {
                 val icd = stage("droidbridge", "1.4.341")
-                val gallium = stageAsset("malibridge/libgallium-26.3.1.so")
+                val gallium = stageAsset("malibridge/libgallium-26.3.2.so")
                 maliBridge = ProcessBuilder("$native/libvkbridge_server.so", "--socket", bridgeSocket.path)
                     .directory(context.cacheDir).redirectErrorStream(true)
                     .redirectOutput(File(runtime, "malibridge.log"))
