@@ -20,3 +20,5 @@ app/src/main/assets/runtime/package-udevadm text eol=lf
 dependencies/runtime/gpu/build-mesa.sh text eol=lf
 dependencies/runtime/gpu/package-mesa.sh text eol=lf
 *.deb binary
+dependencies/runtime/codec/experiments/ffmpeg-asl-eof/build-ubuntu-8.1.4.sh text eol=lf
+dependencies/runtime/codec/experiments/ffmpeg-asl-eof/ffmpeg-8.1.4-asl.patch text eol=lf -whitespace

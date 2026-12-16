@@ -172,3 +172,11 @@ ASL ARM64 使用 26.3.2-0ubuntu0+asl1。[打包脚本](../dependencies/runtime/g
 小米平板隔离用户 11 的已有环境升级通过，未重装基础镜像。dpkg 审计无异常，两个 GBM 包的 APT 候选版本一致。KWin、Plasma 和两层 Xwayland 加载系统 GBM。融合模式 Kate 独立窗口收到并释放缓冲。Zink 在 MaliBridge、G2 PanVK 和 Venus 可用，软件渲染识别为 llvmpipe。
 
 H.264 经 FFmpeg VA-API 解码的 120 帧 NV12 与软件参考逐帧校验值和 PTS 一致。mpv 在 X11 EGL 和 Wayland 各播放 120 帧，均使用 VA-API 并正常结束，玄戒解码器关闭后持有缓冲为 0。
+
+## FFmpeg 8.1.4 隔离构建
+
+固定 n8.1.4（b591b1fc0f69af869a2462963b96ef8aeeb456b6），[候选构建脚本](../dependencies/runtime/codec/experiments/ffmpeg-asl-eof/build-ubuntu-8.1.4.sh) 接受 Ubuntu 源码目录和 FFmpeg Git 目录。ASL 排空、重置、HEVC 参数集与 AV1 完整 OBU 改动合成一份补丁。
+
+平板隔离用户 11 用 Clang 和独立开发库构建共享库及命令行程序。七个共享库与系统版对比未发现缺失的动态导出符号。H.264 1080p60 前 120 帧与已有软解参考一致。asl-probe 的 AV1、HEVC、VP9 各 8/10 位共六组，每组 60 帧，VA-API 下载 NV12 或 P010 后与同版软解的 framemd5 数据行一致，含时间戳。
+
+本轮未验收 seek 和系统包升级。隔离开发库未登记进 dpkg，dpkg-checkbuilddeps 报缺 build-essential、clang、debhelper 等，缺少 /usr/share/dpkg 下的构建规则。正式运行时仍只安装 8.0.4+asl4。

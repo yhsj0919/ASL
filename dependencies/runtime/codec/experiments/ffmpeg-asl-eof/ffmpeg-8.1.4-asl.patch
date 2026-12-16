@@ -1,0 +1,321 @@
+diff --git a/libavcodec/av1dec.c b/libavcodec/av1dec.c
+index 770c84a..91222cb 100644
+--- a/libavcodec/av1dec.c
++++ b/libavcodec/av1dec.c
+@@ -35,6 +35,9 @@
+ #include "codec_internal.h"
+ #include "decode.h"
+ #include "hwaccel_internal.h"
++#if CONFIG_AV1_VAAPI_HWACCEL
++#include "vaapi_decode.h"
++#endif
+ #include "internal.h"
+ #include "itut35.h"
+ #include "hwconfig.h"
+@@ -1413,6 +1416,13 @@ static int av1_receive_frame_internal(AVCodecContext *avctx, AVFrame *frame)
+                 goto end;
+ 
+             if (avctx->hwaccel && s->cur_frame.f) {
++#if CONFIG_AV1_VAAPI_HWACCEL
++                if (avctx->hwaccel == &ff_av1_vaapi_hwaccel.p && unit->type == AV1_OBU_TILE_GROUP) {
++                    ret = FF_HW_CALL(avctx, decode_params, AV1_OBU_TILE_GROUP, unit->data, unit->data_size);
++                    if (ret < 0)
++                        goto end;
++                }
++#endif
+                 ret = FF_HW_CALL(avctx, decode_slice, raw_tile_group->tile_data.data,
+                                  raw_tile_group->tile_data.data_size);
+                 if (ret < 0) {
+@@ -1527,6 +1537,13 @@ static int av1_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     do {
+         if (!s->current_obu.nb_units) {
+             ret = ff_decode_get_packet(avctx, s->pkt);
++#if CONFIG_AV1_VAAPI_HWACCEL
++            if (ret == AVERROR_EOF && avctx->hwaccel == &ff_av1_vaapi_hwaccel.p) {
++                int drain = ff_vaapi_decode_asl_eof(avctx);
++                if (drain < 0)
++                    return drain;
++            }
++#endif
+             if (ret < 0)
+                 return ret;
+ 
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+index 04c543a..04286ce 100644
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -50,6 +50,10 @@
+ #include "golomb.h"
+ #include "hwaccel_internal.h"
+ #include "hwconfig.h"
++#if CONFIG_H264_VAAPI_HWACCEL
++#include "hwaccels.h"
++#include "vaapi_decode.h"
++#endif
+ #include "mpegutils.h"
+ #include "profiles.h"
+ #include "rectangle.h"
+@@ -1036,8 +1040,16 @@ static int h264_decode_frame(AVCodecContext *avctx, AVFrame *pict,
+     ff_h264_unref_picture(&h->last_pic_for_ec);
+ 
+     /* end of stream, output what is still in the buffers */
+-    if (buf_size == 0)
++    if (buf_size == 0) {
++#if CONFIG_H264_VAAPI_HWACCEL
++        if (avctx->hwaccel == &ff_h264_vaapi_hwaccel.p) {
++            ret = ff_vaapi_decode_asl_eof(avctx);
++            if (ret < 0)
++                return ret;
++        }
++#endif
+         return send_next_delayed_frame(h, pict, got_frame, 0);
++    }
+ 
+     if (av_packet_get_side_data(avpkt, AV_PKT_DATA_NEW_EXTRADATA, NULL)) {
+         size_t side_size;
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index d69abd8..168b0b0 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -50,6 +50,10 @@
+ #include "parse.h"
+ #include "hevcdec.h"
+ #include "hwaccel_internal.h"
++#if CONFIG_HEVC_VAAPI_HWACCEL
++#include "hwaccels.h"
++#include "vaapi_decode.h"
++#endif
+ #include "hwconfig.h"
+ #include "internal.h"
+ #include "profiles.h"
+@@ -3871,6 +3875,13 @@ static int hevc_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     av_packet_unref(avpkt);
+     ret = ff_decode_get_packet(avctx, avpkt);
+     if (ret == AVERROR_EOF) {
++#if CONFIG_HEVC_VAAPI_HWACCEL
++        if (avctx->hwaccel == &ff_hevc_vaapi_hwaccel.p) {
++            ret = ff_vaapi_decode_asl_eof(avctx);
++            if (ret < 0)
++                return ret;
++        }
++#endif
+         ret = ff_hevc_output_frames(s, s->layers_active_decode,
+                                     s->layers_active_output, 0, 0, 0);
+         if (ret < 0)
+diff --git a/libavcodec/pthread_frame.c b/libavcodec/pthread_frame.c
+index 7d69785..22ff807 100644
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -1004,6 +1004,19 @@ av_cold void ff_thread_flush(AVCodecContext *avctx)
+     if (!fctx) return;
+ 
+     park_frame_worker_threads(fctx, avctx->thread_count);
++
++    // Serialized accelerators leave their state in the thread pool
++    // between pictures, outside any worker's AVCodecContext.
++    if (fctx->stash_hwaccel && ffhwaccel(fctx->stash_hwaccel)->flush) {
++        FFSWAP(const AVHWAccel *, avctx->hwaccel, fctx->stash_hwaccel);
++        FFSWAP(void *, avctx->hwaccel_context, fctx->stash_hwaccel_context);
++        FFSWAP(void *, avctx->internal->hwaccel_priv_data, fctx->stash_hwaccel_priv);
++        FF_HW_SIMPLE_CALL(avctx, flush);
++        FFSWAP(void *, avctx->internal->hwaccel_priv_data, fctx->stash_hwaccel_priv);
++        FFSWAP(void *, avctx->hwaccel_context, fctx->stash_hwaccel_context);
++        FFSWAP(const AVHWAccel *, avctx->hwaccel, fctx->stash_hwaccel);
++    }
++
+     if (fctx->prev_thread) {
+         if (fctx->prev_thread != &fctx->threads[0])
+             update_context_from_thread(fctx->threads[0].avctx, fctx->prev_thread->avctx, 0);
+diff --git a/libavcodec/vaapi_av1.c b/libavcodec/vaapi_av1.c
+index 1664683..ce173c8 100644
+--- a/libavcodec/vaapi_av1.c
++++ b/libavcodec/vaapi_av1.c
+@@ -107,6 +107,24 @@ static av_cold int vaapi_av1_decode_uninit(AVCodecContext *avctx)
+ }
+ 
+ 
++enum { ASL_AV1_OBU_BUFFER = 0x41534c02 };
++
++static int asl_av1_original_obus(const VAAPIAV1DecContext *ctx)
++{
++    return vaGetLibFunc(ctx->base.hwctx->display, "vaASLAv1ObuV1") != NULL;
++}
++
++static int vaapi_av1_decode_params(AVCodecContext *avctx, int type,
++                                   const uint8_t *buffer, uint32_t size)
++{
++    VAAPIAV1DecContext *ctx = avctx->internal->hwaccel_priv_data;
++    const AV1DecContext *s = avctx->priv_data;
++    if (type != AV1_OBU_TILE_GROUP || !asl_av1_original_obus(ctx))
++        return 0;
++    return ff_vaapi_decode_make_param_buffer(avctx, s->cur_frame.hwaccel_picture_private,
++                                            ASL_AV1_OBU_BUFFER, buffer, size);
++}
++
+ static int vaapi_av1_start_frame(AVCodecContext *avctx,
+                                  av_unused const AVBufferRef *buffer_ref,
+                                  av_unused const uint8_t *buffer,
+@@ -353,6 +371,17 @@ static int vaapi_av1_start_frame(AVCodecContext *avctx,
+                                             &pic_param, sizeof(pic_param));
+     if (err < 0)
+         goto fail;
++    if (asl_av1_original_obus(ctx)) {
++        if (frame_header->frame_type == AV1_FRAME_KEY && s->seq_data_ref) {
++            err = ff_vaapi_decode_make_param_buffer(avctx, pic, ASL_AV1_OBU_BUFFER,
++                                                    s->seq_data_ref->data, s->seq_data_ref->size);
++            if (err < 0)
++                goto fail;
++        }
++        err = ff_vaapi_decode_make_param_buffer(avctx, pic, ASL_AV1_OBU_BUFFER, buffer, size);
++        if (err < 0)
++            goto fail;
++    }
+ 
+     return 0;
+ 
+@@ -450,11 +479,13 @@ const FFHWAccel ff_av1_vaapi_hwaccel = {
+     .p.pix_fmt            = AV_PIX_FMT_VAAPI,
+     .start_frame          = vaapi_av1_start_frame,
+     .end_frame            = vaapi_av1_end_frame,
++    .decode_params        = vaapi_av1_decode_params,
+     .decode_slice         = vaapi_av1_decode_slice,
+     .frame_priv_data_size = sizeof(VAAPIDecodePicture),
+     .free_frame_priv      = ff_vaapi_decode_free_frame_priv,
+     .init                 = vaapi_av1_decode_init,
+     .uninit               = vaapi_av1_decode_uninit,
++    .flush                = ff_vaapi_decode_asl_flush,
+     .frame_params         = ff_vaapi_common_frame_params,
+     .priv_data_size       = sizeof(VAAPIAV1DecContext),
+     .caps_internal        = HWACCEL_CAP_ASYNC_SAFE,
+diff --git a/libavcodec/vaapi_decode.c b/libavcodec/vaapi_decode.c
+index e7f5545..91e1ee2 100644
+--- a/libavcodec/vaapi_decode.c
++++ b/libavcodec/vaapi_decode.c
+@@ -748,6 +748,44 @@ fail:
+     return err;
+ }
+ 
++typedef VAStatus (*ASLDecodeControl)(VADisplay, VAContextID);
++
++static int vaapi_asl_decode_control(AVCodecContext *avctx, const char *symbol,
++                                   const char *operation)
++{
++    VAAPIDecodeContext *ctx = avctx->internal->hwaccel_priv_data;
++    ASLDecodeControl control;
++    VAStatus status;
++
++    if (ctx->va_context == VA_INVALID_ID)
++        return 0;
++    control = (ASLDecodeControl)vaGetLibFunc(ctx->hwctx->display, symbol);
++    if (!control)
++        return 0;
++
++    av_log(avctx, AV_LOG_INFO, "ASL decode %s begin, context %#x\n",
++           operation, ctx->va_context);
++    status = control(ctx->hwctx->display, ctx->va_context);
++    if (status != VA_STATUS_SUCCESS) {
++        av_log(avctx, AV_LOG_ERROR, "ASL decode %s failed: %s\n",
++               operation, vaErrorStr(status));
++        return AVERROR(EIO);
++    }
++    av_log(avctx, AV_LOG_INFO, "ASL decode %s complete, context %#x\n",
++           operation, ctx->va_context);
++    return 0;
++}
++
++int ff_vaapi_decode_asl_eof(AVCodecContext *avctx)
++{
++    return vaapi_asl_decode_control(avctx, "vaASLDrainDecodeV1", "drain");
++}
++
++void ff_vaapi_decode_asl_flush(AVCodecContext *avctx)
++{
++    vaapi_asl_decode_control(avctx, "vaASLResetDecodeV1", "reset");
++}
++
+ int ff_vaapi_decode_uninit(AVCodecContext *avctx)
+ {
+     VAAPIDecodeContext *ctx = avctx->internal->hwaccel_priv_data;
+diff --git a/libavcodec/vaapi_decode.h b/libavcodec/vaapi_decode.h
+index 2c696c7..7ad16e4 100644
+--- a/libavcodec/vaapi_decode.h
++++ b/libavcodec/vaapi_decode.h
+@@ -84,6 +84,8 @@ void ff_vaapi_decode_free_frame_priv(AVRefStructOpaque hwctx, void *data);
+ 
+ int ff_vaapi_decode_init(AVCodecContext *avctx);
+ int ff_vaapi_decode_uninit(AVCodecContext *avctx);
++int ff_vaapi_decode_asl_eof(AVCodecContext *avctx);
++void ff_vaapi_decode_asl_flush(AVCodecContext *avctx);
+ 
+ int ff_vaapi_common_frame_params(AVCodecContext *avctx,
+                                  AVBufferRef *hw_frames_ctx);
+diff --git a/libavcodec/vaapi_h264.c b/libavcodec/vaapi_h264.c
+index 32ecc97..e18156e 100644
+--- a/libavcodec/vaapi_h264.c
++++ b/libavcodec/vaapi_h264.c
+@@ -406,6 +406,7 @@ const FFHWAccel ff_h264_vaapi_hwaccel = {
+     .free_frame_priv      = &ff_vaapi_decode_free_frame_priv,
+     .init                 = &ff_vaapi_decode_init,
+     .uninit               = &ff_vaapi_decode_uninit,
++    .flush                = &ff_vaapi_decode_asl_flush,
+     .frame_params         = &ff_vaapi_common_frame_params,
+     .priv_data_size       = sizeof(VAAPIDecodeContext),
+     .caps_internal        = HWACCEL_CAP_ASYNC_SAFE,
+diff --git a/libavcodec/vaapi_hevc.c b/libavcodec/vaapi_hevc.c
+index c2870d0..d49876a 100644
+--- a/libavcodec/vaapi_hevc.c
++++ b/libavcodec/vaapi_hevc.c
+@@ -25,6 +25,7 @@
+ 
+ #include "avcodec.h"
+ #include "hwaccel_internal.h"
++#include "internal.h"
+ #include "vaapi_decode.h"
+ #include "vaapi_hevc.h"
+ #include "h265_profile_level.h"
+@@ -303,6 +304,24 @@ static int vaapi_hevc_start_frame(AVCodecContext          *avctx,
+     }
+ 
+ #endif
++    // ASL forwards entire access units to MediaCodec. Preserve the active
++    // parameter sets, including reference sets absent from the public VA ABI.
++    VAAPIDecodeContext *decode = avctx->internal->hwaccel_priv_data;
++    typedef unsigned (*GetASLParameterType)(void);
++    GetASLParameterType get_type = (GetASLParameterType)vaGetLibFunc(
++        decode->hwctx->display, "vaASLHEVCParameterBufferV1");
++    if (get_type && sps->vps) {
++        const VABufferType type = get_type();
++        const uint8_t *sets[] = { sps->vps->data, sps->data, pps->data };
++        const int lengths[] = { sps->vps->data_size, sps->data_size, pps->data_size };
++        for (int n = 0; n < FF_ARRAY_ELEMS(sets); ++n) {
++            err = ff_vaapi_decode_make_param_buffer(avctx, &pic->pic, type,
++                                                    sets[n], lengths[n]);
++            if (err < 0)
++                goto fail;
++        }
++    }
++
+     pic_param_size = avctx->profile >= AV_PROFILE_HEVC_REXT ?
+                             sizeof(pic->pic_param) : sizeof(VAPictureParameterBufferHEVC);
+ 
+@@ -673,6 +692,7 @@ const FFHWAccel ff_hevc_vaapi_hwaccel = {
+     .free_frame_priv      = ff_vaapi_decode_free_frame_priv,
+     .init                 = ff_vaapi_decode_init,
+     .uninit               = ff_vaapi_decode_uninit,
++    .flush                = ff_vaapi_decode_asl_flush,
+     .frame_params         = ff_vaapi_common_frame_params,
+     .priv_data_size       = sizeof(VAAPIDecodeContext),
+     .caps_internal        = HWACCEL_CAP_ASYNC_SAFE,
+diff --git a/libavutil/hwcontext_vaapi.c b/libavutil/hwcontext_vaapi.c
+index 98130f9..9e37a6e 100644
+--- a/libavutil/hwcontext_vaapi.c
++++ b/libavutil/hwcontext_vaapi.c
+@@ -863,6 +863,8 @@ static int vaapi_map_frame(AVHWFramesContext *hwfc,
+     map->flags = flags;
+     map->image.image_id = VA_INVALID_ID;
+ 
++    av_log(hwfc, AV_LOG_VERBOSE, "ASL QA sync surface %#x pts=%" PRId64 "\n",
++           surface_id, src->pts);
+     vas = vaSyncSurface(hwctx->display, surface_id);
+     if (vas != VA_STATUS_SUCCESS) {
+         av_log(hwfc, AV_LOG_ERROR, "Failed to sync surface "
