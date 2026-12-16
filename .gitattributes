@@ -24,3 +24,4 @@ dependencies/runtime/codec/experiments/ffmpeg-asl-eof/build-ubuntu-8.1.4.sh text
 dependencies/runtime/codec/experiments/ffmpeg-asl-eof/ffmpeg-8.1.4-asl.patch text eol=lf -whitespace
 dependencies/runtime/android/libsndfile/build.sh text eol=lf
 dependencies/runtime/codec/experiments/ffmpeg-asl-eof/validate-system-ffmpeg.sh text eol=lf
+dependencies/runtime/android/wayland/generate.sh text eol=lf

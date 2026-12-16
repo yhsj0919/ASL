@@ -1,6 +1,8 @@
 {
   "revision": "c6169cba808d82f4d247b00bf01827506c1db54d",
   "sha256": {
+    "app/src/main/jniLibs/arm64-v8a/libwayland-server.so": "a91324057096185e01a14fc8bdce499762134f91cdd58c08b3ba24d5284c545d",
+    "app/src/main/jniLibs/arm64-v8a/libffi.so": "a6a821b6cdc3b3110cb1f8b3ba585144ef69963c3cacc6585a620c30c5b3530a",
     "dependencies/runtime/nativeguest-unix-socket-root-alias.patch": "cf3a0d936bd58e84818e3b82b8b53dfeb19b3a950848f0a89a31de888b1b6ecc",
     "dependencies/runtime/nativeguest-exec-root-alias.patch": "1db5a29497abf5c467622720ffbc95f922b35405dc22753c41d4aea03c1ed418",
     "dependencies/runtime/nativeguest-ordinary-user.patch": "4d427c92832c3538487a74f66a361eea4109caf4993903501f1e583e6cd8f417",
