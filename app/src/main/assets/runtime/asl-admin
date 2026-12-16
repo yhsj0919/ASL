@@ -1,0 +1,13 @@
+#!/bin/bash
+# Use the guest's package identity for this command only. Android credentials stay unchanged.
+set -eu
+: "${DDNATV_ROOT:?ASL guest required}"
+[ "$#" -gt 0 ] || exit 2
+case "$1" in
+    apt|apt-get|/usr/bin/apt|/usr/bin/apt-get)
+        set -- "/usr/bin/${1##*/}" -o DPkg::Lock::Timeout=120 \
+            -o DPkg::Path=/opt/asl-package-tools:/usr/sbin:/usr/bin:/sbin:/bin "${@:2}"
+        ;;
+esac
+export PATH=/opt/asl-package-tools:/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin
+exec /usr/bin/env -u DDNATV_REAL_IDENTITY -- "$@"

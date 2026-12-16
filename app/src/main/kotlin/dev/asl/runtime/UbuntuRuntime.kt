@@ -71,7 +71,7 @@ class UbuntuRuntime(private val context: Context) {
         "camera-demand.py" to "opt/asl-camera/demand.py",
         "linux-notifications.py" to "opt/asl-x11/linux-notifications.py",
     )
-    private val graphicsBuild get() = context.applicationInfo.sourceDir + ":mesa-26.3.2-deb1-g2-927435d"
+    private val graphicsBuild get() = context.applicationInfo.sourceDir + ":mesa-26.3.2-deb1-g2-927435d-admin1"
     private fun graphicsMarker(system: File) = File(system, ".asl-window-components")
     private fun graphicsReady(system: File): Boolean =
         graphicsMarker(system).takeIf { it.isFile }?.readText() == graphicsBuild &&
@@ -475,6 +475,7 @@ class UbuntuRuntime(private val context: Context) {
         if (graphicsReady(system)) return
         installX11Asset("libddnatv-hook.so", File(system, "usr/lib/libddnatv-hook.so"))
         installX11Asset("libasl-terminal-compat.so", File(system, "usr/lib/libasl-terminal-compat.so"))
+        installPackageTools(system)
         XwaylandPackage.install(context.assets, system) { packageCommand(it, system) }
         val component = File(system, "opt/asl-x11")
         val gtk = File(component, "gtk")
@@ -746,6 +747,32 @@ class UbuntuRuntime(private val context: Context) {
         }
     }
 
+    private fun installPackageTools(system: File) {
+        val tools = File(system, "opt/asl-package-tools")
+        installX11Asset("package-udevadm", File(tools, "udevadm"), executable = true)
+        installX11Asset("asl-admin", File(tools, "asl-admin"), executable = true)
+
+        // Migrate only the image's legacy launchers. sudoedit links to sudo and su delegates to it.
+        val old = "/usr/local/bin/droiddeck-root"
+        for (name in listOf("sudo", "pkexec")) {
+            val file = File(system, "usr/local/bin/$name")
+            if (!Files.isRegularFile(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+                file.length() > 16384) continue
+            val script = file.readText()
+            if (!script.startsWith("#!/bin/bash") || "exec $old " !in script) continue
+            val pending = File.createTempFile(".asl-admin-", ".tmp", file.parentFile)
+            try {
+                pending.writeText(script.replace(old, "/opt/asl-package-tools/asl-admin")
+                    .replace("DroidDeck sudo: runs commands as root inside the DroidDeck desktop", "ASL sudo (Ubuntu)")
+                    .replace("pkexec version 126 (droiddeck)", "pkexec version 126 (ASL)"))
+                Os.chmod(pending.path, Os.stat(file.path).st_mode and 0x1ff)
+                Os.rename(pending.path, file.path)
+            } finally {
+                pending.delete()
+            }
+        }
+    }
+
     private fun installX11Asset(name: String, destination: File, prefix: String = "", executable: Boolean = false) {
         destination.parentFile?.mkdirs()
         // Another window can still have the old library mapped.
@@ -854,13 +881,9 @@ class UbuntuRuntime(private val context: Context) {
         captureAll: Boolean = false,
         onOutput: ((String) -> Unit)? = null,
     ): Pair<Int, String> {
-        installX11Asset("package-udevadm", File(system, "opt/asl-package-tools/udevadm"), executable = true)
-        val command = if (arguments.first() == "/usr/bin/apt-get") {
-            listOf(arguments.first(), "-o", "DPkg::Path=/opt/asl-package-tools:/usr/sbin:/usr/bin:/sbin:/bin") +
-                arguments.drop(1)
-        } else arguments
+        if (!File(system, "opt/asl-package-tools/asl-admin").canExecute()) installPackageTools(system)
         val shell = shell(system)
-        val process = ProcessBuilder(shell.command + listOf("--noprofile", "--norc", "-c", "exec \"$@\"", "asl-package") + command)
+        val process = ProcessBuilder(shell.command + listOf("--noprofile", "--norc", "/opt/asl-package-tools/asl-admin") + arguments)
             .directory(shell.directory)
             .redirectErrorStream(true)
             .also {

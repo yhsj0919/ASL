@@ -51,7 +51,13 @@ KDE 安装和已有桌面升级共用七个 1.6.12-0ubuntu1+asl1 包，交由 AP
 
 隔离用户 11 实测覆盖。Ubuntu 签名源当时提供 1.6.2-1ubuntu1.3。预演升级 7、新增 0、移除 0，APK 安装后七包版本一致，dpkg --audit 无输出，旧库和安装暂存目录已清除。KDE Konsole 下 ASL 摄像头兼容库和 GStreamer 插件加载系统 PipeWire 1.6.12。[合成视频测试](../dependencies/runtime/pipewire/verify.sh) 读回 320×240 YUY2 红帧 12 帧，1843200 字节逐字节一致。融合 Kate 和 KWin 同时运行。未开启实体摄像头，未清空环境重装 KDE。
 
-另记一项独立问题。隔离 Konsole 中 /usr/local/bin/apt-get update 经 sudo 包装器调用缺失的 /usr/local/bin/droiddeck-root。应用内升级直接调用 /usr/bin/apt-get，本次升级未受影响。
+### Ubuntu 软件包管理入口（2026-12-16）
+
+自建镜像沿用了部分 DroidDeck 组件。KDE 的普通进程设置 DDNATV_REAL_IDENTITY=1。镜像的 apt 和 apt-get 写操作经 sudo 转交，su 也委托 sudo。原 sudo 与 pkexec 调用的 /usr/local/bin/droiddeck-root 不存在，导致操作在 APT 启动前失败。
+
+首次初始化和覆盖升级部署 [asl-admin](../app/src/main/assets/runtime/asl-admin)，迁移引用旧入口的 Bash 包装器，保留 sudoedit 链接。应用内安装和终端写操作共用这个入口，仅在子命令中恢复 Guest 的管理身份，不改变 Android 凭据。保留参数边界、退出状态、APT 锁等待和 udev 兼容目录。KWin 的 DROIDDECK_NESTED_SCALE 是已有二进制协议，不能单改环境变量名称。本地 APT 源、包版本后缀和 JNI 名称仍沿用旧标识。
+
+隔离用户 11 覆盖安装后，Konsole 调用 sudo、pkexec、su 均得到 Guest UID 0，调用前后终端 UID 1110293。测试退出码 37 和含空格、分号的参数原样传递。独立索引 apt-get update、apt-get install ./test.deb、sudo apt-get purge asl-admin-qa 成功，dpkg --audit 无异常。应用内商店完成检索与预演。未重装根镜像。
 
 ### DroidDeck 首批移植验收（2026-12-16）
 

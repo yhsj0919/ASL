@@ -26,3 +26,4 @@ dependencies/runtime/android/libsndfile/build.sh text eol=lf
 dependencies/runtime/codec/experiments/ffmpeg-asl-eof/validate-system-ffmpeg.sh text eol=lf
 dependencies/runtime/android/wayland/generate.sh text eol=lf
 dependencies/runtime/pipewire/*.sh text eol=lf
+app/src/main/assets/runtime/asl-admin text eol=lf
