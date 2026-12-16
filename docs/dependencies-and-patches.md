@@ -57,7 +57,7 @@ KDE 安装和已有桌面升级共用七个 1.6.12-0ubuntu1+asl1 包，交由 AP
 
 首次初始化和覆盖升级部署 [asl-admin](../app/src/main/assets/runtime/asl-admin)，迁移引用旧入口的 Bash 包装器，保留 sudoedit 链接。应用内安装和终端写操作共用这个入口，仅在子命令中恢复 Guest 的管理身份，不改变 Android 凭据。保留参数边界、退出状态、APT 锁等待和 udev 兼容目录。KWin 的 DROIDDECK_NESTED_SCALE 是已有二进制协议，不能单改环境变量名称。本地 APT 源、包版本后缀和 JNI 名称仍沿用旧标识。
 
-隔离用户 11 覆盖安装后，Konsole 调用 sudo、pkexec、su 均得到 Guest UID 0，调用前后终端 UID 1110293。测试退出码 37 和含空格、分号的参数原样传递。独立索引 apt-get update、apt-get install ./test.deb、sudo apt-get purge asl-admin-qa 成功，dpkg --audit 无异常。应用内商店完成检索与预演。未重装根镜像。
+隔离用户 11 覆盖安装后，Konsole 调用 sudo、pkexec、su 均得到 Guest UID 0，调用前后终端 UID 1110293。测试退出码 37 和含空格、分号的参数原样传递。独立索引 apt-get update、apt-get install ./test.deb、sudo apt-get purge asl-admin-qa 成功，dpkg --audit 无异常。应用内商店完成检索与预演，主用户手动确认后页面显示「pipewire 已安装」。该状态不区分原本已装和本次新装。未重装根镜像。
 
 ### DroidDeck 首批移植验收（2026-12-16）
 
