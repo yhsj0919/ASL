@@ -131,16 +131,6 @@ PY
     # Android owns device locking for the nested desktop.
     kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false
     kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false
-    if [ -n "${ASL_MESA_LIBRARIES:-}" ] && [ -n "${ASL_EGL_VENDOR:-}" ]; then
-        export GBM_BACKENDS_PATH="$ASL_MESA_LIBRARIES" GBM_BACKEND=dri
-        # Keep the backend order selected by x11-session. Prepending the
-        # common directory here shadows MaliBridge's Wayland fence handling.
-        if [[ ":${LD_LIBRARY_PATH:-}:" != *":$ASL_MESA_LIBRARIES:"* ]]; then
-            export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        fi
-        export DDNATV_LIBRARY_PATH="$ASL_MESA_LIBRARIES:$DDNATV_LIBRARY_PATH"
-        export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_EGL_VENDOR"
-    fi
     # Resolve the panel's preferred applications against the current ASL launch entries.
     if ! /usr/bin/kbuildsycoca6 --noincremental; then
         echo "ASL could not refresh KDE application launchers" >&2

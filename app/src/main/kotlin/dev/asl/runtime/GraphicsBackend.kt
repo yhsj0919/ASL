@@ -61,28 +61,6 @@ internal class SessionGraphics(
 
     fun environment(): Map<String, String> = buildMap {
         put("ASL_GPU_MODE", backend.name)
-        if (backend != GraphicsBackend.SOFTWARE) {
-            val egl = stageAsset("libEGL_mesa.so.0.0.0")
-            // The previous VA runtime staged its own EGL vendor in this directory.
-            val legacyCodec = File(assets.parentFile, "asl-codec")
-            for (name in listOf("egl.json", egl.name)) {
-                val obsolete = File(legacyCodec, name)
-                if (obsolete.exists() && !obsolete.delete()) {
-                    android.util.Log.w("ASL", "Could not remove obsolete EGL runtime file: ${obsolete.name}")
-                }
-            }
-            stageAsset("libgallium-26.3.2.so")
-            // GLVND resolves GLX separately from EGL. Use the same Mesa build for both.
-            stageAsset("libGLX_mesa.so.0")
-            val vendor = File(runtime, "egl.json")
-            writeManifest(vendor, egl.path, null)
-            put("ASL_EGL_VENDOR", vendor.path)
-            put("ASL_MESA_LIBRARIES", assets.path)
-            if (desktopSession) {
-                stageAsset("libgbm.so.1")
-                stageAsset("dri_gbm.so")
-            }
-        }
         if (backend == GraphicsBackend.AUTO || backend == GraphicsBackend.MANET) {
             put("ASL_MANET_ICD", stage("manet", "1.1.274"))
             if (desktopSession && File("/dev/mali0").exists()) {
@@ -94,7 +72,6 @@ internal class SessionGraphics(
             val native = context.applicationInfo.nativeLibraryDir
             try {
                 val icd = stage("droidbridge", "1.4.341")
-                val gallium = stageAsset("malibridge/libgallium-26.3.2.so")
                 maliBridge = ProcessBuilder("$native/libvkbridge_server.so", "--socket", bridgeSocket.path)
                     .directory(context.cacheDir).redirectErrorStream(true)
                     .redirectOutput(File(runtime, "malibridge.log"))
@@ -107,7 +84,6 @@ internal class SessionGraphics(
                     }
                     .start()
                 put("ASL_MALIBRIDGE_ICD", icd)
-                put("ASL_MALIBRIDGE_MESA_LIBRARIES", gallium.parentFile!!.path)
                 put("VKBRIDGE_SOCKET", bridgeSocket.path)
             } catch (e: IOException) {
                 android.util.Log.w("ASL", "MaliBridge unavailable", e)
@@ -126,7 +102,7 @@ internal class SessionGraphics(
                         it.environment()["RENDER_SERVER_EXEC_PATH"] = "$native/libvirgl_render_server.so"
                         it.environment()["TMPDIR"] = context.cacheDir.path
                     }.start()
-                put("ASL_VENUS_ICD", stage("virtio", "1.4.354"))
+                put("ASL_VENUS_ICD", "/usr/share/vulkan/icd.d/virtio_icd.json")
                 put("VTEST_SOCKET_NAME", venusSocket.path)
             } catch (e: IOException) {
                 android.util.Log.w("ASL", "Venus unavailable", e)

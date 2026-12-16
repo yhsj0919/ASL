@@ -18,3 +18,5 @@ app/src/main/assets/runtime/desktop-client text eol=lf
 app/src/main/assets/runtime/launch-va-carrier text eol=lf
 app/src/main/assets/runtime/package-udevadm text eol=lf
 dependencies/runtime/gpu/build-mesa.sh text eol=lf
+dependencies/runtime/gpu/package-mesa.sh text eol=lf
+*.deb binary

@@ -168,17 +168,12 @@ fi
 configure_gpu() {
     export VK_DRIVER_FILES="$icd" VN_DEBUG="$vn_debug"
     export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
-    export __EGL_VENDOR_LIBRARY_FILENAMES="$ASL_EGL_VENDOR"
-    export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES:${LD_LIBRARY_PATH:-}"
     case "$1" in
         venus) export LIBGL_KOPPER_DRI2="${LIBGL_KOPPER_DRI2:-1}" ;;
         manet) export ZINK_DEBUG="${ZINK_DEBUG:-norp}" ;;
         malibridge)
             export ASL_X11_LINEAR_DRI3=1 ASL_X11_DRI3_FLIP=1
-            if [[ -n "${ASL_MALIBRIDGE_MESA_LIBRARIES:-}" ]]; then
-                export ASL_MALIBRIDGE_WSI_SYNC=1
-                export LD_LIBRARY_PATH="$ASL_MALIBRIDGE_MESA_LIBRARIES:$LD_LIBRARY_PATH"
-            fi
+            export ASL_MALIBRIDGE_WSI_SYNC=1
             ;;
     esac
 }

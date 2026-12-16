@@ -1,10 +1,6 @@
 #!/bin/bash
 if [[ -n "${ASL_DESKTOP_CLIENT_ICD:-}" ]]; then
     export VK_DRIVER_FILES="$ASL_DESKTOP_CLIENT_ICD"
-    # A client switching ICD must also use the matching common Gallium.
-    if [[ -n "${ASL_MESA_LIBRARIES:-}" ]]; then
-        export LD_LIBRARY_PATH="$ASL_MESA_LIBRARIES${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    fi
     unset ASL_MALIBRIDGE_WSI_SYNC
 fi
 exec "$@"

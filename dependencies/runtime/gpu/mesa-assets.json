@@ -1,13 +1,13 @@
 {
   "version": "26.3.2",
   "sha256": {
-    "dri_gbm.so": "c742b08f7c730654c5a7e9fd8205567b6afbd6a8d1f26a77dda775e0b8a9d4cb",
-    "libgallium-26.3.2.so": "9aa75d51a1b51c36a9212b6a427548caf3db1cf00dd1af89e66cdfba7dcbdb2f",
-    "libvulkan_virtio.so": "0b245cddbf266dab89780bf8461595266c831124172ee8c68b075aca3d644b1d",
-    "libGLX_mesa.so.0": "39d076dfdcc2550686361369a24e942195e5da5c8e0cfde748be2edd60f510fe",
-    "libgbm.so.1": "c6c449743f31fbd747f4750d730ef21267ea42ed094a70ac896d8e354355f99a",
-    "libEGL_mesa.so.0.0.0": "3d2b5134ac8b4fb017cddd5b5bc806fef490777c36eeb0fb20911ac2b284a863",
-    "malibridge/libgallium-26.3.2.so": "40b67de0b38d182adb92dd2a5befc0807687b1a3363f82a57b9f97fe1cfeefd2",
-    "libvulkan_panvk_g2.so": "e4589721a6b0c7c264c8d7b206602048a82e09daefd472a1696955c5cc466e63"
+    "libvulkan_panvk_g2.so": "e4589721a6b0c7c264c8d7b206602048a82e09daefd472a1696955c5cc466e63",
+    "mesa/libegl-mesa0_26.3.2-0ubuntu0+asl1_arm64.deb": "b626aa0fd0100aaa3b97e1b754adc1ebe1a274a176d394c97ee5115b0362bcd7",
+    "mesa/libgbm-dev_26.3.2-0ubuntu0+asl1_arm64.deb": "c63167add8a453ebb676e96f4953afedddfe88d14b7cbe5a304bb4295f296e44",
+    "mesa/libgbm1_26.3.2-0ubuntu0+asl1_arm64.deb": "b1a2cfcb734e1958f2b500d674b4e9a95009561f34ba861b2a7e2112805e7c55",
+    "mesa/libgl1-mesa-dri_26.3.2-0ubuntu0+asl1_arm64.deb": "7a1ba26e49a56933d6c4731198d0353ebf9ccbd5af460251fc3a3b035d931595",
+    "mesa/libglx-mesa0_26.3.2-0ubuntu0+asl1_arm64.deb": "cf846b071f4645c1c72a2ca7a2a038448e9503bb05cbfb84f04937cf4af3744c",
+    "mesa/mesa-libgallium_26.3.2-0ubuntu0+asl1_arm64.deb": "a30fdf218f1854f0ae57001a9da0847ec4944a2df7bcdc9788485ebe1a09f630",
+    "mesa/mesa-vulkan-drivers_26.3.2-0ubuntu0+asl1_arm64.deb": "703e7bca264a38ba7a47ff4bdefb63a5f589399430d582ed89e1831ea14ae446"
   }
 }

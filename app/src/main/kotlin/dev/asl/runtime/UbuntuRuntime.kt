@@ -71,22 +71,7 @@ class UbuntuRuntime(private val context: Context) {
         "camera-demand.py" to "opt/asl-camera/demand.py",
         "linux-notifications.py" to "opt/asl-x11/linux-notifications.py",
     )
-    private val mesaAssets = listOf(
-        "libgallium-26.3.2.so", "malibridge/libgallium-26.3.2.so",
-        "libgbm.so.1", "dri_gbm.so", "libEGL_mesa.so.0.0.0", "libGLX_mesa.so.0", "libvulkan_virtio.so",
-    )
-
-    private fun installMesa(system: File) {
-        val directory = File(system, "opt/asl-gpu")
-        for (name in mesaAssets) installX11Asset("gpu/$name", File(directory, name))
-        // Keep the old SONAME available until all its consumers have been replaced.
-        for (name in listOf("libgallium-26.3.1.so", "malibridge/libgallium-26.3.1.so")) {
-            val old = File(directory, name)
-            if (!old.delete() && old.exists()) android.util.Log.w("ASL", "Could not remove obsolete $name")
-        }
-    }
-
-    private val graphicsBuild get() = context.applicationInfo.sourceDir + ":mesa-26.3.2-g2-927435d"
+    private val graphicsBuild get() = context.applicationInfo.sourceDir + ":mesa-26.3.2-deb1-g2-927435d"
     private fun graphicsMarker(system: File) = File(system, ".asl-window-components")
     private fun graphicsReady(system: File): Boolean =
         graphicsMarker(system).takeIf { it.isFile }?.readText() == graphicsBuild &&
@@ -103,7 +88,7 @@ class UbuntuRuntime(private val context: Context) {
             File(system, "usr/lib/libddnatv-hook.so").isFile &&
             File(system, "usr/lib/libasl-terminal-compat.so").isFile &&
             File(system, "usr/lib/libddnatv-graphical.so").isFile &&
-            mesaAssets.all { File(system, "opt/asl-gpu/$it").isFile } &&
+            MesaPackages.ready(system) &&
             sharedRuntimeFiles.values.all { File(system, it).isFile }
 
     private val kwin = KwinPackages(context.assets)
@@ -505,7 +490,7 @@ class UbuntuRuntime(private val context: Context) {
         installPortalConfiguration(system)
         installX11Asset("libddnatv-graphical.so", File(system, "usr/lib/libddnatv-graphical.so"))
         sharedRuntimeFiles.forEach { (asset, path) -> installX11Asset(asset, File(system, path)) }
-        installMesa(system)
+        MesaPackages.install(context.assets, system) { packageCommand(it, system) }
         graphicsMarker(system).writeText(graphicsBuild)
     }
 

@@ -7,7 +7,7 @@
 | 组件 | ASL 当前版本或来源 | 升级对照和落点 |
 | --- | --- | --- |
 | Xwayland | **24.1.15**，固定上游源包和 ARM64 预编译构件。 | [固定版本源码](https://www.x.org/releases/individual/xserver/xwayland-24.1.15.tar.xz) · [上游源码发布索引](https://www.x.org/releases/individual/xserver/) · [构建和校验说明](../dependencies/xwayland/README.md)。 |
-| Mesa EGL / Gallium / GLX（Zink） | **26.3.2**，三者按同一构建打包。主目录中的 GLX 已验证消除旧 Manet 路径的 MSRTSS 内存膨胀。 | [固定版本源码](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) · [Mesa 发布索引](https://archive.mesa3d.org/) · [构件目录](../app/src/main/assets/runtime/gpu/) · [会话加载代码](../app/src/main/kotlin/dev/asl/runtime/GraphicsBackend.kt)。[ARM64 构建脚本](../dependencies/runtime/gpu/build-mesa.sh) · [构件 SHA-256](../dependencies/runtime/gpu/mesa-assets.json)。 |
+| Mesa EGL / Gallium / GLX（Zink） | **26.3.2**，与 GBM、Venus 同一构建，由 [MesaPackages](../app/src/main/kotlin/dev/asl/runtime/MesaPackages.kt) 安装系统包。 | [固定版本源码](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) · [Mesa 发布索引](https://archive.mesa3d.org/) · [构件目录](../app/src/main/assets/runtime/gpu/) · [会话加载代码](../app/src/main/kotlin/dev/asl/runtime/GraphicsBackend.kt)。[ARM64 构建脚本](../dependencies/runtime/gpu/build-mesa.sh) · [构件 SHA-256](../dependencies/runtime/gpu/mesa-assets.json)。 |
 | Manet Vulkan ICD | 正式 APK 使用 **c6ffbdc5**，ARM64 ICD 包含 [Android kbase MSRTSS 兼容修复](../dependencies/patches/native/tools/ubuntu/patches/mesa/manet-kbase-disable-msrtss.patch)。旧正式构件为 **a2a7103fc7f**，同提交诊断构建能复现队列故障。 | [旧构件的上游提交](https://github.com/DsoTsin/mesa-manet/commit/a2a7103fc7f) · [跟踪分支](https://github.com/DsoTsin/mesa-manet/tree/manet-v15-magni-g2-ultra-nx) · [最新核对的分支提交 c6ffbdc5](https://github.com/DsoTsin/mesa-manet/commit/c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca)。c6ffbdc5 已完成隔离对照及正式 APK 打包。APK 内 ICD SHA-256 为 da0a3afe821d72d6ce7ac69806c180c96d51f40733a74193254b6c07a6fc5cdf。首次硬件会话由 ASL 从 APK 部署，同一机制覆盖后续安装的 Linux 应用。 |
 | Venus ICD、virglrenderer 和 vtest/render server | Guest APK 使用 **Mesa Venus 26.3.2**，沿用 26.3.1 vtest 移植与缓存内存类型补丁。宿主使用 **virglrenderer 1.3.0**。Guest ICD 和宿主 vtest 均包含外部 DMA-BUF 导入协议 5，沿用原 renderer 和 render server。 | [Mesa 26.3.2 源码](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) · [virglrenderer 上游标签](https://gitlab.freedesktop.org/virgl/virglrenderer/-/tags) · [平板回归](graphics-validation.md)。 |
 | libva 和 MediaCodec 桥 | **libva 2.24.1** 配套 ASL VA 驱动。Android MediaCodec 桥来自 DroidDeck 本地基线，已扩展为按捕获槽收帧和回传 PTS。 | [libva 2.24.1](https://github.com/intel/libva/tree/2.24.1) · [libva 发布页](https://github.com/intel/libva/releases) · [桥接和协议说明](../dependencies/runtime/README.md)。上游发布页标记最新为 2.24.1。 |
@@ -162,3 +162,13 @@ Xwayland 的额外 FD 采样为 socket，关闭后没有积累 DMA-BUF 或 sync_
 
 实际呈现使用亮屏时目标 BLAST 图层的 SurfaceFlinger latency 第二列，并用 Perfetto 的时钟快照对齐宿主 `QueuePresentKHR`。亮屏第 2 轮采到末段 3.27 秒为 59.69 次/秒，最长帧间隔约 25.14 ms。亮屏第 3 轮稳态 18.47 秒为 59.49 次/秒，最长 33.42 ms。另有 83.35 ms 和 75.01 ms 的间隔，都紧邻 mpv EOF、从视频切回桌面，对应宿主连续约 75.5 ms 没有提交新缓冲。亮屏第 2 轮的 5 个 mpv 掉帧在首次一秒采样时已产生，采到的实际呈现末段没有再次累积。此前 146 帧的高掉帧轮未复现，无法把它归因到 mpv、Xwayland 或 KWin 的单一阶段。软件兜底 mpv 短片回归正常，已恢复正式 Mali glamor 配置并复测融合 XTerm。
 - [libva 2.24.0](https://github.com/intel/libva/releases/tag/2.24.0) 增加 H.264 缺失参考图像标志、调整 X11 环境变量读取并补充受保护会话跟踪。[2.24.1](https://github.com/intel/libva/releases/tag/2.24.1) 补齐 secure_getenv 兼容实现所需的头文件。现有玄戒尾帧排空、seek 和 DMA-BUF 交付由 ASL 驱动和桥接链路处理，保留 libva 2.23.0 与 ASL 的 Wayland、DRM 补丁。系统 FFmpeg 使用 VA-API 1.23 和 ASL MediaCodec 驱动，将带 B 帧的 H.264 样片读回为 NV12，全片 600 帧、零解码错误。mpv 短片验证也使用现有库。
+
+## Mesa 单版本验收
+
+ASL ARM64 使用 26.3.2-0ubuntu0+asl1。[打包脚本](../dependencies/runtime/gpu/package-mesa.sh) 保留 Ubuntu 的七个包名以满足反向依赖。libgbm-dev 与 libgbm1 同版本，KDE、融合模式和 MaliBridge 共用系统 Gallium。首次初始化和覆盖升级都经 installWindowComponents 批量安装，核对 dpkg 状态和文件后才移除旧私有库。APT 对该版本设优先级 1002。
+
+该构建只覆盖 ASL 使用的驱动。mesa-vulkan-drivers 提供 Venus 和 Lavapipe，未打包 Intel、Radeon 等桌面 ICD。独立的 Android GPU 后端继续保留。
+
+小米平板隔离用户 11 的已有环境升级通过，未重装基础镜像。dpkg 审计无异常，两个 GBM 包的 APT 候选版本一致。KWin、Plasma 和两层 Xwayland 加载系统 GBM。融合模式 Kate 独立窗口收到并释放缓冲。Zink 在 MaliBridge、G2 PanVK 和 Venus 可用，软件渲染识别为 llvmpipe。
+
+H.264 经 FFmpeg VA-API 解码的 120 帧 NV12 与软件参考逐帧校验值和 PTS 一致。mpv 在 X11 EGL 和 Wayland 各播放 120 帧，均使用 VA-API 并正常结束，玄戒解码器关闭后持有缓冲为 0。
