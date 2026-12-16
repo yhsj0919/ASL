@@ -13,3 +13,4 @@ app/src/main/assets/runtime/terminal.rc text eol=lf
 app/src/main/assets/runtime/x11-session text eol=lf
 dependencies/runtime/nativeguest-unix-socket-root-alias.patch text eol=lf
 dependencies/runtime/build-nativeguest.sh text eol=lf
+dependencies/runtime/nativeguest-spawn-shell.patch text eol=lf whitespace=-blank-at-eol

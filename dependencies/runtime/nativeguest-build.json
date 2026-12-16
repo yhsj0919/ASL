@@ -4,8 +4,9 @@
     "dependencies/runtime/nativeguest-unix-socket-root-alias.patch": "cf3a0d936bd58e84818e3b82b8b53dfeb19b3a950848f0a89a31de888b1b6ecc",
     "dependencies/runtime/nativeguest-exec-root-alias.patch": "1db5a29497abf5c467622720ffbc95f922b35405dc22753c41d4aea03c1ed418",
     "dependencies/runtime/nativeguest-ordinary-user.patch": "4d427c92832c3538487a74f66a361eea4109caf4993903501f1e583e6cd8f417",
-    "app/src/main/assets/runtime/libddnatv-hook.so": "152cab4c545d1b976e5265c0c8f447a005cfa12eede0eda633774f7f4af85f3e",
-    "app/src/main/assets/runtime/libddnatv-graphical.so": "a0b5cd984d1f7ea082451a8667e4e1e151f901d3393381cbfcd5afe7508fd555",
-    "dependencies/runtime/nativeguest-early-readlink.patch": "d1943c8cb0dfe921f6f97228681d9c593e8efefa1e9cdf3d7037bad8311ade74"
+    "app/src/main/assets/runtime/libddnatv-hook.so": "8aef12d9c2e64f1d33efa69f99cddfe429d4c1f5e519db2af6951c1fc673b7e2",
+    "app/src/main/assets/runtime/libddnatv-graphical.so": "f7b561bebaa5c51882b926fd3c53444778d1986ed6933651c7f0ff25ab45b113",
+    "dependencies/runtime/nativeguest-early-readlink.patch": "d1943c8cb0dfe921f6f97228681d9c593e8efefa1e9cdf3d7037bad8311ade74",
+    "dependencies/runtime/nativeguest-spawn-shell.patch": "8ac712095236a005d979291919f6baa6194e6625f1a8cf596a3d7b33cad2a26c"
   }
 }

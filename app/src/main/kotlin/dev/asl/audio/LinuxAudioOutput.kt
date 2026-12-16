@@ -29,22 +29,15 @@ internal object LinuxAudioOutput {
         )
     }
 
+    // DroidDeck 0.8.0 PulseAudioComponent (GPL-3.0), adapted to ASL's child process.
+    private val retryMs = longArrayOf(250, 1_000, 2_000, 4_000)
+
     fun applySettings(context: Context) {
         val app = context.applicationContext
         scope.launch {
-            if (reconcile(app) && recovery?.isActive != true) {
-                recovery = scope.launch {
-                    do {
-                        delay(2_000)
-                    } while (reconcile(app))
-                }
-            }
-        }
-    }
-
-    private fun reconcile(app: Context): Boolean {
-        val desired = enabled(app) to LinuxMicrophone.enabled(app)
-        if (desired != configuration) {
+            val desired = enabled(app) to LinuxMicrophone.enabled(app)
+            if (desired == configuration && recovery?.isActive == true) return@launch
+            recovery?.cancel()
             process?.let {
                 it.destroy()
                 if (!it.waitFor(2, TimeUnit.SECONDS)) it.destroyForcibly().waitFor()
@@ -52,20 +45,46 @@ internal object LinuxAudioOutput {
             process = null
             socket(app).delete()
             configuration = desired
+            if (!desired.first && !desired.second) return@launch
+            if (!File(app.filesDir, "ubuntu/usr/bin/bash").isFile) return@launch
+            recovery = scope.launch { supervise(app, desired.first, desired.second) }
         }
-        if (!desired.first && !desired.second) return false
-        if (!File(app.filesDir, "ubuntu/usr/bin/bash").isFile) return false
-        if (process?.isAlive == true) return true
-
-        process?.let { Log.w("ASL", "Linux audio server exited (${it.exitValue()}); restarting") }
-        configureAlsa(app)
-        try {
-            process = start(app, desired.first, desired.second)
-        } catch (error: java.io.IOException) {
-            Log.e("ASL", "Could not start Linux audio output", error)
-        }
-        return true
     }
+
+    private suspend fun supervise(app: Context, output: Boolean, input: Boolean) {
+        var failures = 0
+        var standard = false
+        while (currentCoroutineContext().isActive) {
+            try {
+                configureAlsa(app)
+                val child = start(app, output, input, standard)
+                process = child
+                val began = android.os.SystemClock.elapsedRealtime()
+                // Wait outside the serial dispatcher so a settings change can stop this child.
+                val healthy = withContext(Dispatchers.IO) {
+                    !child.waitFor(5, TimeUnit.SECONDS) && socket(app).exists()
+                }
+                val status = withContext(Dispatchers.IO) { child.waitFor() }
+                currentCoroutineContext().ensureActive()
+                process = null
+                val elapsed = android.os.SystemClock.elapsedRealtime() - began
+                Log.w("ASL", "PulseAudio exited status=$status standard=$standard elapsedMs=$elapsed")
+                if (healthy) {
+                    failures = 0
+                    continue
+                }
+            } catch (e: java.io.IOException) {
+                Log.e("ASL", "PulseAudio launch failed", e)
+            }
+            if (failures >= retryMs.size) {
+                Log.e("ASL", "Audio startup retries exhausted, waiting for next session or settings change")
+                return
+            }
+            standard = output
+            delay(retryMs[failures++])
+        }
+    }
+
 
     private fun configureAlsa(context: Context) {
         val directory = File(context.filesDir, "ubuntu/etc/alsa/conf.d")
@@ -80,7 +99,7 @@ internal object LinuxAudioOutput {
         }
     }
 
-    private fun start(context: Context, output: Boolean, input: Boolean): Process {
+    private fun start(context: Context, output: Boolean, input: Boolean, standard: Boolean): Process {
         val home = File(context.filesDir, "pulse-output").apply { mkdirs() }
         val modules = File(home, "modules")
         val marker = File(home, "droiddeck-c6169cba-pipe-source")
@@ -112,7 +131,8 @@ internal object LinuxAudioOutput {
         config.writeText(buildList {
             add("load-module module-native-protocol-unix auth-anonymous=1 auth-cookie-enabled=0 socket=${socket.path}")
             if (output) {
-                add("load-module module-aaudio-classic-sink sink_name=ASL")
+                val mode = if (standard) " performance_mode=0" else ""
+                add("load-module module-aaudio-classic-sink sink_name=ASL$mode")
                 add("set-default-sink ASL")
                 add("set-sink-volume ASL 65536")
             }

@@ -641,6 +641,7 @@ class UbuntuRuntime(private val context: Context) {
             Thread {
                 try { child.waitFor() } finally { graphics.close(); codec?.close() }
             }.start()
+            SessionPageCache.watch(root, child)
             return child
         } catch (e: Exception) {
             graphics.close()

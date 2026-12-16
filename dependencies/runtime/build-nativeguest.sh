@@ -29,6 +29,7 @@ for variant in base graphical; do
         fi
         patch -p1 < "$here/nativeguest-unix-socket-root-alias.patch"
         patch -p1 < "$here/nativeguest-early-readlink.patch"
+        patch -p1 < "$here/nativeguest-spawn-shell.patch"
         bash build.sh "$output/$name" aarch64-linux-gnu-gcc
     )
 done

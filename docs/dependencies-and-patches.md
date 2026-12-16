@@ -1,6 +1,6 @@
 # 依赖版本与补丁清单
 
-这份清单对应自研 ASL（Android 包名 `dev.asl`）。版本核对日期为 2026-12-03。正式 APK 里使用的构件、预编译的来源、板端实验版本分别记录。上游入口用于核对新增版本。没有逐个实时检查的组件标为待核对。
+这份清单对应自研 ASL（Android 包名 `dev.asl`）。初版核对日期为 2026-12-03，最近复核见下文 2026-12-16。正式 APK 里使用的构件、预编译的来源、板端实验版本分别记录。上游入口用于核对新增版本。没有逐个实时检查的组件标为待核对。
 
 ## 当前构件
 
@@ -11,9 +11,34 @@
 | Manet Vulkan ICD | 正式 APK 使用 **c6ffbdc5**，ARM64 ICD 包含 [Android kbase MSRTSS 兼容修复](../dependencies/patches/native/tools/ubuntu/patches/mesa/manet-kbase-disable-msrtss.patch)。旧正式构件为 **a2a7103fc7f**，同提交诊断构建能复现队列故障。 | [旧构件的上游提交](https://github.com/DsoTsin/mesa-manet/commit/a2a7103fc7f) · [跟踪分支](https://github.com/DsoTsin/mesa-manet/tree/manet-v15-magni-g2-ultra-nx) · [最新核对的分支提交 c6ffbdc5](https://github.com/DsoTsin/mesa-manet/commit/c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca)。c6ffbdc5 已完成隔离对照及正式 APK 打包。APK 内 ICD SHA-256 为 da0a3afe821d72d6ce7ac69806c180c96d51f40733a74193254b6c07a6fc5cdf。首次硬件会话由 ASL 从 APK 部署，同一机制覆盖后续安装的 Linux 应用。 |
 | Venus ICD、virglrenderer 和 vtest/render server | Guest APK 使用 **Mesa Venus 26.3.1**，合入 26.3.1 vtest 移植与缓存内存类型补丁。宿主使用 **virglrenderer 1.3.0**。Guest ICD 和宿主 vtest 均包含外部 DMA-BUF 导入协议 5，沿用原 renderer 和 render server。 | [Mesa 26.3.1 源码](https://archive.mesa3d.org/mesa-26.3.1.tar.xz) · [virglrenderer 上游标签](https://gitlab.freedesktop.org/virgl/virglrenderer/-/tags) · [平板回归](graphics-validation.md)。 |
 | libva 和 MediaCodec 桥 | **libva 2.23.0** 配套 ASL VA 驱动。Android MediaCodec 桥来自 DroidDeck 本地基线，已扩展为按捕获槽收帧和回传 PTS。 | [libva 2.23.0](https://github.com/intel/libva/tree/2.23.0) · [libva 发布页](https://github.com/intel/libva/releases) · [桥接和协议说明](../dependencies/runtime/README.md)。上游发布页标记最新为 2.24.1。 |
-| Ubuntu ARM64 | 从 DroidDeck-Components 的可变发行清单解析下载地址和 SHA-256。历史验收镜像和本次上游清单均为 **ubuntu-r1-rc6（Ubuntu 26.04 LTS）**，清单可随上游更新。 | [当前发行清单](https://raw.githubusercontent.com/Droid-Deck/DroidDeck-Components/main/linuxfs-ubuntu.json) · [清单读取和安装逻辑](../app/src/main/kotlin/dev/asl/runtime/UbuntuRuntime.kt)。检查平板现有安装时以该设备的安装记录为准。 |
+| Ubuntu ARM64 | ASL 自有基础镜像 ubuntu-r1-asl-kwin1-xwayland1，KDE 单独安装。 | [APK 固定清单](../app/src/main/assets/runtime/ubuntu-image.json) · [ASL-Runtime](https://github.com/yhsj0919/ASL-Runtime/releases/tag/ubuntu-r1-asl-kwin1-xwayland1) |
 | 原生合成器、Linux 启动 hook、PulseAudio | 源自本地 **DroidDeck 0.7.11 / c6169cba808d82f4d247b00bf01827506c1db54d** 验证基线。PulseAudio 组件记录为 **13.0**。 | [DroidDeck 基线](https://github.com/Droid-Deck/DroidDeck/commit/c6169cba808d82f4d247b00bf01827506c1db54d) · [DroidDeck 发布页](https://github.com/Droid-Deck/DroidDeck/releases) · [ASL 基础依赖说明](../dependencies/README.md)。 |
 | Android 终端、解压与 UI | Termux **0.118.0**，终端 JNI 另做 ARM64 16 KB 对齐构建；zstd-jni **1.5.7-4**；Miuix **0.8.8**；Compose BOM **2026.03.01**；Activity Compose **1.13.0**；Commons Compress **1.27.1**。 | [Termux 固定版本](https://github.com/termux/termux-app/tree/v0.118.0) · [zstd-jni 发布页](https://github.com/luben/zstd-jni/releases) · [Miuix 发布页](https://github.com/compose-miuix-ui/miuix/releases) · [Compose BOM 版本表](https://developer.android.com/develop/ui/compose/bom/bom-mapping) · [Activity 发布记录](https://developer.android.com/jetpack/androidx/releases/activity) · [Commons Compress 发布记录](https://commons.apache.org/proper/commons-compress/changes.html) · [实际 Gradle 版本声明](../app/build.gradle)。 |
+
+## 2026-12-16 上游复核（ASL v0.1.16，9c85b43）
+
+以下是源码与发行仓库对照，未修改运行代码或实测新版。范围为 ASL 直接依赖和随包组件，不含 Ubuntu 全部间接依赖和用户安装的应用。
+
+| 组件及来源 | 同步建议 |
+| --- | --- |
+| [DroidDeck 0.7.11 → 0.8.0](https://github.com/Droid-Deck/DroidDeck/compare/0.7.11...0.8.0) | 优先审查 [posix_spawn](https://github.com/Droid-Deck/DroidDeck/blob/0.8.0/tools/nativeguest/hook/exec.c) 在 fork 后绕开持锁包装函数的处理，验证路径映射、保留 FD、WPS 和 IDE 子进程。另查 [音频](https://github.com/Droid-Deck/DroidDeck/blob/0.8.0/app/src/main/java/com/droiddeck/launcher/audio/PulseAudioComponent.java) 启动失败退避和普通 AAudio 回退，测切耳机和后台恢复。 |
+| DroidDeck 开发分支 12 月 15 日 | [KWin 分工](https://github.com/Droid-Deck/DroidDeck/pull/3939) 与 ASL 一致，参考实际加载确认。[崩溃归因](https://github.com/Droid-Deck/DroidDeck/pull/4266)、[页缓存回收](https://github.com/Droid-Deck/DroidDeck/pull/4335)、[BC 纹理上传](https://github.com/Droid-Deck/DroidDeck/pull/3513) 分开评估。Components 的 FEX、DXVK、VKD3D 更新不进入默认 ARM64 镜像。 |
+| [Mesa 26.3.1 → 26.3.2](https://docs.mesa3d.org/relnotes/26.3.2.html) | 优先隔离构建 EGL、GLX、Gallium、GBM 和 Venus，关注 Wayland 分配失败清理、Zink 单采样 resolve、WSI 图像类型。独立 G2 ICD 另查 AFBC 对齐与描述符修复。 |
+| [G2 6c81aa8 → 927435d](https://github.com/freefrank/mali-g2-panvk/compare/6c81aa8...927435d) | 133 个提交含实验及文档。[CRC](https://github.com/freefrank/mali-g2-panvk/commit/c1a4485)、[着色器](https://github.com/freefrank/mali-g2-panvk/commit/1c73efc)、[u_trace](https://github.com/freefrank/mali-g2-panvk/commit/c74e90a) 分开验证。保留共享性和栅栏补丁，不启用跳过等待的实验。[JimVulkan 1.5 → 1.6](https://github.com/JimVulkan/mali-panvk/commit/67f3b1d) 参考别名写入后旧瓦片和查询忙等修复，ASL 只借用其部分实现。 |
+| Manet c6ffbdc5、MaliBridge 1109416、virglrenderer 1.3.0 | 对应上游分支或稳定标签未发现更新。 |
+| KWin 6.6.7+asl2、Xwayland 24.1.15+asl1 | 保留。KWin 6.8.4 随 Plasma、Qt、KF 整体验证，Xwayland 26.0.99.904 为预发布。 |
+| FFmpeg 8.0.4+asl4、libva 2.23.0 | 8.0 分支保留。8.1.4 另测排空、seek、AV1、VVC 和编码。libva 2.24.1 评估见后文。 |
+| 终端和解压 | Termux 0.118.0 → 0.118.3 先比较两个终端模块，保留 16 KB 对齐。zstd-jni 1.5.7-4 → 1.6.0-2、Commons Compress 1.27.1 → 1.28.0 单测首次解包和损坏包处理。 |
+| UI 和构建 | Compose BOM 2026.03.01 → 2026.12.00。Activity Compose 1.13.0、Miuix 0.8.8、AndroidSVG 1.4 在现用坐标下未见更高稳定版。AGP 8.13.2 → 9.5.3、Kotlin 2.3.20 → 2.5.0、Gradle 8.13 → 9.9.4 各为独立候选，组合待验。 |
+| 原生库 | PulseAudio 13.0 → 17.0 涉及宿主私有模块，先保留。以下仅核对上游标签，待补本地源码指纹。Wayland 1.26.0、PipeWire 1.6.12、libffi 3.8.3、libepoxy 1.5.10、libsndfile 1.2.2、libtool/libltdl 2.6.2。libc++_shared 随 NDK 核对。 |
+
+### DroidDeck 首批移植验收（2026-12-16）
+
+- 来源为 [DroidDeck 0.8.0 的 exec.c](https://github.com/Droid-Deck/DroidDeck/blob/f51233cd51e9273fecdba75f6f595bb5aad51882/tools/nativeguest/hook/exec.c)、[音频恢复](https://github.com/Droid-Deck/DroidDeck/blob/0.8.0/app/src/main/java/com/droiddeck/launcher/audio/PulseAudioComponent.java) 和 [PageCacheTrim](https://github.com/Droid-Deck/DroidDeck/blob/aeee93a/app/src/main/java/com/droiddeck/launcher/session/PageCacheTrim.kt)，许可证见 [DroidDeck-LICENSE](../dependencies/runtime/DroidDeck-LICENSE)。
+- 两套 hook 保留 c6169cba 基线和 ASL 补丁，最后追加 nativeguest-spawn-shell.patch。只迁移 system/popen 通过已有 posix_spawn 执行的路径，未引入上游游戏进程交接。首次初始化、覆盖升级及窗口启动复用 installWindowComponents，Gradle 打包前核对 SHA-256。
+- 音频保留原输出模块，启动期失败按 250、1000、2000、4000 ms 退避，输出改为普通模式。稳定运行后退出直接重启。超过重试次数等下次启动或设置变更。隔离用户 11 的正常运行退出和启动 503 ms 后退出均恢复，pactl 确认 performance_mode=0，pacat 写入 1 秒静音流成功，关闭开关后宿主退出。没有验收扬声器听感或蓝牙路由。
+- 相同图形进程内共享页缓存监控，跟踪 Linux 子进程存活，不随显示断开重启。按上游 500 ms 采样、120 秒重扫，文件缓存增长 256 MiB 或 MemFree 低于 1 GiB 且增长 128 MiB 时，仅对两个私有目录 home/asl/.cache 和 var/cache/apt/archives 内至少 8 MiB 的普通文件执行 POSIX_FADV_DONTNEED。NDK 构建见 build-page-cache.ps1。实测增长 258 MiB 时系统接受 141/141 次建议，实际回收量和低内存退出改善待测。
+- 平板隔离用户覆盖后两份库哈希与打包清单一致。KDE 内 Konsole 完成四线程共 32 次 popen 输出和 32 次 system 退出码校验。融合模式 Kate 打开后有缓冲提交和释放，原 KWin、Konsole 仍在。未清空系统重做首次初始化。
 
 ## 关键补丁和顺序
 
