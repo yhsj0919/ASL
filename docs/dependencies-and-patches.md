@@ -196,3 +196,11 @@ H.264 经 FFmpeg VA-API 解码的 120 帧 NV12 与软件参考逐帧校验值和
 - [Wayland 1.26.0](https://gitlab.freedesktop.org/wayland/wayland/-/tree/87cc8a8728a923fc57938faa81ba0e74f34ecdc7) 使用同版 scanner 生成协议。[libffi 3.8.3](https://github.com/libffi/libffi/tree/0051b11c99779f8aa9ea912919c8421dea3e7a24) 使用 AArch64 调用约定。构建脚本和许可证见[构建目录](../dependencies/runtime/android/wayland/)。在 ARM64 Ubuntu 空目录执行 generate.sh，在 Windows 同一构建目录用 NDK r29 执行 build.ps1。将 gen 下的两份 so 放入 arm64-v8a 并更新 nativeguest-build.json。
 - 两种模式使用同一个宿主合成器，原有 DMA-BUF 栅栏及窗口补丁保留。首次安装和覆盖更新由 Android 安装 APK 原生库，构建前校验两库 SHA-256。Ubuntu 内部的 glibc 库使用独立 ABI，未添加私有副本和切换脚本。
 - 平板隔离用户 11 覆盖安装。KWin、Plasma、内外 Xwayland 启动，Konsole 命令可用，glxinfo 报 Zink Mali-G2。融合 Kate 通过 Wayland 连接，Ctrl+N 标题变为无标题，观察到缓冲挂载与释放。切回 KDE 后 KWin PID 未变，Konsole 再次接收命令。两库原有导出符号均保留，设备安装目录文件与 APK 解包哈希一致。未清空重装。
+
+## PulseAudio 模块加载器（2026-12-16）
+
+宿主 libltdl.so 来自 [GNU Libtool 2.6.2](https://ftp.gnu.org/gnu/libtool/libtool-2.6.2.tar.xz) 的 libltdl 子目录，子目录 configure.ac 保留上游版本字符串 2.4.3a。沿用 PulseAudio 13 私有 ABI。见[构建脚本、配置与许可证](../dependencies/runtime/android/libltdl/)。ARM64 Ubuntu 在 libltdl 目录执行 configure --host=aarch64-linux-android CC=gcc --disable-static，保留生成的预加载表，将 libltdlc 名称统一为 libltdl。Android 缺少 glibc 的 argz，移除 HAVE_*ARGZ* 宏并编译上游自带实现。71 个原有导出符号均保留。
+
+隔离用户 11 新旧版本均加载 module-native-protocol-unix 和 module-aaudio-classic-sink。新版播放 44.1 kHz 测试音时输出端进入 RUNNING，paplay 返回 0，未做听感确认。KDE 和融合 Kate 并行运行，关闭音频输出后音频进程退出，测试开关恢复为关闭。宿主库随 APK 安装与更新，无需向 Ubuntu 另装副本。
+
+Venus 的 ASL-Native/tools/venus/ci-build.sh 固定 [libepoxy 1.5.10](https://github.com/anholt/libepoxy/tree/c84bc9459357a40e46e2fec0408d04fbdde2c973)，本轮未替换该库。
