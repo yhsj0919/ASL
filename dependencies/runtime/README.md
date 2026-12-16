@@ -2,7 +2,7 @@
 
 运行时发行目录和原生启动环境取自 ASL-Native 的 LinuxRuntimeInstaller 和 NativeGuest。APK 内含同一验证构建的 ARM64 libddexec.so、Ubuntu 内用的 libddnatv-hook.so，以及迁入的 ElfSeccompPatch。ddexec.c 与 DroidDeck-LICENSE 随此目录存档。原生 hook 源码来自 DroidDeck tools/nativeguest，ASL-Native 本地基线为 c6169cba808d82f4d247b00bf01827506c1db54d。
 
-android 目录收录 Termux terminal-view / terminal-emulator 0.118.0 与 zstd-jni 1.5.7-4，沿用 ASL-Native 使用的发布包。当前测试 APK 在小米平板显示一次 16 KB ELF 对齐兼容性提示，本机 getconf PAGE_SIZE 为 4096。还需把 16 KB 构件兼容性纳入正式发布验证。
+android 目录收录 Termux terminal-view / terminal-emulator 0.118.3 与 zstd-jni 1.6.0-2。使用 termux-native/rebuild.py 将匹配版本的 JNI 编译为 ARM64、16 KB 对齐的构件。
 
 ### 16 KB ELF alignment
 

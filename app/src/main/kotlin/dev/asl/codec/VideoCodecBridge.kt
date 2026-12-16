@@ -41,7 +41,7 @@ internal class VideoCodecBridge private constructor(private val socket: File, pr
             val updated = File(context.applicationInfo.sourceDir).lastModified()
             val socket = File(context.cacheDir, "asl-codec-${android.os.Process.myPid()}.sock")
             try {
-                for (name in listOf("libva-wayland.so.2", "libva-drm.so.2", "asl_drv_video.so", "libasl-vvc-bridge.so", "libasl-va-carrier.so")) {
+                for (name in listOf("libva.so.2", "libva-wayland.so.2", "libva-drm.so.2", "asl_drv_video.so", "libasl-vvc-bridge.so", "libasl-va-carrier.so")) {
                     val target = File(libraries, name)
                     if (target.isFile && target.lastModified() >= updated) continue
                     val staged = File.createTempFile("codec-", ".tmp", libraries)

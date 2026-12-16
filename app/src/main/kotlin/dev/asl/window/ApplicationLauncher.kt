@@ -112,7 +112,7 @@ internal object ApplicationLauncher {
             info?.isRunning == true && info.baseIntent.data == Uri.parse("asl://desktop/session")
         } ?: return false
         val runtime = UbuntuRuntime(context)
-        val display = 100 + desktop.taskInfo.taskId
+        val display = 100 + (desktop.taskInfo?.taskId ?: return false)
         val launches = java.io.File(runtime.x11RuntimeDirectory(display), "desktop-apps")
         val matches = launches.listFiles()?.any { marker ->
             val pid = marker.name.toIntOrNull() ?: return@any false

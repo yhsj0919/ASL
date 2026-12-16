@@ -602,7 +602,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         finishAndRemoveTask()
         if (previous >= 0) {
             getSystemService(android.app.ActivityManager::class.java).appTasks
-                .firstOrNull { it.taskInfo.taskId == previous }?.moveToFront()
+                .firstOrNull { it.taskInfo?.taskId == previous }?.moveToFront()
         }
     }
 
