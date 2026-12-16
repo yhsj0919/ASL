@@ -222,12 +222,17 @@ class UbuntuRuntime(private val context: Context) {
             system,
         )
         check(code == 0) { "FFmpeg 安装失败\n$output" }
-        val (status, installedVersion) = packageCommand(
-            listOf("/usr/bin/dpkg-query", "-W", "-f=\${Version}", "ffmpeg"), system,
+        val packages = ffmpegAssets.map { it.substringBefore('_') }
+        val (status, outputVersions) = packageCommand(
+            listOf("/usr/bin/dpkg-query", "-W", "-f=\${Package} \${db:Status-Status} \${Version}\\n") + packages,
+            system,
         )
-        check(status == 0 && installedVersion.trim() == version) { "FFmpeg 版本校验失败 $installedVersion" }
+        val versions = outputVersions.lineSequence().toSet()
+        check(status == 0 && packages.all { "$it installed $version" in versions }) {
+            "FFmpeg 配套库版本校验失败\n$outputVersions"
+        }
         File(system, ".asl-ffmpeg-version").writeText(version)
-        for (name in ffmpegAssets) File(directory, name).delete()
+        directory.listFiles()?.filter { it.isFile && it.extension == "deb" }?.forEach { it.delete() }
     }
 
     private fun installKwin(system: File) {

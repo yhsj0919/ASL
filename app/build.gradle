@@ -89,6 +89,20 @@ def verifyGuestScripts = tasks.register("verifyGuestScripts") {
 }
 tasks.named("preBuild") { dependsOn verifyGuestScripts }
 
+def ffmpegDir = file("src/main/assets/runtime/ffmpeg")
+def verifyFfmpegPackages = tasks.register("verifyFfmpegPackages") {
+    inputs.dir(ffmpegDir)
+    doLast {
+        def version = new File(ffmpegDir, "version").text.trim().tokenize(':').last()
+        def packages = ['ffmpeg', 'libavcodec62', 'libavdevice62', 'libavfilter11',
+                        'libavformat62', 'libavutil60', 'libswresample6', 'libswscale9']
+        def expected = packages.collect { it + '_' + version + '_arm64.deb' }.toSet()
+        def actual = ffmpegDir.listFiles().findAll { it.name.endsWith('.deb') }*.name.toSet()
+        if (actual != expected) throw new GradleException("FFmpeg package mismatch. Missing ${expected - actual}, unexpected ${actual - expected}")
+    }
+}
+tasks.named("preBuild") { dependsOn verifyFfmpegPackages }
+
 def nativeGuestManifest = rootProject.file("dependencies/runtime/nativeguest-build.json")
 def nativeGuestHashes = new groovy.json.JsonSlurper().parse(nativeGuestManifest).sha256
 def mesaManifest = rootProject.file("dependencies/runtime/gpu/mesa-assets.json")

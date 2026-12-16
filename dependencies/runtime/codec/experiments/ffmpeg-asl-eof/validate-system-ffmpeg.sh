@@ -9,7 +9,18 @@ echo "Validation directory: $work"
 
 for feature in encoders decoders formats filters; do
     /usr/bin/ffmpeg -hide_banner "-$feature" > "$work/$feature"
-    diff -u "$baseline/$feature" "$work/$feature"
+    # New releases add codecs and change descriptions. Compare registration names.
+    for side in old new; do
+        source="$baseline/$feature"
+        if [ "$side" = new ]; then source="$work/$feature"; fi
+        awk '/^ [A-Z.]+ +/ && $2 != "=" && NF >= 2 {print $2}' "$source" | LC_ALL=C sort -u > "$work/$feature.$side"
+        test -s "$work/$feature.$side"
+    done
+    LC_ALL=C comm -23 "$work/$feature.old" "$work/$feature.new" > "$work/$feature.missing"
+    if [ -s "$work/$feature.missing" ]; then
+        cat "$work/$feature.missing" >&2
+        exit 1
+    fi
 done
 
 /usr/bin/ffmpeg -v error -f lavfi -i testsrc2=size=320x240:rate=30     -f lavfi -i sine=frequency=440:sample_rate=48000 -t 2     -c:v libx264 -c:a aac "$work/audio-video.mp4"

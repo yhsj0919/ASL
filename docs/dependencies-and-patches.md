@@ -114,9 +114,9 @@ Mesa 26.3.1 的常规构建记录为 **0006 → 0007 → 0008**。0004、0005、
   FFmpeg 归档、Ubuntu 打包归档、.dsc 和上游签名均保存在
   [源码目录](../dependencies/runtime/codec/experiments/ffmpeg-asl-eof/source/)。
   [Ubuntu 源码包目录](https://archive.ubuntu.com/ubuntu/pool/universe/f/ffmpeg/)
-- ASL 补丁为 [显式排空和重置](../dependencies/runtime/codec/experiments/ffmpeg-asl-eof/ffmpeg-8.0.1-explicit-drain.patch)。
+- ASL 补丁为 [显式排空和重置](../dependencies/runtime/codec/experiments/ffmpeg-asl-eof/ffmpeg-8.1.4-asl.patch)。
   H.264 的 VA-API 空包路径在交付延迟帧前通知 ASL 排空，seek 显式重置。
-- 用 [完整包构建脚本](../dependencies/runtime/codec/experiments/ffmpeg-asl-eof/build-ubuntu-packages.sh)
+- 用 [完整包构建脚本](../dependencies/runtime/codec/experiments/ffmpeg-asl-eof/build-ubuntu-8.1.4.sh)
   生成同版本软件包。真机验收后，把 ffmpeg 及其匹配的运行库 deb 连同
   写有完整 dpkg 版本号的 version 文件打入 APK 的 runtime/ffmpeg 资产目录。
   初始化及已有 Ubuntu 的升级使用同一次 apt 事务。后续更新由 ASL 提供。
@@ -179,4 +179,14 @@ H.264 经 FFmpeg VA-API 解码的 120 帧 NV12 与软件参考逐帧校验值和
 
 平板隔离用户 11 用 Clang 和独立开发库构建共享库及命令行程序。七个共享库与系统版对比未发现缺失的动态导出符号。H.264 1080p60 前 120 帧与已有软解参考一致。asl-probe 的 AV1、HEVC、VP9 各 8/10 位共六组，每组 60 帧，VA-API 下载 NV12 或 P010 后与同版软解的 framemd5 数据行一致，含时间戳。
 
-本轮未验收 seek 和系统包升级。隔离开发库未登记进 dpkg，dpkg-checkbuilddeps 报缺 build-essential、clang、debhelper 等，缺少 /usr/share/dpkg 下的构建规则。正式运行时仍只安装 8.0.4+asl4。
+### 2026-12-16 正式包候选验收
+
+隔离用户 11 补齐 Ubuntu 构建依赖和 glslang-tools。生成 7:8.1.4-3ubuntu2+asl2，
+22 个 deb、11 个 ddeb 和 buildinfo 均通过 changes 中的 SHA-256 核对。
+安装后 dpkg 审计无异常。首次初始化和已有环境升级共用安装函数，八个包状态与版本一致后写完成标记。
+本轮验证覆盖升级和 APK 资源，未重装基础镜像。
+
+- H.264 1080p30 带 B 帧，第 4 包后同步首帧会阻塞后续输入。仅对提供 ASL 排空扩展的 H.264 VA-API 重排流预留两帧后，600 帧和循环 1200 帧 NV12 数据、PTS 及尾帧一致。进程内 seek 三阶段输出 80、600、300 帧，软硬解一致。
+- AV1、HEVC、VP9 的 8/10 位各 60 帧和进程内 seek 均通过。普通 H.264/AAC 和旧功能清单通过。玄戒 H.264 High、HEVC Main/Main10 各编码并回解 60 帧。
+- VVC SAO 样本 60 帧通过。长期参考 MP4 的原始时间戳软硬解不同，8.0.4 同样复现。忽略编辑列表并按帧序归一后 20 帧像素一致，原始 PTS 未通过。直接输入 Annex B 裸流仍有 unmatched slices，未启用新的裸流路径。
+- [libsndfile 1.2.2](https://github.com/libsndfile/libsndfile/tree/72f6af15e8f85157bd622ed45b979025828b7001) 替换 1.0.31。NDK r29，LGPL 2.1，构建脚本、许可证和 [读写探针](../dependencies/runtime/android/libsndfile/verify.c) 同目录。40 个 sf_ 导出一致，LOAD 对齐 16 KiB。平板 Android 原生探针验证 48 kHz 立体声 PCM16 WAV 480 帧逐样本一致，未实测扬声器。

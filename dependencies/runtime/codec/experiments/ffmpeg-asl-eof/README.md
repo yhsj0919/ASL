@@ -1,38 +1,15 @@
-# FFmpeg 8.0.1 与 ASL 显式 EOF 验证
+# FFmpeg 8.1.4 与 ASL VA-API
 
-补丁基于 FFmpeg 8.0.1 官方归档，SHA-256 为
-`05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41`。
-在独立源码树内执行 `patch -p1 < ffmpeg-8.0.1-asl-eof.patch`。
-需安装 ARM64 Ubuntu 的编译工具和 libva 开发头文件。如下构建只用于验证。
+在 Ubuntu Resolute ARM64 中安装 Ubuntu FFmpeg 构建依赖和 glslang-tools。
+运行 `sh build-ubuntu-8.1.4.sh`。source 中的 FFmpeg 8.1.4 来自
+[上游 n8.1.4](https://github.com/FFmpeg/FFmpeg/commit/b591b1fc0f69af869a2462963b96ef8aeeb456b6)
+的 Git 归档。Ubuntu 8.0.1 源码包仅用于提取、校验 debian 打包规则。
+完整构建包含开发包、文档、扩展版和调试符号，APK 只打入标准命令行包和七个配套运行库。
 
-```sh
-./configure --disable-everything --disable-autodetect --disable-doc \
-  --disable-debug --disable-ffplay --disable-ffprobe --disable-avdevice \
-  --enable-vaapi --enable-hwaccel=h264_vaapi --enable-decoder=h264 \
-  --enable-encoder=rawvideo --enable-demuxer=mov --enable-muxer=framemd5 \
-  --enable-parser=h264 --enable-protocol=file \
-  --enable-filter=hwdownload,format,scale,fps
-make -j6 ffmpeg
-```
-
-在启用了 ASL 视频编解码兼容模式的 Linux 图形会话中，用同一素材运行。
-分别以 `loop=0` 和 `loop=1` 复测。
-
-```sh
-./ffmpeg -stream_loop "$loop" -i "$video" -an -fps_mode passthrough \
-  -vf format=nv12 -f framemd5 "soft-$loop.md5"
-LIBVA_TRACE="va-$loop" ./ffmpeg -loglevel datetime+verbose -stream_loop "$loop" \
-  -hwaccel vaapi -hwaccel_device /dev/mali0 -hwaccel_output_format vaapi \
-  -i "$video" -an -fps_mode passthrough -vf hwdownload,format=nv12 \
-  -f framemd5 "hard-$loop.md5"
-cmp "soft-$loop.md5" "hard-$loop.md5"
-```
-
-隔离补丁只在 H.264 VA-API 且驱动厂商字符串为 ASL 时，
-在 FFmpeg 收到空包并交付延迟帧之前结束当前 VA 解码上下文。
-ASL 已有的上下文销毁路径向 MediaCodec 发送 EOS，已完成的表面
-仍可读回。该实验验证排空时序。通用接入需要客户端可靠传递 EOF，
-并将仅排空与销毁、seek 重置分开，避免依赖特定 VA 厂商字符串。
+补丁保留 HEVC 参数集、AV1 原始 OBU 和显式排空。H.264 有帧重排且驱动提供
+vaASLDrainDecodeV1 时，输出队列额外预留两帧，受 H264_MAX_DPB_FRAMES 限制。
+这样同步读回第一帧前能提交足够的输入。可能增加最多两个帧周期的输出延迟。
+软解、无重排流和未提供该扩展的驱动沿用原逻辑。
 
 ## 显式排空与重置接口
 
@@ -68,36 +45,10 @@ cc -O2 -Wall -Wextra -I. seek-probe.c -o seek-probe \
 cmp seek-soft.txt seek-hard.txt
 ```
 
-## 平板上的临时兼容入口
 
-小米平板无普通应用可用的 V4L2 设备节点，普通 ASL 图形进程打开玄戒
-私有解码节点返回 EACCES。当前验证改用上面的显式 EOF 补丁版 FFmpeg，
-独立放在 ASL Ubuntu 的 `~/.local/bin/ffmpeg-asl-eof`。系统的
-`/usr/bin/ffmpeg`、播放器及其动态库继续使用原来的安装。这个最小
-构建只覆盖本次 H.264、VA-API 和帧校验场景，使用时需要开启 ASL
-视频编解码兼容模式。
+## 回归
 
-## 正式交付
-
-ASL 用完整的 Ubuntu FFmpeg 包替换自带包，默认入口是
-`/usr/bin/ffmpeg`。补丁和匹配的 FFmpeg 库由 ASL 一起构建、更新和验证。
-不建议用户自行用 apt 或第三方包单独更新或覆盖 FFmpeg，以免丢失硬解排空补丁
-或导致库版本不匹配。
-
-使用 `sh build-ubuntu-packages.sh /path/to/ffmpeg_8.0.1-3ubuntu2.dsc`
-在 ARM64 Ubuntu 构建环境中生成完整包。准备同目录下的 Ubuntu 源码包文件、
-源码构建依赖。原始源码归档及 Ubuntu 打包文件保存在 source 目录。脚本沿用 Ubuntu 的打包配置及补丁，追加 ASL
-显式排空补丁，以 `7:8.0.1-3ubuntu2+asl1` 生成与库配套的包。
-
-正式包需在平板验证常规音视频功能、编码器/解码器/封装/滤镜覆盖，以及
-带 B 帧的硬解单轮 600 帧、循环 1200 帧和 seek 回归。通过并安装正式包后，
-删除临时的 `~/.local/bin/ffmpeg-asl-eof` 入口。等待超时不得用于判定 EOF。
-
-## FFmpeg 8.0.4 构建
-
-在 ARM64 Ubuntu 环境运行 `sh build-ubuntu-8.0.4.sh`。脚本读取
-`source` 中的 8.0.4 上游源码及 Ubuntu 8.0.1 打包基线，校验
-8.0.4 归档 SHA-256，应用 H.264 和 HEVC 排空、HEVC 参数集和 AV1 完整 OBU 补丁。
-+asl4 使用 vaASLAv1ObuV1 协商原始 OBU 输入，需配套支持隐藏参考帧显示的 ASL VA 驱动。
-运行 bash validate-av1.sh main8.mp4 main10.mp4 比较两种位深的单轮、循环和 seek。
-APK 资源位于 app/src/main/assets/runtime/ffmpeg，版本和所有包必须一致。+asl3 预构建包留作回滚。
+升级前保存 ffmpeg -hide_banner 的 -encoders、-decoders、-formats、-filters 列表，
+文件名去掉前导横线。升级后用新版开发头文件和系统库编译 seek-probe.c，
+执行 `bash validate-system-ffmpeg.sh 600帧B帧视频 基线目录 探针路径`。
+再用 validate-av1.sh 对比两个位深的样本。测试前开启 ASL 视频兼容。
