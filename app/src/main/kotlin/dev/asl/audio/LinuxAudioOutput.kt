@@ -102,21 +102,24 @@ internal object LinuxAudioOutput {
     private fun start(context: Context, output: Boolean, input: Boolean, standard: Boolean): Process {
         val home = File(context.filesDir, "pulse-output").apply { mkdirs() }
         val modules = File(home, "modules")
-        val marker = File(home, "droiddeck-c6169cba-pipe-source")
-        if (!marker.isFile) {
-            val selected = setOf("module-native-protocol-unix.so", "libprotocol-native.so",
-                "module-aaudio-classic-sink.so", "module-pipe-source.so")
+        val marker = File(home, "pulse-17.0-asl1")
+        val selected = setOf("module-native-protocol-unix.so", "libprotocol-native.so",
+            "module-aaudio-classic-sink.so", "module-pipe-source.so")
+        if (!marker.isFile || selected.any { !File(modules, it).isFile }) {
+            marker.delete()
+            val pending = selected.toMutableSet()
             modules.mkdirs()
             context.assets.open("runtime/pulseaudio.tzst").use { archive ->
                 TarArchiveInputStream(ZstdCompressorInputStream(archive.buffered())).use { tar ->
                     while (true) {
                         val entry = tar.nextEntry ?: break
                         val name = entry.name.substringAfterLast('/')
-                        if (entry.isFile && name in selected) File(modules, name).outputStream().use { tar.copyTo(it) }
+                        if (entry.isFile && pending.remove(name)) File(modules, name).outputStream().use { tar.copyTo(it) }
                     }
                 }
             }
-            if (selected.any { !File(modules, it).isFile }) throw java.io.IOException("PulseAudio component incomplete")
+            if (pending.isNotEmpty()) throw java.io.IOException("PulseAudio component incomplete")
+            File(home, "droiddeck-c6169cba-pipe-source").delete()
             marker.writeText("")
         }
         val socket = socket(context)

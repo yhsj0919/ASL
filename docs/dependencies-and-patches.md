@@ -12,7 +12,7 @@
 | Venus ICD、virglrenderer 和 vtest/render server | Guest APK 使用 **Mesa Venus 26.3.2**，沿用 26.3.1 vtest 移植与缓存内存类型补丁。宿主使用 **virglrenderer 1.3.0**。Guest ICD 和宿主 vtest 均包含外部 DMA-BUF 导入协议 5，沿用原 renderer 和 render server。 | [Mesa 26.3.2 源码](https://archive.mesa3d.org/mesa-26.3.2.tar.xz) · [virglrenderer 上游标签](https://gitlab.freedesktop.org/virgl/virglrenderer/-/tags) · [平板回归](graphics-validation.md)。 |
 | libva 和 MediaCodec 桥 | **libva 2.24.1** 配套 ASL VA 驱动。Android MediaCodec 桥来自 DroidDeck 本地基线，已扩展为按捕获槽收帧和回传 PTS。 | [libva 2.24.1](https://github.com/intel/libva/tree/2.24.1) · [libva 发布页](https://github.com/intel/libva/releases) · [桥接和协议说明](../dependencies/runtime/README.md)。上游发布页标记最新为 2.24.1。 |
 | Ubuntu ARM64 | ASL 自有基础镜像 ubuntu-r1-asl-kwin1-xwayland1，KDE 单独安装。 | [APK 固定清单](../app/src/main/assets/runtime/ubuntu-image.json) · [ASL-Runtime](https://github.com/yhsj0919/ASL-Runtime/releases/tag/ubuntu-r1-asl-kwin1-xwayland1) |
-| 原生合成器、Linux 启动 hook、PulseAudio | 源自本地 **DroidDeck 0.7.11 / c6169cba808d82f4d247b00bf01827506c1db54d** 验证基线。PulseAudio 组件记录为 **13.0**。 | [DroidDeck 基线](https://github.com/Droid-Deck/DroidDeck/commit/c6169cba808d82f4d247b00bf01827506c1db54d) · [DroidDeck 发布页](https://github.com/Droid-Deck/DroidDeck/releases) · [ASL 基础依赖说明](../dependencies/README.md)。 |
+| 原生合成器、Linux 启动 hook、PulseAudio | 源自本地 **DroidDeck 0.7.11 / c6169cba808d82f4d247b00bf01827506c1db54d** 验证基线。宿主 PulseAudio 已更新至 **17.0**。 | [DroidDeck 基线](https://github.com/Droid-Deck/DroidDeck/commit/c6169cba808d82f4d247b00bf01827506c1db54d) · [DroidDeck 发布页](https://github.com/Droid-Deck/DroidDeck/releases) · [ASL 基础依赖说明](../dependencies/README.md)。 |
 | Android 终端、解压与 UI | Termux **0.118.3**，终端 JNI 另做 ARM64 16 KB 对齐构建；zstd-jni **1.6.0-2**；Miuix **0.8.8**；Compose BOM **2026.12.00**；Activity Compose **1.13.0**；Commons Compress **1.28.0**。 | [Termux 固定版本](https://github.com/termux/termux-app/tree/v0.118.3) · [zstd-jni 发布页](https://github.com/luben/zstd-jni/releases) · [Miuix 发布页](https://github.com/compose-miuix-ui/miuix/releases) · [Compose BOM 版本表](https://developer.android.com/develop/ui/compose/bom/bom-mapping) · [Activity 发布记录](https://developer.android.com/jetpack/androidx/releases/activity) · [Commons Compress 发布记录](https://commons.apache.org/proper/commons-compress/changes.html) · [实际 Gradle 版本声明](../app/build.gradle)。 |
 
 ## 2026-12-16 · 第二批实际合入
@@ -37,7 +37,7 @@
 | FFmpeg 8.0.4+asl4、libva 2.23.0 | 8.0 分支保留。8.1.4 另测排空、seek、AV1、VVC 和编码。libva 2.24.1 评估见后文。 |
 | 终端和解压 | Termux 0.118.0 → 0.118.3 先比较两个终端模块，保留 16 KB 对齐。zstd-jni 1.5.7-4 → 1.6.0-2、Commons Compress 1.27.1 → 1.28.0 单测首次解包和损坏包处理。 |
 | UI 和构建 | Compose BOM 2026.03.01 → 2026.12.00。Activity Compose 1.13.0、Miuix 0.8.8、AndroidSVG 1.4 在现用坐标下未见更高稳定版。AGP 8.13.2 → 9.5.3、Kotlin 2.3.20 → 2.5.0、Gradle 8.13 → 9.9.4 各为独立候选，组合待验。 |
-| 原生库 | PulseAudio 13.0 → 17.0 涉及宿主私有模块，先保留。以下仅核对上游标签，待补本地源码指纹。Wayland 1.26.0、PipeWire 1.6.12、libffi 3.8.3、libepoxy 1.5.10、libsndfile 1.2.2、libtool/libltdl 2.6.2。libc++_shared 随 NDK 核对。 |
+| 原生库 | PulseAudio 13.0 → 17.0 已与私有模块同步更新。以下仅核对上游标签，待补本地源码指纹。Wayland 1.26.0、PipeWire 1.6.12、libffi 3.8.3、libepoxy 1.5.10、libsndfile 1.2.2、libtool/libltdl 2.6.2。libc++_shared 随 NDK 核对。 |
 
 ### DroidDeck 首批移植验收（2026-12-16）
 
@@ -204,3 +204,12 @@ H.264 经 FFmpeg VA-API 解码的 120 帧 NV12 与软件参考逐帧校验值和
 隔离用户 11 新旧版本均加载 module-native-protocol-unix 和 module-aaudio-classic-sink。新版播放 44.1 kHz 测试音时输出端进入 RUNNING，paplay 返回 0，未做听感确认。KDE 和融合 Kate 并行运行，关闭音频输出后音频进程退出，测试开关恢复为关闭。宿主库随 APK 安装与更新，无需向 Ubuntu 另装副本。
 
 Venus 的 ASL-Native/tools/venus/ci-build.sh 固定 [libepoxy 1.5.10](https://github.com/anholt/libepoxy/tree/c84bc9459357a40e46e2fec0408d04fbdde2c973)，本轮未替换该库。
+
+## Android PulseAudio 17.0
+
+2026-12-16。宿主服务、libpulse、common、core 和四个模块文件统一为 17.0。首次启用与覆盖升级都由 LinuxAudioOutput 在启动服务前解包。版本标记缺失或文件不齐会重新安装，只有完整解包才写入标记。Ubuntu 客户端沿用系统包。
+
+- [PulseAudio v17.0](https://gitlab.freedesktop.org/pulseaudio/pulseaudio/-/tree/1f020889c9aa44ea0f63d7222e8c2b62c3f45f68) 按上游 LICENSE 和 LGPL。AAudio 源码来自 [DroidDeck tools/aaudio-sink](https://github.com/Droid-Deck/DroidDeck/tree/c6169cba808d82f4d247b00bf01827506c1db54d/tools/aaudio-sink)，LGPL-2.1-or-later。
+- 在 build/pa17 检出上述版本，Windows 可排除 src/modules/alsa/mixer/samples。准备 build/snd122/include/sndfile.h、build/libtool-2.6.2/libltdl 和 Android NDK 29.0.14206865。仓库根目录用 Python 3.14 运行 [build.py](../dependencies/runtime/android/pulseaudio/build.py)。将 build/pa-out/libpulse*.so 和 pulseaudio.tzst 分别同步到 app/src/main/jniLibs/arm64-v8a 和 app/src/main/assets/runtime。
+- 隔离用户 11 首轮应用进程在 setresgid 收到 SIGSYS。构建时让 caps.c 对普通应用检查真实、有效、保存的 UID 和 GID，各自一致时跳过重复设置。其他情况保留上游处理。
+- 小米平板覆盖后 KDE Konsole 读到服务端 17.0、协议 35。paplay 播放 1 秒测试音时 ASL 为 RUNNING，退出码 0。管道输入回读 96000 字节（48 kHz 单声道 s16le，峰值 −48.5 dB），卸载后 FIFO 消失。融合 Kate 和 KWin 同时运行，服务 PID 保持 16492。关闭输出后服务退出。未测试实体麦克风或人工听音，未清空环境重跑首次初始化。

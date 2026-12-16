@@ -28,7 +28,7 @@ asl-close-visible-toplevel.patch 接在 asl-wayland-startup-dialog.patch 后编�
 
 ## Linux 音频输出
 
-复用本地 DroidDeck 基线 c6169cba808d82f4d247b00bf01827506c1db54d 的 pulseaudio.tzst、ARM64 PulseAudio 13.0 及其依赖。运行时只解包 UNIX 原生协议和 classic AAudio 输出所需模块，Android 通过 linker64 启动 PulseAudio，Ubuntu 使用 PULSE_SERVER 指向应用私有目录下的 UNIX socket。AAudio 模块源码参考上游 tools/aaudio-sink，DroidDeck 原许可证保存在 docs/reference/native/LICENSE。复用构件在本次平板测试中引出了 16 KB ELF 对齐提示，原生 16 KB 设备上的兼容性尚未验证。
+Android 宿主通过 linker64 启动 PulseAudio 17.0，Ubuntu 客户端通过 PULSE_SERVER 连接私有 UNIX socket。协议模块、AAudio 输出和麦克风管道与服务端一起构建。详见 [构建和验收记录](../docs/dependencies-and-patches.md#android-pulseaudio-170)。
 
 当前正式合成器从带窗口关闭修复和停止支持的基线构建。在该基线依次恢复 asl-xdg-popup.patch、asl-floating-effects.patch、asl-x11-startup-dialog.patch 和 asl-wayland-startup-dialog.patch，然后应用 [窗口尺寸与浮层样式补丁](patches/native/asl-window-bounds-and-popup-constraints.patch)。合成器以外的停止资源清理改动也一并保留。
 
