@@ -1,0 +1,62 @@
+--- a/venc_server.cpp
++++ b/venc_server.cpp
+@@ -1084,7 +1084,43 @@
+ #include "encoder_input.h"
+ #include "borrowed_input.h"
+ 
++#include <sched.h>
+ class Session {
++    bool checked=false;
++    void testAffinity(const char *role) {
++        if (checked) return;
++        checked=true;
++        sockaddr_un addr{};
++        socklen_t len=sizeof addr;
++        if (getsockname(fd_,(sockaddr*)&addr,&len)) return;
++        std::string path(addr.sun_path);
++        auto slash=path.rfind("/cache/");
++        if(slash==std::string::npos) return;
++        path.resize(slash);
++        path+="/files/ubuntu/tmp/asl-affinity-1216";
++        int mode=0;
++        if(auto *f=fopen(path.c_str(),"r")) { if(fscanf(f,"%d",&mode)!=1) mode=0; fclose(f); }
++        cpu_set_t allowed,chosen,actual;
++        if(sched_getaffinity(0,sizeof allowed,&allowed)) return;
++        CPU_ZERO(&chosen);
++        int scores[CPU_SETSIZE]={},lo=INT_MAX,hi=0;
++        for(int cpu=0;cpu<CPU_SETSIZE;cpu++) if(CPU_ISSET(cpu,&allowed)){
++            char name[96];snprintf(name,sizeof name,"/sys/devices/system/cpu/cpu%d/cpu_capacity",cpu);
++            FILE *f=fopen(name,"r");
++            if(!f){LOG("affinity unavailable errno=%d",errno);return;}
++            int ok=fscanf(f,"%d",&scores[cpu]);fclose(f);
++            if(ok!=1||scores[cpu]<=0)return;
++            lo=std::min(lo,scores[cpu]);hi=std::max(hi,scores[cpu]);
++        }
++        for(int i=0;i<CPU_SETSIZE;i++) if(scores[i]>lo && (mode!=2 || scores[i]==hi))CPU_SET(i,&chosen);
++        if((mode==1||mode==2)&&hi>lo&&sched_setaffinity(0,sizeof chosen,&chosen))LOG("affinity failed %d",errno);
++        if(!sched_getaffinity(0,sizeof actual,&actual)) {
++            std::string list;
++            for(int i=0;i<CPU_SETSIZE;i++) if(CPU_ISSET(i,&actual))list+=std::to_string(i)+",";
++            LOG("ASL affinity role=%s tid=%d mode=%d range=%d-%d cpus=%s",role,gettid(),mode,lo,hi,list.c_str());
++        }
++    }
++
+ public:
+     Session(int fd, SurfaceFailures &surface_failed) : fd_(fd), decoder_(surface_failed) {}
+     ~Session() {
+@@ -1096,6 +1132,7 @@
+         uint32_t bytes=0;
+         bool key=false;
+         if (!borrowed_->finish(&bytes,&key)) return false;
++        testAffinity("encode");
+         pending_.pop_front();
+         reply(0,bytes,key);
+         return true;
+@@ -1225,6 +1262,7 @@
+                 send_event(event);
+                 ATrace_endSection();
+                 decoder_.release_output(deferred_release);
++                testAffinity("decode");
+             } else if (nfds == 0 && (type == VDEC_RAW_GET || type == VDEC_RAW_RELEASE) &&
+                        n == (ssize_t)sizeof(vdec_receive)) {
+                 vdec_receive request;

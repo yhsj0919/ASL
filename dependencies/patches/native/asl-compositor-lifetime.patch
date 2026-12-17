@@ -1,0 +1,427 @@
+diff --git a/app/src/main/cpp/waylandcomp/src/blend_pass.c b/app/src/main/cpp/waylandcomp/src/blend_pass.c
+--- a/app/src/main/cpp/waylandcomp/src/blend_pass.c
++++ b/app/src/main/cpp/waylandcomp/src/blend_pass.c
+@@ -132,7 +132,22 @@
+     g_vert = g_frag = VK_NULL_HANDLE; g_dpool = VK_NULL_HANDLE; g_pl = VK_NULL_HANDLE;
+     g_dsl = VK_NULL_HANDLE; g_sampler = VK_NULL_HANDLE;
+ }
+-
++
++void blendp_destroy(void) {
++    if (!g_dev) return;
++    for (int i = 0; i < NSRC; i++) src_release(i);
++    for (int i = 0; i < NDST; i++) dst_release(i);
++    for (int i = 0; i < NFMT; i++) {
++        if (g_out[i].pipe) g_vk.DestroyPipeline(g_dev, g_out[i].pipe, NULL);
++        if (g_out[i].rp) g_vk.DestroyRenderPass(g_dev, g_out[i].rp, NULL);
++    }
++    memset(g_out, 0, sizeof(g_out));
++    objects_destroy();
++    g_frame = 1;
++    g_ready = 0;
++    g_dev = VK_NULL_HANDLE;
++}
++
+ static int objects_ensure(void) {
+     if (g_ready) return g_ready == 1 ? 0 : -1;
+     g_ready = -1;
+diff --git a/app/src/main/cpp/waylandcomp/src/blend_pass.h b/app/src/main/cpp/waylandcomp/src/blend_pass.h
+--- a/app/src/main/cpp/waylandcomp/src/blend_pass.h
++++ b/app/src/main/cpp/waylandcomp/src/blend_pass.h
+@@ -3,7 +3,8 @@
+ #define VK_USE_PLATFORM_ANDROID_KHR
+ #include <vulkan/vulkan.h>
+
+-void blendp_bind_device(VkDevice dev);
++void blendp_bind_device(VkDevice dev);
++void blendp_destroy(void);
+ void blendp_forget_image(VkImage img);
+ void blendp_begin_frame(void);
+
+diff --git a/app/src/main/cpp/waylandcomp/src/compositor.c b/app/src/main/cpp/waylandcomp/src/compositor.c
+--- a/app/src/main/cpp/waylandcomp/src/compositor.c
++++ b/app/src/main/cpp/waylandcomp/src/compositor.c
+@@ -163,15 +163,5 @@
+     free(ci);
+ }
+
+-/* libwayland's own reasons for dropping a client (a failed read or flush, an invalid object, a
+- * malformed request) go through wl_log, which on Android writes to a closed stderr. */
+-static void wl_log_to_session(const char *fmt, va_list ap) {
+-    char line[512];
+-    vsnprintf(line, sizeof(line), fmt, ap);
+-    size_t n = strlen(line);
+-    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+-    droiddeck_log("program", "libwayland: %s", line);
+-}
+-
+ static void on_client_created(struct wl_listener *l, void *data) {
+     struct wl_client *client = data;
+@@ -836,7 +826,7 @@
+ static unsigned g_vsync_reads;
+ static int g_input_pipe[2] = {-1, -1};
+ struct input_msg { int type; int p1; int p2; int p3; int p4; uint32_t host_id; ANativeWindow *host_window; };
+-enum { INPUT_STOP = 23, INPUT_CLOSE_TOPLEVEL, INPUT_HOST_WINDOW };
++enum { INPUT_CLOSE_TOPLEVEL = 24, INPUT_HOST_WINDOW };
+
+ struct surface;
+ static void constraints_surface_gone(struct surface *s);
+@@ -5163,14 +5153,10 @@
+     (void)n;
+ }
+
+-bool droiddeck_wayland_request_stop(void) {
+-    if (g_input_pipe[1] < 0) return false;
+-    const struct input_msg message = { .type = INPUT_STOP };
+-    ssize_t size;
+-    do { size = write(g_input_pipe[1], &message, sizeof(message)); }
+-    while (size < 0 && errno == EINTR);
+-    return size == (ssize_t)sizeof(message);
+-}
++static int on_stop(int fd, uint32_t mask, void *data) {
++    wl_display_terminate(data);
++    return 0;
++}
+
+ static struct surface *find_host_root(uint32_t id) {
+     struct surface *s;
+@@ -5268,9 +5254,6 @@
+         case 21: if (!m.p1) stream_forget_all(); schedule_render(); break;
+         case 22: schedule_render(); break;
+         case INPUT_CLOSE_TOPLEVEL: close_toplevel_by_id((uint32_t)m.p1); break;
+-        case INPUT_STOP:
+-            wl_display_terminate(g_display);
+-            return 0;
+         default: deliver_pointer(&m); break;
+         }
+         g_input_root = NULL;
+@@ -5595,7 +5578,8 @@
+
+ static struct wl_listener g_client_created = { .notify = on_client_created };
+
+-int droiddeck_wayland_run(void) {
++int droiddeck_wayland_run(int stop_fd) {
++    int status = 1;
+     wl_list_init(&g_surfaces);
+     wl_list_init(&g_toplevels);
+     wl_list_init(&g_outputs);
+@@ -5612,7 +5596,7 @@
+     struct wl_display *display = wl_display_create();
+     if (!display) {
+         WLOGE("wl_display_create failed");
+-        return 1;
++        goto shutdown;
+     }
+
+     const char *rt = getenv("XDG_RUNTIME_DIR");
+@@ -5624,10 +5608,11 @@
+     if (wl_display_add_socket(display, "wayland-0") != 0) {
+         WLOGE("add_socket(wayland-0) failed in XDG_RUNTIME_DIR=%s (errno path/perms?)",
+               rt ? rt : "(null)");
+-        return 1;
++        wl_display_destroy(display);
++        goto shutdown;
+     }
+     droiddeck_log("display", "Wayland compositor listening on %s/wayland-0", rt ? rt : "?");
+-    wl_log_set_handler_server(wl_log_to_session);
++    /* libwayland's log handler is process-wide. A session library can unload. */
+     /* A client that falls behind reading (gamescope at a few fps) must not be dropped for a full
+      * event buffer: libwayland's default is 4 KB per direction. */
+     wl_display_set_default_max_buffer_size(display, 1u << 20);
+@@ -5678,13 +5663,31 @@
+         wl_event_source_timer_update(g_stats_timer, 10000);
+
+     g_output_announced_refresh_mhz = atomic_load(&g_output_refresh_mhz);
+-    wl_display_run(display);
++    struct wl_event_source *stop_source = wl_event_loop_add_fd(wl_display_get_event_loop(display),
++            stop_fd, WL_EVENT_READABLE, on_stop, display);
++    if (stop_source) {
++        wl_display_run(display);
++        status = 0;
++    } else {
++        WLOGE("could not register compositor stop event: %s", strerror(errno));
++    }
++
++    /* A stop can overtake input. Each queued host window owns a reference. */
++    struct input_msg pending;
++    while (g_input_pipe[0] >= 0) {
++        ssize_t n = read(g_input_pipe[0], &pending, sizeof(pending));
++        if (n < 0 && errno == EINTR) continue;
++        if (n != sizeof(pending)) break;
++        if (pending.type == INPUT_HOST_WINDOW && pending.host_window)
++            ANativeWindow_release(pending.host_window);
++    }
+
+     vk_present_set_window(NULL);
+     vkp_apply_window_request();
+     struct surface *host_surface;
+     wl_list_for_each(host_surface, &g_surfaces, link) retire_host(host_surface);
+-    collect_hosts();
++    sc_layer_finish();
++    collect_hosts();
+     pthread_mutex_lock(&g_hosts_lock);
+     clear_host_snapshot();
+     pthread_mutex_unlock(&g_hosts_lock);
+@@ -5692,7 +5695,7 @@
+     stream_forget_all();
+     struct wl_event_source *sources[] = {
+         g_render_idle, g_frame_timer, g_fallback_timer, g_stats_timer,
+-        g_release_source, g_test_input_source, input_source,
++        g_release_source, g_test_input_source, input_source, stop_source, g_output_configure_timer,
+     };
+     for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++)
+         if (sources[i]) wl_event_source_remove(sources[i]);
+@@ -5712,10 +5715,13 @@
+     g_release_timer_fd = -1;
+     if (g_test_input_fd >= 0) close(g_test_input_fd);
+     g_test_input_fd = -1;
+-    vkp_shutdown();
++shutdown:
++    vkp_shutdown();
+     pthread_mutex_lock(&g_log_lock);
+     if (g_log) fclose(g_log);
+     g_log = NULL;
+-    pthread_mutex_unlock(&g_log_lock);
+-    return 0;
++    for (int i = 0; i < g_prelog_n; i++) free(g_prelog[i]);
++    g_prelog_n = 0;
++    pthread_mutex_unlock(&g_log_lock);
++    return status;
+ }
+diff --git a/app/src/main/cpp/waylandcomp/src/sc_layer.c b/app/src/main/cpp/waylandcomp/src/sc_layer.c
+--- a/app/src/main/cpp/waylandcomp/src/sc_layer.c
++++ b/app/src/main/cpp/waylandcomp/src/sc_layer.c
+@@ -192,7 +192,9 @@
+ static void coverage_text(const struct layer *l, char *out, size_t n);
+ static int g_layers_ready;
+ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+-static int g_pending_cb;
++static pthread_cond_t g_callbacks_done = PTHREAD_COND_INITIALIZER;
++static int g_pending_cb;
++static bool g_finishing;
+ static unsigned g_stat_layer_frames;
+ static pthread_mutex_t g_timeline_lock = PTHREAD_MUTEX_INITIALIZER;
+ static int64_t g_timeline_present_ns, g_timeline_deadline_ns, g_timeline_period_ns;
+@@ -298,15 +300,17 @@
+         s->release_fd = fd;
+         s->busy = 0;
+     }
+-    ctx->layer->pending_callbacks--;
+-    if (g_pending_cb > 0) g_pending_cb--;
+     pthread_mutex_unlock(&g_lock);
+     if (ctx->prev_token) {
+         int fd = (stats && ctx->sc) ? api.prevReleaseFence(stats, ctx->sc) : -1;
+         ahb_swapchain_layer_released(ctx->prev_token, fd);
+     }
+     if (ctx->retire && ctx->sc) api.release(ctx->sc);
+-    free(ctx);
++    pthread_mutex_lock(&g_lock);
++    ctx->layer->pending_callbacks--;
++    free(ctx);
++    if (--g_pending_cb == 0) pthread_cond_signal(&g_callbacks_done);
++    pthread_mutex_unlock(&g_lock);
+ }
+
+ static int add_complete_on(ASurfaceTransaction *tx, struct layer *l, ASurfaceControl *sc,
+@@ -420,14 +424,20 @@
+ }
+
+ static void drain_and_free_pools(void) {
+-    int64_t deadline = now_ns() + 300000000LL;
+-    for (;;) {
+-        pthread_mutex_lock(&g_lock);
+-        int pending = g_pending_cb;
+-        pthread_mutex_unlock(&g_lock);
+-        if (!pending || now_ns() > deadline) break;
+-        usleep(2000);
+-    }
++    if (g_finishing) {
++        pthread_mutex_lock(&g_lock);
++        while (g_pending_cb) pthread_cond_wait(&g_callbacks_done, &g_lock);
++        pthread_mutex_unlock(&g_lock);
++    } else {
++        int64_t deadline = now_ns() + 300000000LL;
++        for (;;) {
++            pthread_mutex_lock(&g_lock);
++            int pending = g_pending_cb;
++            pthread_mutex_unlock(&g_lock);
++            if (!pending || now_ns() > deadline) break;
++            usleep(2000);
++        }
++    }
+     pthread_mutex_lock(&g_lock);
+     for (int i = 0; i < SC_LAYER_COUNT; i++) {
+         for (int j = 0; j < POOL_MAX; j++) {
+@@ -916,7 +926,9 @@
+         struct slot *slot = &layer->slots[i];
+         if (slot->release_fd < 0) continue;
+         struct pollfd fence = {.fd = slot->release_fd, .events = POLLIN};
+-        if (poll(&fence, 1, 0) <= 0) return false;
++        int ready;
++        do { ready = poll(&fence, 1, g_finishing ? -1 : 0); } while (ready < 0 && errno == EINTR);
++        if (ready <= 0) return false;
+     }
+     for (int i = 0; i < layer->pool_n; i++) {
+         struct slot *slot = &layer->slots[i];
+@@ -1273,7 +1285,14 @@
+         g_blank = NULL;
+     }
+ }
+-
++
++/* Unloading a session must wait for binder callbacks even if the main
++ * window is already detached and only independent hosts remain. */
++void sc_layer_finish(void) {
++    g_finishing = true;
++    sc_layer_window_gone();
++}
++
+ void sc_layer_aim_take(unsigned *next, unsigned *later, unsigned *even) {
+     *next = g_stat_aimed_next;
+     *later = g_stat_aimed_later;
+diff --git a/app/src/main/cpp/waylandcomp/src/sc_layer.h b/app/src/main/cpp/waylandcomp/src/sc_layer.h
+--- a/app/src/main/cpp/waylandcomp/src/sc_layer.h
++++ b/app/src/main/cpp/waylandcomp/src/sc_layer.h
+@@ -11,7 +11,8 @@
+ struct sc_window_output *sc_window_output_create(ANativeWindow *window);
+ int sc_window_output_present(struct sc_window_output *output, const struct vkp_draw *draws,
+                              int count, int width, int height);
+-void sc_window_output_retire(struct sc_window_output *output);
++void sc_window_output_retire(struct sc_window_output *output);
++void sc_layer_finish(void);
+ bool sc_window_output_collect(struct sc_window_output *output);
+
+ struct vkp_image;
+diff --git a/app/src/main/cpp/waylandcomp/src/vk_present.c b/app/src/main/cpp/waylandcomp/src/vk_present.c
+--- a/app/src/main/cpp/waylandcomp/src/vk_present.c
++++ b/app/src/main/cpp/waylandcomp/src/vk_present.c
+@@ -295,7 +295,8 @@
+ void vk_present_set_window(ANativeWindow *window) {
+     ANativeWindow *superseded = NULL;
+     pthread_mutex_lock(&g_req_lock);
+-    if (g_req_pending && g_req_window && g_req_window != window) superseded = g_req_window;
++    /* Even identical pointers carry separate ANativeWindow_fromSurface references. */
++    if (g_req_pending) superseded = g_req_window;
+     g_req_window = window;
+     g_req_pending = 1;
+     g_req_generation++;
+@@ -3067,7 +3068,8 @@
+             vkp_image_destroy(g_rb);
+             g_rb = NULL;
+         }
+-        vkp_effects_destroy();
++        blendp_destroy();
++        vkp_effects_destroy();
+         hdrc_destroy();
+         destroy_scene_image();
+         struct vkp_img_slot *slots[] = {&g_mixed, &g_hdrscene, &g_fgscene};
+diff --git a/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c b/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
+--- a/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
++++ b/app/src/main/cpp/waylandcomp/src/waylandcomp_jni.c
+@@ -6,7 +6,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+-#include <sys/resource.h>
++#include <sys/resource.h>
++#include <sys/eventfd.h>
+ #include <android/log.h>
+ #include <android/native_window_jni.h>
+ #include <android/hardware_buffer_jni.h>
+@@ -20,7 +21,7 @@
+ #include "gpu_clock_pin.h"
+ #include "clock_domain.h"
+
+-extern int droiddeck_wayland_run(void);
++extern int droiddeck_wayland_run(int stop_fd);
+ extern void droiddeck_wayland_set_scale_mode(int mode, int alignment);
+ extern void droiddeck_wayland_send_pointer(int action, int x, int y);
+ extern void droiddeck_wayland_send_touch(int action, int pointer_id, int x, int y);
+@@ -40,7 +41,6 @@
+ extern bool droiddeck_wayland_host_needs_controls(uint32_t id);
+ extern void droiddeck_wayland_host_window(uint32_t id, ANativeWindow *window, int width, int height);
+ extern void droiddeck_wayland_host_input(uint32_t id, int type, int a, int b, int c);
+-extern bool droiddeck_wayland_request_stop(void);
+ extern int  droiddeck_focus_takes_touch(void);
+ extern int  droiddeck_cursor_input_pos(int *x, int *y);
+ extern void droiddeck_wayland_send_scene_input(int type, int a, int b);
+@@ -71,7 +71,9 @@
+ #define TAG "DroidDeckWayland"
+
+ static JavaVM *g_jvm;
+-static volatile pid_t g_comp_tid;
++static volatile pid_t g_comp_tid;
++static pthread_t g_comp_thread;
++static int g_stop_fd = -1;
+ static jclass g_compositor_cls;
+ static jmethodID g_on_first_frame;
+ static jmethodID g_on_game_surface;
+@@ -263,7 +265,7 @@
+                    (int)tid, after, refused > 0 ? strerror(refused) : "?");
+     else
+         droiddeck_log("perf", "compositor thread %d \"wl-compositor\": nice %d -> %d", (int)tid, before, after);
+-    droiddeck_wayland_run();
++    droiddeck_wayland_run(g_stop_fd);
+     __android_log_print(ANDROID_LOG_INFO, TAG, "compositor thread exited");
+     if (t_attached) (*g_jvm)->DetachCurrentThread(g_jvm);
+     t_env = NULL; t_attached = 0;
+@@ -280,11 +282,18 @@
+ }
+
+ static void start_thread(void) {
+-    pthread_t t;
+-    if (pthread_create(&t, NULL, comp_thread, NULL) == 0)
+-        pthread_detach(t);
+-    else
+-        __android_log_print(ANDROID_LOG_ERROR, TAG, "pthread_create failed");
++    /* The stop event exists before startup and cannot be lost to a full input pipe. */
++    g_stop_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++    if (g_stop_fd < 0) {
++        __android_log_print(ANDROID_LOG_ERROR, TAG, "compositor eventfd: %s", strerror(errno));
++        return;
++    }
++    int error = pthread_create(&g_comp_thread, NULL, comp_thread, NULL);
++    if (error) {
++        __android_log_print(ANDROID_LOG_ERROR, TAG, "pthread_create: %s", strerror(error));
++        close(g_stop_fd);
++        g_stop_fd = -1;
++    }
+ }
+
+ JNIEXPORT jint JNICALL
+@@ -501,7 +510,34 @@
+         JNIEnv *env, jclass clazz) {
+     (void)env;
+     (void)clazz;
+-    return droiddeck_wayland_request_stop() ? JNI_TRUE : JNI_FALSE;
++    if (g_stop_fd < 0) return JNI_TRUE;
++    const uint64_t one = 1;
++    ssize_t n;
++    do { n = write(g_stop_fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
++    return n == sizeof(one) || (n < 0 && errno == EAGAIN) ? JNI_TRUE : JNI_FALSE;
++}
++
++/* Java serializes start/stop and calls this once off the UI thread. The class
++ * stays reachable until the compositor and all SurfaceControl callbacks finish. */
++JNIEXPORT void JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeFinish(
++        JNIEnv *env, jclass clazz) {
++    if (g_stop_fd >= 0) {
++        int error = pthread_join(g_comp_thread, NULL);
++        if (error) {
++            __android_log_print(ANDROID_LOG_ERROR, TAG, "compositor join: %s", strerror(error));
++            return;
++        }
++        close(g_stop_fd);
++        g_stop_fd = -1;
++    }
++    /* Startup can fail before the compositor takes ownership of the window. */
++    vk_present_set_window(NULL);
++    vk_present_set_driver(NULL, NULL, NULL);
++    if (g_compositor_cls) {
++        (*env)->DeleteGlobalRef(env, g_compositor_cls);
++        g_compositor_cls = NULL;
++    }
+ }
+
+ JNIEXPORT jboolean JNICALL

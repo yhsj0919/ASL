@@ -1,0 +1,56 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -960,6 +960,13 @@
+     for (int i = 0; i < n; i++) wl_list_insert(g_toplevels.prev, &kept[i]->toplevel_link);
+ }
+ 
++/* Published on the Wayland thread, including when no Android surface is drawing. */
++static atomic_bool g_has_mapped_toplevels;
++
++bool droiddeck_wayland_has_mapped_toplevels(void) {
++    return atomic_load_explicit(&g_has_mapped_toplevels, memory_order_relaxed);
++}
++
+ static void map_toplevel(struct surface *s) {
+     int w, h;
+     if (s->mapped) return;
+@@ -972,6 +979,7 @@
+                    s->placed ? "" : " (no desktop position yet)");
+     }
+     wl_list_insert(g_toplevels.prev, &s->toplevel_link);
++    atomic_store_explicit(&g_has_mapped_toplevels, true, memory_order_relaxed);
+     raise_kept_on_top();
+     if (!g_desktop) g_key_target = s;
+     apply_zorder();
+@@ -988,6 +996,7 @@
+     }
+     wl_list_remove(&s->toplevel_link);
+     wl_list_init(&s->toplevel_link);
++    atomic_store_explicit(&g_has_mapped_toplevels, !wl_list_empty(&g_toplevels), memory_order_relaxed);
+     if (g_ime_click == s) g_ime_click = NULL;
+     droiddeck_text_input_refocus();
+ }
+--- a/waylandcomp/src/waylandcomp_jni.c
++++ b/waylandcomp/src/waylandcomp_jni.c
+@@ -30,6 +30,7 @@
+ extern int droiddeck_hud_frame_times(float *out, int len, int64_t *total);
+ extern void droiddeck_wayland_send_key(int evdev, int state);
+ extern void droiddeck_wayland_close_focused_toplevel(void);
++extern bool droiddeck_wayland_has_mapped_toplevels(void);
+ extern bool droiddeck_wayland_close_toplevel(uint32_t id);
+ extern uint32_t *droiddeck_wayland_host_ids(size_t *count);
+ extern char *droiddeck_wayland_host_title(uint32_t id);
+@@ -429,6 +430,13 @@
+     return result;
+ }
+ 
++JNIEXPORT jboolean JNICALL
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHasMappedToplevels(JNIEnv *env, jclass clazz) {
++    (void)env;
++    (void)clazz;
++    return droiddeck_wayland_has_mapped_toplevels() ? JNI_TRUE : JNI_FALSE;
++}
++
+ JNIEXPORT jlongArray JNICALL
+ Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostIds(JNIEnv *env, jclass clazz) {
+     (void)clazz;

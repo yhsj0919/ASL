@@ -5044,3 +5044,11 @@ The same GPU process then alternated the YouTube homepage with a 3840x2160 30 fp
 - 用户 11 同一 KDE 会话交替三轮，原 ICD 均先报 CreateSwapchainKHR / VK_ERROR_INITIALIZATION_FAILED，再报 X_GLXCreateContext / BadLength。新 ICD 三轮均通过。未定位到单一上游提交。移除诊断输出后重新链接验证。
 - mpv 的 x11egl 和 wayland 各播放 120 帧 1080p60，均报告 MESA_PANVK 和 VA-API NV12，正常结束。Blender 3D 视口及 EEVEE 渲染通过。Chrome 和 Firefox 的 WebGL2 读回均为 RGBA 51/178/255/255，均收到 120 次视频回调。浏览器未逐进程确认 ICD，未测试长期设备丢失。
 - 覆盖安装后 /opt/asl-gpu/libvulkan_panvk_g2.so 的 SHA-256 与构建清单一致。desktop-client 默认 GLX 返回 Zink / MESA_PANVK，KDE 与融合模式 Kate 同时运行。首次安装和升级共用 installWindowComponents，未清空环境实测新装。
+
+## 2026-12-16 · G2 927435d · YouTube 4K60 切换
+
+小米平板正式用户，Chrome 独立测试配置，ANGLE 报告 Zink / MESA_PANVK，KWin 会话使用 MaliBridge。播放 [Japan in 8K](https://www.youtube.com/watch?v=G5RpJwCJDqc)，指定 2160p，首页标签页 → 正片 → 网页全屏 → 还原共 20 轮，约 5 分 15 秒。每轮全屏段采样约 10.6 秒，两端均为非广告、3840 宽、前台全屏。切换瞬间未计入掉帧分母。
+
+- Android 日志未见 VK_ERROR_DEVICE_LOST、0x88 或 vaBeginPicture 失败。KWin 18477 和 Chrome GPU 19252 进程保持。c2.xring.av1.decoder 硬解，NV12 会话退出 direct=0、transferred=19300、held=0，本次为转写路径。
+- 全部窗口 11911 帧掉 236（1.98%）。第 1、7 轮媒体时间仅前进 6.03、1.81 秒，结束 readyState=2，共掉 185 帧，无法单凭此判定网络或驱动。其余 18 轮 11473 帧掉 51（0.44%）。后半程另按秒取连续可见全屏区间，97.247 秒内 5834 帧掉 36，约 59.62 fps，浏览器统计不代表物理呈现。
+- 20 轮全屏段 CPU 均值（单核 100%）Chrome 进程组 61.0%、KWin 20.9%、ASL 图形进程 37.4%。按窗口起止均存在的 PID 统计。还原后 dumpsys meminfo Graphics 首轮/峰值/末轮 MiB，Chrome GPU 702/736/713，ASL 图形进程 628/665/628，关浏览器后 ASL 349。KWin 独立统计为 0，无法量化，共享内存不可直接相加。

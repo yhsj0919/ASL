@@ -1,0 +1,68 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -274,6 +274,7 @@
+     int below_parent;
+     int sub_desync;
+     int dialog_configure_width, dialog_configure_height;
++    int dialog_preferred_width, dialog_preferred_height;
+     int initial_geometry_retried;
+     int startup_dialog;
+     int centered;
+@@ -2123,8 +2124,8 @@
+     if (output_w > 0 && output_h > 0 &&
+         wl_resource_get_version(s->xdg_toplevel) >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION)
+         xdg_toplevel_send_configure_bounds(s->xdg_toplevel,
+-            dialog ? output_w * 4 / 5 : output_w,
+-            dialog ? output_h * 4 / 5 : output_h);
++            output_w,
++            output_h);
+     xdg_toplevel_send_configure(s->xdg_toplevel, width > 0 ? width : 0,
+                                 height > 0 ? height : 0, &states);
+     wl_array_release(&states);
+@@ -2725,20 +2726,40 @@
+     s->drawn = 1;
+ }
+ 
+-/* Transient dialogs keep their own size and sit over their owner. */
++static int dialog_target_size(int preferred, int available, int minimum, int maximum) {
++    int size = preferred < available ? preferred : available;
++    if (maximum > 0 && size > maximum) size = maximum;
++    return size < minimum ? minimum : size;
++}
++
++/* Let resizable transients reflow to the available viewport. Preserve a
++ * fixed-size transient and use presentation fit if its minimum cannot fit. */
+ static void place_dialogs(struct surface *s) {
+     int width, height;
+     surface_size(s, &width, &height);
++    if (s->host_output) {
++        if (s->host_width > 0 && width > s->host_width) width = s->host_width;
++        if (s->host_height > 0 && height > s->host_height) height = s->host_height;
++    }
+     struct surface *child;
+     wl_list_for_each(child, &s->children, child_link) {
+         if (child->role != ROLE_TOPLEVEL) continue;
+         int w, h;
+         surface_size(child, &w, &h);
+-        if (child->xdg_toplevel && child->xdg_surface && width > 0 && height > 0 &&
+-            (w > width * 9 / 10 || h > height * 9 / 10)) {
+-            int max_w = width * 4 / 5, max_h = height * 4 / 5;
+-            int target_w = scale_to_surface(w < max_w ? w : max_w, surface_scale(child));
+-            int target_h = scale_to_surface(h < max_h ? h : max_h, surface_scale(child));
++        const bool fixed = child->max_width > 0 && child->max_height > 0 &&
++            child->min_width == child->max_width && child->min_height == child->max_height;
++        if (!fixed && child->xdg_toplevel && child->xdg_surface &&
++            width > 0 && height > 0 && w > 0 && h > 0 &&
++            (w > width || h > height || child->dialog_configure_width > 0)) {
++            const int scale = surface_scale(child);
++            const int current_w = scale_to_surface(w, scale);
++            const int current_h = scale_to_surface(h, scale);
++            if (current_w > child->dialog_preferred_width) child->dialog_preferred_width = current_w;
++            if (current_h > child->dialog_preferred_height) child->dialog_preferred_height = current_h;
++            const int target_w = dialog_target_size(child->dialog_preferred_width,
++                scale_to_surface(width, scale), child->min_width, child->max_width);
++            const int target_h = dialog_target_size(child->dialog_preferred_height,
++                scale_to_surface(height, scale), child->min_height, child->max_height);
+             if (target_w != child->dialog_configure_width || target_h != child->dialog_configure_height) {
+                 child->dialog_configure_width = target_w;
+                 child->dialog_configure_height = target_h;

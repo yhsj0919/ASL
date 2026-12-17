@@ -1,0 +1,25 @@
+buffers: {
+size_kb: 16384
+ fill_policy: RING_BUFFER
+}
+duration_ms: 20000
+data_sources: {
+config: {
+name:"linux.ftrace" ftrace_config:{
+
+ftrace_events: "venc/venc_clk_config_rate"
+ftrace_events: "venc/venc_clk_get_rate"
+ftrace_events: "vdec/vdec_clk_get_rate"
+ftrace_events: "vdec/vdec_clk_config_rate"
+ftrace_events: "devfreq/devfreq_frequency"
+ftrace_events: "devfreq/devfreq_monitor"
+ftrace_events: "power/gpu_frequency"
+ftrace_events: "power/clock_set_rate"
+ftrace_events: "power/gpu_work_period"
+ftrace_events: "power/cpu_frequency_limits"
+ftrace_events: "power/cpu_frequency"
+ftrace_events: "mali/mali_gpu_active_cycle_counter"
+
+}
+}
+}

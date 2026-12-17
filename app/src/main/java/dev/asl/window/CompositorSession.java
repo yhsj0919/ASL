@@ -204,7 +204,20 @@ public final class CompositorSession implements AutoCloseable {
     }
 
     @Override public synchronized void close() {
-        call(method("nativeRequestStop"));
+        if (closed) return;
+        Method finish = method("nativeFinish");
+        if (!Boolean.TRUE.equals(call(method("nativeRequestStop")))) {
+            android.util.Log.e("ASL", "Could not signal compositor shutdown");
+        }
         closed = true;
+        // Join off the UI thread. The Method keeps this session's JNI library
+        // loaded until its final callback and native teardown have completed.
+        new Thread(() -> {
+            try {
+                finish.invoke(null);
+            } catch (ReflectiveOperationException e) {
+                android.util.Log.e("ASL", "Could not finish compositor shutdown", e);
+            }
+        }, "asl-wl-finish").start();
     }
 }

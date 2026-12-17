@@ -657,7 +657,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
             detachedDesktop = RetainedDesktop(renderer, checkNotNull(process), displayNumber, openSocketName, ibus.socketName, resolution)
         } else {
             process?.destroy()
-            if (compositorStarted) renderer.close()
+            if (::renderer.isInitialized) renderer.close()
         }
         super.onDestroy()
     }

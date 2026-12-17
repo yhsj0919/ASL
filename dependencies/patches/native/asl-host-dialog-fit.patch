@@ -1,0 +1,23 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -3233,9 +3233,17 @@
+         surface_size(s, &content_w, &content_h);
+         double fit = 1.0;
+         int x = 0, y = 0;
+-        /* Fit the complete portrait surface tree even in a portrait host:
+-         * the original buffer may be taller than a freeform Android window. */
+-        if (!s->fullscreen && content_w > 0 && content_h > content_w) {
++        /* A transient can retain a larger minimum size than the host even
++         * after configure. Fit the tree using the same transform as input. */
++        for (int i = 0; i < host_draws.n; i++) {
++            const struct vkp_draw *d = &host_draws.d[i];
++            if (!(d->blend & VKP_BLEND_DIALOG)) continue;
++            if (d->dx + d->dw > content_w) content_w = d->dx + d->dw;
++            if (d->dy + d->dh > content_h) content_h = d->dy + d->dh;
++        }
++        const bool overflow = content_w > s->host_width || content_h > s->host_height;
++        if (content_w > 0 && content_h > 0 &&
++            (overflow || (!s->fullscreen && content_h > content_w))) {
+             fit = fmin(1.0, fmin((double)s->host_width / content_w,
+                                  (double)s->host_height / content_h));
+             x = (s->host_width - (int)lround(content_w * fit)) / 2;

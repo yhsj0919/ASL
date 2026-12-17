@@ -1,0 +1,51 @@
+--- a/va_encode.h
++++ b/va_encode.h
+@@ -166,4 +166,48 @@
+         .pts_us=c->sequence*1000000LL*cfg->fps_num/cfg->fps_den},
+         .stride=a->stride,.uv_offset=a->uv_offset};
++    // Isolated test only. Time the first read-only mapping of each input.
++    // No payload access, so there is no CPU read or cache maintenance here.
++    if (s->raw_fd>=0) {
++        struct stat st;
++        if (!fstat(a->fd,&st)) {
++            static ino_t seen[128];
++            static size_t count;
++            size_t n=0;
++            while(n<count && seen[n]!=st.st_ino) n++;
++            if (n==count && count<128) {
++                seen[count++]=st.st_ino;
++                // Compare equal single-page maps with different scatterlist offsets.
++                const long page=sysconf(_SC_PAGESIZE);
++                if (page>0 && a->size>=(size_t)page) {
++                    for (int j=0;j<15;j++) {
++                        for (int k=0;k<2;k++) {
++                            int tail=(k+j)%2;
++                            off_t offset=tail ? ((a->size/page)-1)*page : 0;
++                            struct timespec x,y;
++                            clock_gettime(CLOCK_THREAD_CPUTIME_ID,&x);
++                            void *ptr=mmap(NULL,page,PROT_READ,MAP_SHARED,a->fd,offset);
++                            clock_gettime(CLOCK_THREAD_CPUTIME_ID,&y);
++                            if (ptr==MAP_FAILED) break;
++                            munmap(ptr,page);
++                            fprintf(stderr,"qa-page ino=%llu tail=%d ns=%lld\n",
++                                (unsigned long long)st.st_ino,tail,
++                                (long long)(y.tv_sec-x.tv_sec)*1000000000+y.tv_nsec-x.tv_nsec);
++                        }
++                    }
++                }
++                for (int j=0;j<9;j++) {
++                    struct timespec x,y;
++                    clock_gettime(CLOCK_MONOTONIC,&x);
++                    void *ptr=mmap(NULL,a->size,PROT_READ,MAP_SHARED,a->fd,0);
++                    clock_gettime(CLOCK_MONOTONIC,&y);
++                    if (ptr==MAP_FAILED) break;
++                    munmap(ptr,a->size);
++                    fprintf(stderr,"qa-map ino=%llu ns=%lld\n",(unsigned long long)st.st_ino,
++                         (long long)(y.tv_sec-x.tv_sec)*1000000000+y.tv_nsec-x.tv_nsec);
++                }
++            }
++            fprintf(stderr,"qa-in pts=%lld ino=%llu\n",(long long)f.frame.pts_us,(unsigned long long)st.st_ino);
++        }
++    }
+     struct venc_done done;
+     trace_surface(ctx->pDriverData,"encode-send",c->target);

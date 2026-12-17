@@ -1,0 +1,41 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -4392,6 +4392,9 @@
+ }
+ 
+ 
++static int is_xdg_popup(const struct surface *s) {
++    return s && s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "xdg_popup");
++}
+ static void pointer_input(double x, double y, int relative, uint32_t button, int pressed) {
+     const double previous_x = g_ptr_x, previous_y = g_ptr_y;
+     const int position_known = g_ptr_known;
+@@ -4439,7 +4442,10 @@
+             target = g_desktop;
+         } else {
+             target = g_grab ? g_grab : toplevel_at(x, y);
+-            if (button && pressed) { g_grab = target; g_key_target = target; }
++            if (button && pressed) {
++                g_grab = target;
++                if (!is_xdg_popup(target)) g_key_target = target;
++            }
+             if (button && !pressed) g_grab = NULL;
+         }
+     }
+@@ -4468,12 +4474,13 @@
+     }
+     if (button && pressed && !(k && k->is_lock)) {
+         struct surface *clicked = toplevel_at(g_ptr_x, g_ptr_y);
+-        if (clicked) {
++        // A popup receives pointer events without taking focus from the owner's keyboard.
++        if (clicked && !is_xdg_popup(clicked)) {
+             g_ime_click = clicked;
+             if (keyboard_for(wl_resource_get_client(clicked->resource)))
+                 keyboard_focus(clicked->resource);
+-        }
+-        droiddeck_text_input_refocus();
++            droiddeck_text_input_refocus();
++        }
+     }
+     wl_display_flush_clients(g_display);
+ }

@@ -10,10 +10,23 @@ ibus=
 desktop_bus=
 relauncher=
 tray=
-cleanup() {
-    for pid in "$child" "$relauncher"; do
-        [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+desktop_group=
+stop_desktop() {
+    local attempt
+    for ((attempt=0; attempt<40; attempt++)); do
+        kill -0 -- "-$desktop_group" 2>/dev/null || return 0
+        sleep .05
     done
+    kill -KILL -- "-$desktop_group" 2>/dev/null || true
+}
+cleanup() {
+    trap '' TERM INT
+    [ -z "$relauncher" ] || kill "$relauncher" 2>/dev/null || true
+    if [ -n "$desktop_group" ] && kill -TERM -- "-$desktop_group" 2>/dev/null; then
+        stop_desktop
+    elif [ -n "$child" ]; then
+        kill "$child" 2>/dev/null || true
+    fi
     if [ -n "$ibus" ]; then
         if [ -s "$state/ibus-pid" ]; then
             kill "$(cat "$state/ibus-pid")" 2>/dev/null || true
@@ -293,8 +306,24 @@ exec 3<&0
 ) <&3 9>&- &
 relauncher=$!
 exec 3<&-
-LD_PRELOAD="$application_preload" "$@" 9>&- &
-child=$!
+if [ -n "${ASL_DESKTOP_SIZE:-}" ]; then
+    # The app's windows normally share Android's process group. Give only the
+    # desktop job its own group and defer exit until we have recorded its PID.
+    pending_exit=
+    trap 'pending_exit=143' TERM
+    trap 'pending_exit=130' INT
+    set -m
+    LD_PRELOAD="$application_preload" "$@" </dev/null 9>&- &
+    child=$!
+    desktop_group=$child
+    set +m
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    if [ -n "$pending_exit" ]; then exit "$pending_exit"; fi
+else
+    LD_PRELOAD="$application_preload" "$@" 9>&- &
+    child=$!
+fi
 status=0
 wait "$child" || status=$?
 child=

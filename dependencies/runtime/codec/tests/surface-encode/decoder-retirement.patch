@@ -1,0 +1,342 @@
+--- a/dependencies/runtime/codec/venc_server.cpp
++++ b/dependencies/runtime/codec/venc_server.cpp
+@@ -83,7 +83,7 @@
+ // A duplicated DMA-BUF fd is the capability. The registry never owns the AImage.
+ // Remove visibility before waiting for all readers, then let the decoder recycle it.
+ struct ImageLease {
+-    AImage *image;
++    void *image;
+     AHardwareBuffer *buffer;
+     LinearYuvLayout layout;
+     uint32_t width, height;
+@@ -95,7 +95,7 @@
+ static std::mutex lease_lock;
+ static std::map<BufferIdentity,std::shared_ptr<ImageLease>> leases;
+ 
+-static void publish_image(int fd,AImage *image,AHardwareBuffer *buffer,LinearYuvLayout layout,
++static void publish_image(int fd,void *image,AHardwareBuffer *buffer,LinearYuvLayout layout,
+                           uint32_t w,uint32_t h,bool ten,std::atomic_bool &borrowed) {
+     struct stat st{};
+     if (fstat(fd,&st) || !st.st_ino) return;
+@@ -104,7 +104,7 @@
+     leases.emplace(BufferIdentity{st.st_dev,st.st_ino},item);
+ }
+ 
+-static void withdraw_image(AImage *image) {
++static void withdraw_image(void *image) {
+     std::shared_ptr<ImageLease> item;
+     {
+         std::lock_guard<std::mutex> guard(lease_lock);
+@@ -352,7 +352,9 @@
+     if (name && release_name) release_name(codec, name);
+ }
+ 
++#include "pool110.h"
+ class Decoder {
++    PoolReader pool;
+ public:
+     explicit Decoder(SurfaceFailures &surface_failed) : surface_failed_(surface_failed) {}
+     ~Decoder() { release(); }
+@@ -366,6 +368,7 @@
+             AMediaCodec_delete(codec_);
+             codec_ = nullptr;
+         }
++        if(pool.reader) for(uint32_t i=0;i<VDEC_MAX_SURFACES;i++) release_capture(i);
+         release_surface();
+         if (bitstream_) munmap((void *)bitstream_, bitstream_size_);
+         bitstream_ = nullptr;
+@@ -400,6 +403,16 @@
+             // to four UHD frames and retry the smaller reader on constrained devices.
+             auto open_reader = [&](unsigned capacity) {
+                 nv12_capacity_ = capacity;
++                if (uint64_t(c.width)*c.height>=3840u*2160u) {
++                    if(pool.open(c.width,c.height,capacity+1)) {
++                        surface_=pool.window;
++                        codec_=create(c,true);
++                        if(!codec_) codec_=create(c,false);
++                        if(codec_) return;
++                    }
++                    pool.reset();
++                    surface_=nullptr;
++                }
+                 if (AImageReader_newWithUsage(c.width, c.height, AIMAGE_FORMAT_PRIVATE,
+                         AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, capacity + 1, &reader_) == AMEDIA_OK &&
+                     AImageReader_getWindow(reader_, &surface_) == AMEDIA_OK && surface_) {
+@@ -473,7 +486,9 @@
+     void release_raw(uint32_t index) {
+         if (index>=VDEC_MAX_SURFACES || !captures_[index].image) return;
+         withdraw_image(captures_[index].image);
+-        AImage_delete(captures_[index].image);
++        if(pool.reader) pool.put(static_cast<jobject>(captures_[index].image),
++                borrowed_.load()?captures_[index].raw_fd:-1);
++        else AImage_delete(static_cast<AImage*>(captures_[index].image));
+         captures_[index].image=nullptr;
+         captures_[index].raw_fd=-1;
+         --held_images_;
+@@ -776,7 +791,7 @@
+         int fd = -1;
+         uint8_t *data = nullptr;
+         size_t size = 0;
+-        AImage *image = nullptr;
++        void *image = nullptr;
+         int raw_fd = -1;
+         LinearYuvLayout layout{};
+         int64_t fenced_token = 0;
+@@ -900,6 +915,7 @@
+             transferred_frames_ = 0;
+         }
+         gpu_.reset();
++        pool.reset();
+         if (reader_) AImageReader_delete(reader_);
+         reader_ = nullptr;
+         surface_ = nullptr;
+@@ -929,21 +945,23 @@
+         if (AMediaCodec_releaseOutputBuffer(codec_, (size_t)index, true) != AMEDIA_OK)
+             return false;
+         AImage *image = nullptr;
+-        for (int attempt = 0; attempt < 100; ++attempt) {
++        AHardwareBuffer *buffer = nullptr;
++        jobject frame=pool.reader?pool.get(info.presentationTimeUs,&buffer):nullptr;
++        if (!pool.reader) for (int attempt = 0; attempt < 100; ++attempt) {
+             const auto status = AImageReader_acquireNextImage(reader_, &image);
+             if (status == AMEDIA_OK) break;
+             if (status != AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return false;
+             usleep(200);
+         }
+-        if (!image) return false;
+-        AHardwareBuffer *buffer = nullptr;
++        if (!image && !frame) return false;
+         AImageCropRect crop{};
+         int64_t timestamp = 0;
+-        const bool valid = AImage_getHardwareBuffer(image, &buffer) == AMEDIA_OK &&
++        if(frame) { crop.right=config_.width; crop.bottom=config_.height; }
++        const bool valid = (frame ? buffer!=nullptr : (AImage_getHardwareBuffer(image, &buffer) == AMEDIA_OK &&
+             AImage_getTimestamp(image, &timestamp) == AMEDIA_OK &&
+             timestamp / 1000 == info.presentationTimeUs &&
+             AImage_getCropRect(image, &crop) == AMEDIA_OK && !crop.left && !crop.top &&
+-            crop.right > 0 && crop.bottom > 0 &&
++            crop.right > 0 && crop.bottom > 0)) &&
+             capture.size >= (size_t)config_.stride * config_.rows * 3 / 2;
+         // Keep decoder output buffers available when the VA client retains reference surfaces.
+         // Frames above this budget use the existing copy path and immediately return the AImage.
+@@ -960,10 +978,10 @@
+             const int fd=linear_yuv_dmabuf(buffer,crop.right,crop.bottom,p010,layout,planes_);
+             if (fd>=0 && gpu_ && gpu_->can_sample_linear_yuv(
+                     crop.right,crop.bottom,layout.stride,layout.uv_offset,layout.size)) {
+-                capture.image=image;
++                capture.image=frame?(void*)frame:(void*)image;
+                 capture.raw_fd=fd;
+                 capture.layout=layout;
+-                publish_image(fd,image,buffer,layout,crop.right,crop.bottom,p010,borrowed_);
++                publish_image(fd,capture.image,buffer,layout,crop.right,crop.bottom,p010,borrowed_);
+                 ++held_images_;
+                 ++direct_frames_;
+                 if (!raw_started_) {
+@@ -975,7 +993,7 @@
+             }
+         }
+         const bool copied=valid && write_surface(buffer,crop.right,crop.bottom,capture);
+-        AImage_delete(image);
++        if(frame) pool.put(frame,-1); else AImage_delete(image);
+         if (copied) {
+             ++transferred_frames_;
+             if (keep_backing) ++transfer_reason_.keep;
+@@ -1667,6 +1685,10 @@
+     static std::once_flag init_encoder;
+     std::call_once(init_encoder,[env] {
+         if (env->GetJavaVM(&encoder_vm)!=JNI_OK) return;
++        pool_vm=encoder_vm;
++        auto pool=env->FindClass("dev/asl/codec/PoolReader");
++        if(pool) pool_class=(jclass)env->NewGlobalRef(pool);
++        if(env->ExceptionCheck()) env->ExceptionClear();
+         auto cls=env->FindClass("dev/asl/codec/EncoderSurface");
+         if (cls) encoder_class=(jclass)env->NewGlobalRef(cls);
+         if (env->ExceptionCheck()) env->ExceptionClear();
+--- /dev/null
++++ b/dependencies/runtime/codec/pool110.h
+@@ -0,0 +1,106 @@
++static JavaVM *pool_vm;
++static jclass pool_class;
++struct PoolReader {
++    JNIEnv *env=nullptr;
++    bool attached=false;
++    jobject reader=nullptr;
++    ANativeWindow *window=nullptr;
++    jmethodID acquire, release, close;
++    jfieldID buffer;
++    unsigned moved=0, next=0, count=0;
++    std::map<uint64_t,bool> costs;
++
++    bool error() {
++        if (!env->ExceptionCheck()) return false;
++        env->ExceptionDescribe();
++        env->ExceptionClear();
++        return true;
++    }
++
++    bool open(int w,int h,int slots) {
++        if (!pool_class || !pool_vm) return false;
++        if (pool_vm->GetEnv((void**)&env,JNI_VERSION_1_6)!=JNI_OK) {
++            if(pool_vm->AttachCurrentThread(&env,nullptr)!=JNI_OK) return false;
++            attached=true;
++        }
++        auto init=env->GetMethodID(pool_class,"<init>","(III)V");
++        auto surface=env->GetMethodID(pool_class,"surface","()Landroid/view/Surface;");
++        acquire=env->GetMethodID(pool_class,"acquire","(J)Ldev/asl/codec/PoolReader$Frame;");
++        release=env->GetMethodID(pool_class,"release","(Ldev/asl/codec/PoolReader$Frame;Z)V");
++        close=env->GetMethodID(pool_class,"close","()V");
++        if(error()) return false;
++        reader=env->NewObject(pool_class,init,w,h,slots);
++        if(error() || !reader) return false;
++        auto s=env->CallObjectMethod(reader,surface);
++        if(error() || !s) return false;
++        window=ANativeWindow_fromSurface(env,s);
++        env->DeleteLocalRef(s);
++        buffer=nullptr;
++        return window!=nullptr;
++    }
++
++    jobject get(int64_t pts,AHardwareBuffer **out) {
++        for(int i=0;i<100;i++) {
++            auto f=env->CallObjectMethod(reader,acquire,(jlong)pts);
++            if(error()) return nullptr;
++            if(!f) {usleep(200);continue;}
++            if(!buffer) {
++                auto cls=env->GetObjectClass(f);
++                buffer=env->GetFieldID(cls,"buffer","Landroid/hardware/HardwareBuffer;");
++                env->DeleteLocalRef(cls);
++            }
++            auto b=env->GetObjectField(f,buffer);
++            if(b) {
++                *out=AHardwareBuffer_fromHardwareBuffer(env,b);
++                env->DeleteLocalRef(b);
++            }
++            return f;
++        }
++        return nullptr;
++    }
++
++    static bool expensive(int fd) {
++        struct stat st;
++        long size=sysconf(_SC_PAGESIZE);
++        if(size<1 || fstat(fd,&st) || st.st_size<size) return false;
++        int64_t samples[2][7];
++        for(int i=0;i<7;i++) for(int j=0;j<2;j++) {
++            struct timespec a,b;
++            clock_gettime(CLOCK_THREAD_CPUTIME_ID,&a);
++            auto p=mmap(nullptr,size,PROT_READ,MAP_SHARED,fd,j*(st.st_size/size-1)*size);
++            clock_gettime(CLOCK_THREAD_CPUTIME_ID,&b);
++            if(p==MAP_FAILED || munmap(p,size)) return false;
++            samples[j][i]=(b.tv_sec-a.tv_sec)*1000000000LL+b.tv_nsec-a.tv_nsec;
++        }
++        for(auto &s:samples) std::sort(s,s+7);
++        return samples[0][3]>0 && samples[1][3]>=2*samples[0][3];
++    }
++
++    void put(jobject frame,int fd) {
++        bool retire=false;
++        if(fd>=0 && moved<96 && ++count>=next) {
++            struct stat st;
++            if(!fstat(fd,&st)) {
++                auto entry=costs.emplace(st.st_ino,false);
++                if(entry.second) entry.first->second=expensive(fd);
++                if(entry.first->second) {
++                    retire=true;
++                    next=count+(++moved<8?1:24);
++                }
++            }
++        }
++        env->CallVoidMethod(reader,release,frame,(jboolean)retire);
++        error();
++        env->DeleteLocalRef(frame);
++    }
++    void reset() {
++        if(window) ANativeWindow_release(window);
++        if(reader) {
++            env->CallVoidMethod(reader,close);
++            error();
++            env->DeleteLocalRef(reader);
++        }
++        if(attached) pool_vm->DetachCurrentThread();
++        *this=PoolReader{};
++    }
++};
+--- /dev/null
++++ b/app/src/main/java/dev/asl/codec/PoolReader.java
+@@ -0,0 +1,76 @@
++package dev.asl.codec;
++
++import android.graphics.ImageFormat;
++import android.graphics.Rect;
++import android.hardware.HardwareBuffer;
++import android.media.*;
++import android.view.Surface;
++import java.time.Duration;
++
++public final class PoolReader implements AutoCloseable {
++    private final ImageReader reader;
++    private ImageReader discard;
++    private ImageWriter writer;
++    private boolean disabled;
++    private int moved, acquired, returned;
++
++    public PoolReader(int w,int h,int capacity) {
++        reader=ImageReader.newInstance(w,h,ImageFormat.PRIVATE,capacity,HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
++    }
++
++    public Surface surface() { return reader.getSurface(); }
++
++    public static final class Frame implements AutoCloseable {
++        final Image image;
++        final HardwareBuffer buffer;
++        Frame(Image im) { image=im; buffer=im.getHardwareBuffer(); }
++        public void close() {
++            if(buffer!=null) buffer.close();
++            image.close();
++        }
++    }
++
++    public Frame acquire(long pts) throws Exception {
++        Image im=reader.acquireNextImage();
++        if(im==null) return null;
++        boolean ok=false;
++        try (var fence=im.getFence()) {
++            if(fence.isValid()&&!fence.await(Duration.ofSeconds(2))) throw new IllegalStateException("acquire fence");
++            Rect crop=im.getCropRect();
++            if(im.getTimestamp()/1000!=pts || crop.left!=0 || crop.top!=0 ||
++                crop.right!=reader.getWidth() || crop.bottom!=reader.getHeight())
++                throw new IllegalStateException("unexpected decode geometry or timestamp");
++            Frame frame=new Frame(im);
++            ok=true;
++            acquired++;
++            return frame;
++        } finally { if(!ok) im.close(); }
++    }
++
++    public void release(Frame f,boolean retire) {
++        try {
++            if(!retire || disabled) return;
++            if(writer==null) {
++                discard=ImageReader.newInstance(reader.getWidth(),reader.getHeight(),ImageFormat.PRIVATE,2,
++                        HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
++                writer=ImageWriter.newInstance(discard.getSurface(),2);
++            }
++            long id=f.buffer.getId();
++            writer.queueInputImage(f.image);
++            try(Image out=discard.acquireNextImage();HardwareBuffer h=out.getHardwareBuffer()) {
++                if(h.getId()!=id) throw new IllegalStateException("buffer identity");
++                moved++;
++            }
++        } catch(RuntimeException e) {
++            disabled=true;
++            android.util.Log.w("ASLPool","retirement disabled",e);
++        } finally { f.close(); returned++; }
++    }
++
++    public void close() {
++        if(writer!=null) writer.close();
++        if(discard!=null) discard.close();
++        reader.close();
++        android.util.Log.i("ASLPool","acquired="+acquired+" returned="+returned+" moved="+moved);
++    }
++}

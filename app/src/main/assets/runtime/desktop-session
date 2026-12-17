@@ -6,7 +6,9 @@ if [ ! -x /usr/bin/kwin_wayland ] || [ ! -x /usr/bin/startplasma-wayland ]; then
     printf '%s\n' 'KDE Plasma is missing. Install the desktop components in ASL.' >&2
     exit 127
 fi
-    (
+
+# Keep this PID across exec so the session launcher can wait for Plasma.
+start_desktop() {
     unset WAYLAND_SOCKET DISPLAY XAUTHORITY GDK_BACKEND QT_QPA_PLATFORM
     unset ASL_XWAYLAND_ROOTLESS_XDG ASL_XWAYLAND_KEEP_HOST_SIZE ASL_XWAYLAND_LINEAR_DRI3 ASL_XWAYLAND_CHILD_FLIP
     export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma- KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
@@ -169,4 +171,5 @@ PY
         ) &
         exec /usr/bin/startplasma-wayland
     '
-    )
+}
+start_desktop

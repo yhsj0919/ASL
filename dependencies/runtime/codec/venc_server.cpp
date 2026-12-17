@@ -29,6 +29,8 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -76,6 +78,66 @@ struct SurfaceFailures { std::atomic_bool codec[VDEC_H264_HIGH10 + 1]{}; };
 
 struct LinearYuvLayout {
     uint32_t stride, uv_offset, size;
+};
+
+// A duplicated DMA-BUF fd is the capability. The registry never owns the AImage.
+// Remove visibility before waiting for all readers, then let the decoder recycle it.
+struct ImageLease {
+    void *image;
+    AHardwareBuffer *buffer;
+    LinearYuvLayout layout;
+    uint32_t width, height;
+    bool ten;
+    std::shared_mutex access;
+    std::atomic_bool &borrowed;
+    bool used_by_encoder=false;
+};
+using BufferIdentity = std::pair<dev_t,ino_t>;
+static std::mutex lease_lock;
+static std::map<BufferIdentity,std::shared_ptr<ImageLease>> leases;
+
+static void publish_image(int fd,void *image,AHardwareBuffer *buffer,LinearYuvLayout layout,
+                          uint32_t w,uint32_t h,bool ten,std::atomic_bool &borrowed) {
+    struct stat st{};
+    if (fstat(fd,&st) || !st.st_ino) return;
+    auto item=std::shared_ptr<ImageLease>(new ImageLease{image,buffer,layout,w,h,ten,{},borrowed});
+    std::lock_guard<std::mutex> guard(lease_lock);
+    leases.emplace(BufferIdentity{st.st_dev,st.st_ino},item);
+}
+
+static bool withdraw_image(void *image) {
+    std::shared_ptr<ImageLease> item;
+    {
+        std::lock_guard<std::mutex> guard(lease_lock);
+        for (auto it=leases.begin(); it!=leases.end(); ++it) {
+            if (it->second->image!=image) continue;
+            item=it->second;
+            leases.erase(it);
+            break;
+        }
+    }
+    if (item) { std::unique_lock<std::shared_mutex> idle(item->access); }
+    return item && item->used_by_encoder;
+}
+
+struct ImageRead {
+    int scratch = -1;
+    std::shared_ptr<ImageLease> item;
+    std::shared_lock<std::shared_mutex> lock;
+    ImageRead(const struct stat &st,const venc_dmabuf &in,const venc_config &c,bool ten) {
+        std::lock_guard<std::mutex> guard(lease_lock);
+        auto it=leases.find({st.st_dev,st.st_ino});
+        if (it==leases.end()) return;
+        auto &a=*it->second;
+        if (a.width!=c.width || a.height!=c.height || a.ten!=ten ||
+            a.layout.stride!=in.stride || a.layout.uv_offset!=in.uv_offset ||
+            a.layout.size!=in.frame.bytes) return;
+        item=it->second;
+        lock=std::shared_lock<std::shared_mutex>(a.access);
+        // withdraw_image waits for readers before the decoder can be destroyed.
+        a.used_by_encoder=true; // Serialized by lease_lock, including withdrawal.
+        a.borrowed.store(true, std::memory_order_relaxed);
+    }
 };
 
 static AIMapper *load_graphics_mapper() {
@@ -258,6 +320,7 @@ static int linear_yuv_dmabuf(AHardwareBuffer *buffer, unsigned width, unsigned h
 
 // Leave one ImageReader slot available for a frame that needs transfer.
 constexpr unsigned kNv12DirectLeaseLimit = 8;
+constexpr unsigned kTranscodeLeaseLimit = kNv12DirectLeaseLimit + VENC_PIPE_DEPTH;
 constexpr unsigned kP010DirectLeaseLimit = 3;
 
 static const char *decoder_mime(uint32_t codec) {
@@ -292,7 +355,9 @@ static void log_codec_name(AMediaCodec *codec, const char *operation, const char
     if (name && release_name) release_name(codec, name);
 }
 
+#include "decode_output_pool.h"
 class Decoder {
+    PoolReader pool;
 public:
     explicit Decoder(SurfaceFailures &surface_failed) : surface_failed_(surface_failed) {}
     ~Decoder() { release(); }
@@ -306,10 +371,10 @@ public:
             AMediaCodec_delete(codec_);
             codec_ = nullptr;
         }
+        for (uint32_t i=0; i<VDEC_MAX_SURFACES; ++i) release_capture(i);
         release_surface();
         if (bitstream_) munmap((void *)bitstream_, bitstream_size_);
         bitstream_ = nullptr;
-        for (uint32_t i=0; i<VDEC_MAX_SURFACES; ++i) release_capture(i);
     }
 
     bool configure(const vdec_config &c, int fd) {
@@ -335,12 +400,38 @@ public:
             c.width % 4 == 0 && c.height % 2 == 0 && c.stride % 4 == 0 &&
             c.rows % 2 == 0) {
             gpu_ = std::make_unique<GpuYuvTransfer>();
-            if (gpu_->available() &&
-                AImageReader_newWithUsage(c.width, c.height, AIMAGE_FORMAT_PRIVATE,
-                    AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, kNv12DirectLeaseLimit + 1, &reader_) == AMEDIA_OK &&
-                AImageReader_getWindow(reader_, &surface_) == AMEDIA_OK && surface_) {
-                codec_ = create(c, true);
-                if (!codec_) codec_ = create(c, false);
+            borrowed_.store(false, std::memory_order_relaxed);
+            // Reserve one acquisition for the copy path. Bound extra NV12 storage
+            // to four UHD frames and retry the smaller reader on constrained devices.
+            auto open_reader = [&](unsigned capacity) {
+                nv12_capacity_ = capacity;
+                if (uint64_t(c.width)*c.height==3840u*2160u) {
+                    if(pool.open(c.width,c.height,capacity+1)) {
+                        surface_=pool.window;
+                        codec_=create(c,true);
+                        if(!codec_) codec_=create(c,false);
+                        if(codec_) return;
+                    }
+                    pool.reset();
+                    surface_=nullptr;
+                }
+                if (AImageReader_newWithUsage(c.width, c.height, AIMAGE_FORMAT_PRIVATE,
+                        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, capacity + 1, &reader_) == AMEDIA_OK &&
+                    AImageReader_getWindow(reader_, &surface_) == AMEDIA_OK && surface_) {
+                    codec_ = create(c, true);
+                    if (!codec_) codec_ = create(c, false);
+                }
+            };
+            if (gpu_->available()) {
+                if (uint64_t(c.stride) * c.rows <= 3840u * 2160u) {
+                    open_reader(kTranscodeLeaseLimit);
+                    if (!codec_ && reader_) {
+                        AImageReader_delete(reader_);
+                        reader_ = nullptr;
+                        surface_ = nullptr;
+                    }
+                }
+                if (!codec_) open_reader(kNv12DirectLeaseLimit);
             }
             if (!codec_) release_surface();
         }
@@ -396,7 +487,10 @@ public:
 
     void release_raw(uint32_t index) {
         if (index>=VDEC_MAX_SURFACES || !captures_[index].image) return;
-        AImage_delete(captures_[index].image);
+        const bool encoded=withdraw_image(captures_[index].image);
+        if(pool.reader) pool.put(static_cast<jobject>(captures_[index].image),
+                encoded?captures_[index].raw_fd:-1);
+        else AImage_delete(static_cast<AImage*>(captures_[index].image));
         captures_[index].image=nullptr;
         captures_[index].raw_fd=-1;
         --held_images_;
@@ -699,7 +793,7 @@ private:
         int fd = -1;
         uint8_t *data = nullptr;
         size_t size = 0;
-        AImage *image = nullptr;
+        void *image = nullptr;
         int raw_fd = -1;
         LinearYuvLayout layout{};
         int64_t fenced_token = 0;
@@ -707,6 +801,9 @@ private:
     };
     std::unique_ptr<DecodeReadinessPool> readiness_;
     unsigned held_images_ = 0;
+    std::atomic_bool borrowed_{false};
+    unsigned nv12_capacity_ = kNv12DirectLeaseLimit;
+    struct { unsigned keep, busy, limit, layout; } transfer_reason_{};
     PlaneCache planes_{};
     bool raw_started_ = false;
 
@@ -805,16 +902,22 @@ private:
         if (planes_.hits || planes_.misses)
             LOG("YUV plane layout hits=%u misses=%u",planes_.hits,planes_.misses);
         planes_={};
+        if ((reader_ || pool.reader) && !decoder_p010(config_.codec)) LOG("NV12 lease capacity=%u borrowed=%d", nv12_capacity_, int(borrowed_.load()));
+        if (reader_ || pool.reader) LOG("VA transfers keep=%u busy=%u limit=%u layout=%u",
+            transfer_reason_.keep,transfer_reason_.busy,transfer_reason_.limit,transfer_reason_.layout);
+        transfer_reason_={};
         raw_started_=false;
         for (uint32_t i=0; i<VDEC_MAX_SURFACES; ++i) release_raw(i);
-        if (nv12_direct_frames_ || nv12_transferred_frames_) {
-            LOG("NV12 output summary direct=%llu transferred=%llu held=%u",
-                static_cast<unsigned long long>(nv12_direct_frames_),
-                static_cast<unsigned long long>(nv12_transferred_frames_), held_images_);
-            nv12_direct_frames_ = 0;
-            nv12_transferred_frames_ = 0;
+        if (direct_frames_ || transferred_frames_) {
+            LOG("%s output summary direct=%llu transferred=%llu held=%u",
+                decoder_p010(config_.codec) ? "P010" : "NV12",
+                static_cast<unsigned long long>(direct_frames_),
+                static_cast<unsigned long long>(transferred_frames_), held_images_);
+            direct_frames_ = 0;
+            transferred_frames_ = 0;
         }
         gpu_.reset();
+        pool.reset();
         if (reader_) AImageReader_delete(reader_);
         reader_ = nullptr;
         surface_ = nullptr;
@@ -844,36 +947,45 @@ private:
         if (AMediaCodec_releaseOutputBuffer(codec_, (size_t)index, true) != AMEDIA_OK)
             return false;
         AImage *image = nullptr;
-        for (int attempt = 0; attempt < 100; ++attempt) {
+        AHardwareBuffer *buffer = nullptr;
+        jobject frame=pool.reader?pool.get(info.presentationTimeUs,&buffer):nullptr;
+        if (!pool.reader) for (int attempt = 0; attempt < 100; ++attempt) {
             const auto status = AImageReader_acquireNextImage(reader_, &image);
             if (status == AMEDIA_OK) break;
             if (status != AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return false;
             usleep(200);
         }
-        if (!image) return false;
-        AHardwareBuffer *buffer = nullptr;
+        if (!image && !frame) return false;
         AImageCropRect crop{};
         int64_t timestamp = 0;
-        const bool valid = AImage_getHardwareBuffer(image, &buffer) == AMEDIA_OK &&
+        if(frame) { crop.right=config_.width; crop.bottom=config_.height; }
+        const bool valid = (frame ? buffer!=nullptr : (AImage_getHardwareBuffer(image, &buffer) == AMEDIA_OK &&
             AImage_getTimestamp(image, &timestamp) == AMEDIA_OK &&
             timestamp / 1000 == info.presentationTimeUs &&
             AImage_getCropRect(image, &crop) == AMEDIA_OK && !crop.left && !crop.top &&
-            crop.right > 0 && crop.bottom > 0 &&
+            crop.right > 0 && crop.bottom > 0)) &&
             capture.size >= (size_t)config_.stride * config_.rows * 3 / 2;
         // Keep decoder output buffers available when the VA client retains reference surfaces.
         // Frames above this budget use the existing copy path and immediately return the AImage.
         const bool p010 = decoder_p010(config_.codec);
-        const unsigned lease_limit = p010 ? kP010DirectLeaseLimit : kNv12DirectLeaseLimit;
+        // The P010 reader has 16 slots. Small surfaces can retain eight
+        // references while leaving half the reader available for transfers.
+        // Keep the original cap for larger allocations.
+        constexpr uint64_t hdPlaneBytes = 1920u * 1088u * 2u;
+        const bool largeP010 = p010 && uint64_t(config_.stride) * config_.rows > hdPlaneBytes;
+        unsigned lease_limit = largeP010 ? kP010DirectLeaseLimit : kNv12DirectLeaseLimit;
+        if (!p010 && borrowed_.load(std::memory_order_relaxed)) lease_limit = nv12_capacity_;
         if (valid && !keep_backing && held_images_ < lease_limit && !capture.image) {
             LinearYuvLayout layout{};
             const int fd=linear_yuv_dmabuf(buffer,crop.right,crop.bottom,p010,layout,planes_);
             if (fd>=0 && gpu_ && gpu_->can_sample_linear_yuv(
                     crop.right,crop.bottom,layout.stride,layout.uv_offset,layout.size)) {
-                capture.image=image;
+                capture.image=frame?(void*)frame:(void*)image;
                 capture.raw_fd=fd;
                 capture.layout=layout;
+                publish_image(fd,capture.image,buffer,layout,crop.right,crop.bottom,p010,borrowed_);
                 ++held_images_;
-                if (!p010) ++nv12_direct_frames_;
+                ++direct_frames_;
                 if (!raw_started_) {
                     LOG("%s gralloc direct %dx%d stride=%u offset=%u size=%u",
                         p010 ? "P010" : "NV12",crop.right,crop.bottom,layout.stride,layout.uv_offset,layout.size);
@@ -883,8 +995,14 @@ private:
             }
         }
         const bool copied=valid && write_surface(buffer,crop.right,crop.bottom,capture);
-        AImage_delete(image);
-        if (copied && !p010) ++nv12_transferred_frames_;
+        if(frame) pool.put(frame,-1); else AImage_delete(image);
+        if (copied) {
+            ++transferred_frames_;
+            if (keep_backing) ++transfer_reason_.keep;
+            else if (capture.image) ++transfer_reason_.busy;
+            else if (held_images_ >= lease_limit) ++transfer_reason_.limit;
+            else ++transfer_reason_.layout;
+        }
         return copied;
     }
 
@@ -996,8 +1114,8 @@ private:
     AImageReader *reader_ = nullptr;
     ANativeWindow *surface_ = nullptr;
     bool surface_confirmed_ = false;
-    uint64_t nv12_direct_frames_ = 0;
-    uint64_t nv12_transferred_frames_ = 0;
+    uint64_t direct_frames_ = 0;
+    uint64_t transferred_frames_ = 0;
     Capture captures_[VDEC_MAX_SURFACES];
     ssize_t pending_output_ = -1;
     AMediaCodecBufferInfo pending_info_{};
@@ -1009,6 +1127,7 @@ private:
 };
 
 #include "encoder_input.h"
+#include "borrowed_input.h"
 
 class Session {
 public:
@@ -1018,8 +1137,26 @@ public:
         close(fd_);
     }
 
+    bool complete_one() {
+        uint32_t bytes=0;
+        bool key=false;
+        if (!borrowed_->finish(&bytes,&key)) return false;
+        pending_.pop_front();
+        reply(0,bytes,key);
+        return true;
+    }
     void run() {
         for (;;) {
+            if (!pending_.empty()) {
+                pollfd events[]={{borrowed_->completion_fd(),POLLIN,0},{fd_,POLLIN,0}};
+                int rc=poll(events,2,2000);
+                if (rc<0 && errno==EINTR) continue;
+                if (rc<=0) return;
+                if (events[0].revents) {
+                    if (!complete_one()) return;
+                    continue;
+                }
+            }
             uint8_t buf[sizeof(vdec_receive_pending)];
             int fds[VENC_MAX_BUFFERS * 2];
             int nfds = 0;
@@ -1027,15 +1164,21 @@ public:
             if (n <= 0) return;
             uint32_t type;
             memcpy(&type, buf, sizeof type);
-            if ((type == VENC_CONFIG_VA || type == VENC_CONFIG_VA_SURFACE) && n == (ssize_t)sizeof(venc_va_config)) {
+            if (!pending_.empty() && type!=VENC_FRAME_PIPELINE) {
+                while (!pending_.empty()) if (!complete_one()) {
+                    for (int i=0;i<nfds;i++) close(fds[i]);
+                    return;
+                }
+            }
+            if ((type == VENC_CONFIG_VA || type == VENC_CONFIG_VA_SURFACE || type == VENC_CONFIG_VA_BORROW) && n == (ssize_t)sizeof(venc_va_config)) {
                 venc_va_config request;
                 memcpy(&request, buf, sizeof request);
-                bool surface = type == VENC_CONFIG_VA_SURFACE;
+                bool surface = type != VENC_CONFIG_VA;
                 request.config.type = VENC_CONFIG_VA;
                 bool ok = request.component[0] && !request.component[sizeof(request.component)-1] &&
                     (request.config.codec == VENC_H264 || request.config.codec == VENC_HEVC) &&
                     request.config.inputs == 0 && request.config.outputs == 1 &&
-                    configure(request.config, fds, nfds, request.component, surface);
+                    configure(request.config, fds, nfds, request.component, surface, type==VENC_CONFIG_VA_BORROW);
                 for (int i = 0; i < nfds; i++) close(fds[i]);
                 reply(ok ? 0 : -1, 0, false);
             } else if (type == VENC_CONFIG && n == (ssize_t)sizeof(venc_config)) {
@@ -1044,14 +1187,30 @@ public:
                 bool ok = configure(c, fds, nfds);
                 for (int i = 0; i < nfds; i++) close(fds[i]);
                 reply(ok ? 0 : -1, 0, false);
-            } else if (type == VENC_FRAME_DMABUF && n == sizeof(venc_dmabuf)) {
+            } else if ((type == VENC_FRAME_DMABUF || type == VENC_FRAME_PIPELINE) && n == sizeof(venc_dmabuf)) {
                 venc_dmabuf frame;
                 memcpy(&frame, buf, sizeof frame);
                 uint32_t bytes = 0;
                 bool key = false;
-                bool ok = nfds == 1 && encode_dmabuf(frame, fds[0], &bytes, &key);
-                for (int i = 0; i < nfds; i++) close(fds[i]);
-                reply(ok ? 0 : -1, bytes, key);
+                bool piped=type==VENC_FRAME_PIPELINE;
+                bool ok=nfds==1 && !outputs_.empty();
+                Mapping saved{};
+                if (piped && ok) {
+                    saved=outputs_[0];
+                    const unsigned slot=frame.frame.output;
+                    ok=slot<VENC_PIPE_DEPTH && saved.size%VENC_PIPE_DEPTH==0 &&
+                       pending_.size()<VENC_PIPE_DEPTH;
+                    if (ok) {
+                        size_t size=saved.size/VENC_PIPE_DEPTH;
+                        outputs_[0]={saved.data+slot*size,size};
+                        frame.frame.output=0;
+                    }
+                }
+                ok=ok && encode_dmabuf(frame,fds[0],&bytes,&key);
+                if (saved.data) outputs_[0]=saved;
+                for (int i=0;i<nfds;i++) close(fds[i]);
+                if (!ok && !pending_.empty()) return;
+                if (!ok || bytes) reply(ok?0:-1,bytes,key);
             } else if (type == VENC_FRAME && n == (ssize_t)sizeof(venc_frame)) {
                 venc_frame f;
                 memcpy(&f, buf, sizeof f);
@@ -1179,6 +1338,9 @@ private:
     }
 
     void release() {
+        borrowed_.reset();
+        pending_.clear();
+        try_borrow_=false;
         decoder_.release();
         surface_input_.reset();
         if (codec_) {
@@ -1243,7 +1405,7 @@ private:
         return codec;
     }
 
-    bool configure(const venc_config &c, const int *fds, int nfds, const char *component = nullptr, bool surface=false) {
+    bool configure(const venc_config &c, const int *fds, int nfds, const char *component = nullptr, bool surface=false, bool borrow=false) {
         release();
         if (c.inputs + c.outputs != (uint32_t)nfds || c.width < 64 || c.height < 64 || c.stride < c.width ||
             c.rows < c.height || (uint64_t)c.stride * c.rows * 3 / 2 > c.input_size) {
@@ -1264,6 +1426,11 @@ private:
         }
         if (surface) {
             component_=component;
+            if (borrow && c.fps_num && c.fps_den && borrowed_encoder_class) {
+                config_=c;
+                try_borrow_=true;
+                return true;
+            }
             codec_=create(c,true,component,true);
             LOG("VA encoder surface %s",codec_ ? "ready" : "fallback");
         }
@@ -1321,10 +1488,54 @@ private:
         const uint32_t w = config_.width * (is_p010(config_) ? 2 : 1);
         const uint32_t h = config_.height;
         struct stat st{};
-        if (!codec_ || config_.type != VENC_CONFIG_VA || !h || (h & 1) || in.stride < w ||
+        if ((!codec_ && !try_borrow_) || config_.type != VENC_CONFIG_VA || !h || (h & 1) || in.stride < w ||
             uint64_t(in.stride) * h > in.uv_offset ||
             in.uv_offset + uint64_t(in.stride) * (h / 2 - 1) + w > in.frame.bytes ||
             fstat(fd, &st) || st.st_size < in.frame.bytes) return false;
+        if (try_borrow_) {
+            if (in.frame.output>=outputs_.size()) return false;
+            ImageRead read(st,in,config_,is_p010(config_));
+            if (read.item && !borrowed_) {
+                borrowed_=std::make_unique<BorrowedInput>();
+                if (!borrowed_->open(config_,component_.c_str(),is_p010(config_))) borrowed_.reset();
+            }
+            pollfd ready{fd,POLLIN,0};
+            int rc;
+            do { rc=poll(&ready,1,1000); } while (rc<0 && errno==EINTR);
+            if (rc<=0 || !(ready.revents&POLLIN)) return false;
+            AHardwareBuffer *source=read.item ? read.item->buffer : nullptr;
+            if (!source && borrowed_) {
+                // Keep direct leases in flight. A scratch slot belongs to its
+                // queued frame until both input return and output completion.
+                for (;;) {
+                    bool busy[2]{};
+                    for (const auto &frame : pending_)
+                        if (frame.scratch >= 0) busy[frame.scratch]=true;
+                    if (!busy[0] || !busy[1]) {
+                        read.scratch=busy[0] ? 1 : 0;
+                        source=borrowed_->stage(fd,in,config_,is_p010(config_),read.scratch);
+                        if (source || !busy[0]) break;
+                    }
+                    if (!complete_one()) return false;
+                }
+            }
+            if (source && borrowed_ && borrowed_->write(source,in.frame,outputs_[in.frame.output])) {
+                if (in.frame.type==VENC_FRAME_PIPELINE) {
+                    pending_.push_back(std::move(read));
+                    return true;
+                }
+                if (borrowed_->finish(bytes,key)) return true;
+            }
+            if (!pending_.empty()) return false;
+            LOG("VA AHB fallback matched=%d",read.item!=nullptr);
+            // Drain callbacks while the decoder is still pinned. Restart on an IDR.
+            borrowed_.reset();
+            try_borrow_=false;
+            codec_=create(config_,true,component_.c_str(),true);
+            if (!codec_) codec_=create(config_,true,component_.c_str());
+            if (!codec_) return false;
+            read_input_layout(config_);
+        }
         if (surface_input_) {
             if (in.frame.output>=outputs_.size()) return false;
             if (in.frame.keyframe) request_sync();
@@ -1433,6 +1644,9 @@ private:
 
     int fd_;
     AMediaCodec *codec_ = nullptr;
+    std::list<ImageRead> pending_;
+    bool try_borrow_=false;
+    std::unique_ptr<BorrowedInput> borrowed_;
     std::unique_ptr<EncoderInput> surface_input_;
     std::string component_;
     unsigned frames_ = 0, returned_ = 0, unmapped_inputs_ = 0;
@@ -1462,14 +1676,26 @@ void serve(int listener) {
 
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_dev_asl_codec_BorrowedEncoder_notifyResult(JNIEnv *,jclass,jint fd,jint result) {
+    while (send(fd,&result,sizeof result,MSG_NOSIGNAL)<0 && errno==EINTR) {}
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_asl_codec_VideoCodecBridge_nativeStart(JNIEnv *env, jobject, jstring jpath) {
     if (g_listener.load() >= 0) return JNI_TRUE;
     static std::once_flag init_encoder;
     std::call_once(init_encoder,[env] {
         if (env->GetJavaVM(&encoder_vm)!=JNI_OK) return;
+        pool_vm=encoder_vm;
+        auto pool=env->FindClass("dev/asl/codec/PoolReader");
+        if(pool) pool_class=(jclass)env->NewGlobalRef(pool);
+        if(env->ExceptionCheck()) env->ExceptionClear();
         auto cls=env->FindClass("dev/asl/codec/EncoderSurface");
         if (cls) encoder_class=(jclass)env->NewGlobalRef(cls);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        cls=env->FindClass("dev/asl/codec/BorrowedEncoder");
+        if (cls) borrowed_encoder_class=(jclass)env->NewGlobalRef(cls);
         if (env->ExceptionCheck()) env->ExceptionClear();
     });
     const char *path = env->GetStringUTFChars(jpath, nullptr);

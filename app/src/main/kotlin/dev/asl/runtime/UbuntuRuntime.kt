@@ -71,7 +71,7 @@ class UbuntuRuntime(private val context: Context) {
         "camera-demand.py" to "opt/asl-camera/demand.py",
         "linux-notifications.py" to "opt/asl-x11/linux-notifications.py",
     )
-    private val graphicsBuild get() = context.applicationInfo.sourceDir + ":mesa-26.3.2-deb1-g2-927435d-admin1"
+    private val graphicsBuild get() = context.applicationInfo.sourceDir + ":mesa-26.3.2-deb1-g2-927435d-admin1-ahb1"
     private fun graphicsMarker(system: File) = File(system, ".asl-window-components")
     private fun graphicsReady(system: File): Boolean =
         graphicsMarker(system).takeIf { it.isFile }?.readText() == graphicsBuild &&

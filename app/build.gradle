@@ -11,8 +11,8 @@ android {
         applicationId 'dev.asl'
         minSdk 35
         targetSdk 35
-        versionCode 17
-        versionName '0.1.16'
+        versionCode 18
+        versionName '0.1.17'
         ndk { abiFilters 'arm64-v8a' }
     }
 
@@ -47,6 +47,7 @@ def compositorLibrary = file("src/main/jniLibs/arm64-v8a/libdroiddeckwayland.so"
 def compositorPatches = [
     "asl-native-verified-baseline.patch",
     "asl-dmabuf-gpu-acquire.patch",
+    "asl-compositor-lifetime.patch",
 ].collect { rootProject.file("dependencies/patches/native/$it") }
 def verifyOrdinaryCompositor = tasks.register("verifyOrdinaryCompositor") {
     inputs.files(compositorInputs, compositorLibrary, compositorPatches)
@@ -124,3 +125,41 @@ def verifyNativeGuest = tasks.register("verifyNativeGuest") {
     }
 }
 tasks.named("preBuild") { dependsOn verifyNativeGuest }
+
+// JNI resolves BorrowedEncoder by name. Require both protocol endpoints.
+def verifyCodecBridge = tasks.register("verifyCodecBridge") {
+    def required = [
+        "src/main/assets/runtime/codec/asl_drv_video.so": "ASL_VA_ENCODE_BORROW",
+        "src/main/jniLibs/arm64-v8a/libaslcodec.so": "Java_dev_asl_codec_BorrowedEncoder_notifyResult",
+        "src/main/java/dev/asl/codec/BorrowedEncoder.java": "native void notifyResult"
+    ]
+    def filesToCheck = required.collectEntries { path, marker -> [(project.file(path)): marker] }
+    def hostInputs = [
+        (rootProject.file("app/src/main/java/dev/asl/codec/PoolReader.java")): "eb9e2eeaa971dcc857388694c8f57cf6698c068cd382d0f6046ec164005ef12a",
+        (rootProject.file("dependencies/runtime/codec/decode_output_pool.h")): "c40136b1d83a7a5ca7f01f4b915b6c8d89d052472749cd02155015bc14e46877",
+        (rootProject.file("dependencies/runtime/codec/venc_server.cpp")): "59ad0696692d865b8957c2c2e68dfceebadc803c929fe06d770e5f9a3cb6db79",
+        (rootProject.file("dependencies/runtime/codec/borrowed_input.h")): "60551288d4b88c02c13db33e46b4bc0f65b3d92888e6e70c4ef4f6c911400cea",
+        (rootProject.file("dependencies/runtime/codec/venc_proto.h")): "548ff7e4501c3cc9dd3dd24b96e1397dd066e050021aeba0a09efc4b528e17dd",
+        (rootProject.file("dependencies/runtime/codec/encoder_input.h")): "1f27a5079d671a580566db5c18b093bd51c1f8dddb5175a9ab9a9ae8346f49d8",
+        (rootProject.file("dependencies/runtime/codec/decode_readiness.h")): "9976c68c072ddb1c5b8ffa34ea22c247ec656525daf68b115e2b719195a687a4",
+        (rootProject.file("dependencies/runtime/codec/ahb_nv12_gpu.h")): "bb393792c145f5159d4d5daa7a82b864502ef4cb878cb2e5ac5f770878dcc56d",
+        (rootProject.file("dependencies/runtime/codec/ahb_nv12_spv.h")): "45de67420c8caab6235d4ec56e6a87e0eb89d63245b98576c3c210710ec747cb",
+        (rootProject.file("dependencies/runtime/codec/ahb_p010_spv.h")): "9f3c074a4e5b0f285d7096bf542dcfa754008f1ccaebc42e314a7a7a3e0358bf",
+        (rootProject.file("app/src/main/jniLibs/arm64-v8a/libaslcodec.so")): "35438efbd0dcdd1cdd57676815c57bbd8330583884b7a988fb1357baa39b588c",
+    ]
+    inputs.files(hostInputs.keySet())
+    inputs.files(filesToCheck.keySet())
+    doLast {
+        hostInputs.each { input, expected ->
+            byte[] content = input.name.endsWith(".so") ? input.bytes :
+                input.getText("UTF-8").replace("\r\n", "\n").getBytes("UTF-8")
+            if (java.security.MessageDigest.getInstance("SHA-256").digest(content).encodeHex().toString() != expected)
+                throw new GradleException("Rebuild libaslcodec and refresh hostInputs after changing " + input)
+        }
+        filesToCheck.each { input, marker ->
+            if (!input.getText("ISO-8859-1").contains(marker))
+                throw new GradleException("Missing AHB encoding support in " + input)
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn verifyCodecBridge }

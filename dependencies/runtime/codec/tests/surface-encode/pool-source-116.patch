@@ -1,0 +1,35 @@
+--- a/dependencies/runtime/codec/tests/surface-encode/DecoderPool.java
++++ b/dependencies/runtime/codec/tests/surface-encode/DecoderPool.java
+@@ -54,7 +54,13 @@
+                     if (im.getTimestamp() != info.presentationTimeUs * 1000) throw new Exception("PTS");
+                     try (HardwareBuffer b = im.getHardwareBuffer()) {
+                         long id = b.getId();
+-                        pool.add(id);
++                        if(pool.add(id)) {
++                            int fd=BorrowEncode.imageFd(b);
++                            String exporter="unknown";
++                            for(String line:java.nio.file.Files.readAllLines(java.nio.file.Path.of("/proc/self/fdinfo/"+fd)))
++                                if(line.startsWith("exp_name:")) exporter=line.trim();
++                            System.out.println("sample "+id+" "+b.getUsage()+" "+b.getFormat()+" "+exporter+" "+slow(b));
++                        }
+                         boolean expensive = costs.computeIfAbsent(id, k -> slow(b));
+                         if (expensive) {
+                             if (expensive && frames >= 60) high++;
+@@ -95,14 +101,14 @@
+             source.selectTrack(0);
+             MediaFormat format = source.getTrackFormat(0);
+             Set<Long> prev = new HashSet<>();
+-            for (int session = 0; session < 3; session++) {
++            for (int session = 0; session < 1; session++) {
+                 MediaCodec codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
+                 try {
+-                    codec.configure(format, reader.getSurface(), null, 0);
++                    for(String k:codec.getSupportedVendorParameters()) if(k.endsWith("surfaceUsage")) format.setInteger(k,Integer.parseInt(args[0])); codec.configure(format, reader.getSurface(), null, 0);
+                     codec.start();
+ 
+ 
+-                    for (int pass = 0; pass < 3; pass++) {
++                    for (int pass = 0; pass < 1; pass++) {
+ 
+                         limit = pass == 1 ? 24 : 0;
+                         if (pass > 0) codec.flush();

@@ -1,0 +1,89 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -320,7 +320,7 @@
+ static uint32_t *g_host_ids;
+ static char **g_host_titles;
+ static uint8_t *g_host_controls;
+-static uint64_t *g_host_sizes;
++static uint64_t *g_host_sizes, *g_host_minimums;
+ static size_t g_host_count;
+ 
+ struct retired_host {
+@@ -359,6 +359,8 @@
+     free(g_host_titles);
+     free(g_host_controls);
+     free(g_host_sizes);
++    free(g_host_minimums);
++    g_host_minimums = NULL;
+     g_host_sizes = NULL;
+     free(g_host_ids);
+     g_host_titles = NULL;
+@@ -378,11 +380,11 @@
+ bool droiddeck_wayland_host_needs_controls(uint32_t id) { return host_flags(id) & 1; }
+ bool droiddeck_wayland_host_is_dialog(uint32_t id) { return host_flags(id) & 2; }
+ 
+-uint64_t droiddeck_wayland_host_size(uint32_t id) {
++uint64_t droiddeck_wayland_host_size(uint32_t id, bool minimum) {
+     uint64_t size = 0;
+     pthread_mutex_lock(&g_hosts_lock);
+     for (size_t i = 0; i < g_host_count; i++)
+-        if (g_host_ids[i] == id) { size = g_host_sizes[i]; break; }
++        if (g_host_ids[i] == id) { size = minimum ? g_host_minimums[i] : g_host_sizes[i]; break; }
+     pthread_mutex_unlock(&g_hosts_lock);
+     return size;
+ }
+@@ -3269,6 +3271,7 @@
+     char **titles = count ? calloc(count, sizeof(*titles)) : NULL;
+     uint8_t *controls = count ? calloc(count, sizeof(*controls)) : NULL;
+     uint64_t *sizes = count ? calloc(count, sizeof(*sizes)) : NULL;
++    uint64_t *minimums = count ? calloc(count, sizeof(*minimums)) : NULL;
+     size_t written = 0;
+     wl_list_for_each(s, &g_toplevels, toplevel_link) {
+         const bool dialog = independent_dialog(s);
+@@ -3277,10 +3280,13 @@
+             s->host_detached = false;
+             continue;
+         }
+-        if (ids && titles && controls && sizes) {
++        if (ids && titles && controls && sizes && minimums) {
+             int w, h;
+             surface_size(s, &w, &h);
+             sizes[written] = ((uint64_t)(uint32_t)w << 32) | (uint32_t)h;
++            const int scale = surface_scale(s);
++            minimums[written] = ((uint64_t)(uint32_t)scale_to_scene(s->min_width, scale) << 32) |
++                                 (uint32_t)scale_to_scene(s->min_height, scale);
+             ids[written] = s->toplevel_id;
+             controls[written] = (s->x11_server_frame || s->decoration_mode == 2) | (dialog ? 2 : 0);
+             titles[written++] = s->title ? strdup(s->title) : NULL;
+@@ -3341,6 +3347,7 @@
+     g_host_titles = titles;
+     g_host_controls = controls;
+     g_host_sizes = sizes;
++    g_host_minimums = minimums;
+     g_host_count = written;
+     pthread_mutex_unlock(&g_hosts_lock);
+ }
+--- a/waylandcomp/src/waylandcomp_jni.c
++++ b/waylandcomp/src/waylandcomp_jni.c
+@@ -34,7 +34,7 @@
+ extern bool droiddeck_wayland_close_toplevel(uint32_t id);
+ extern uint32_t *droiddeck_wayland_host_ids(size_t *count);
+ extern bool droiddeck_wayland_host_is_dialog(uint32_t id);
+-extern uint64_t droiddeck_wayland_host_size(uint32_t id);
++extern uint64_t droiddeck_wayland_host_size(uint32_t id, bool minimum);
+ extern char *droiddeck_wayland_host_title(uint32_t id);
+ extern bool droiddeck_wayland_host_needs_controls(uint32_t id);
+ extern void droiddeck_wayland_host_window(uint32_t id, ANativeWindow *window, int width, int height);
+@@ -427,9 +427,9 @@
+ }
+ 
+ JNIEXPORT jlong JNICALL
+-Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostSize(JNIEnv *env, jclass clazz, jlong id) {
+-    (void)env; (void)clazz;
+-    return (jlong)droiddeck_wayland_host_size((uint32_t)id);
++Java_com_droiddeck_launcher_wayland_WaylandCompositor_nativeHostSize(JNIEnv *env, jclass clazz, jlong id, jboolean minimum) {
++    (void)env; (void)clazz;
++    return (jlong)droiddeck_wayland_host_size((uint32_t)id, minimum == JNI_TRUE);
+ }
+ 
+ JNIEXPORT jbyteArray JNICALL

@@ -1,0 +1,32 @@
+--- a/dependencies/runtime/codec/pool110.h
++++ b/dependencies/runtime/codec/pool110.h
+@@ -7,7 +7,7 @@
+     ANativeWindow *window=nullptr;
+     jmethodID acquire, release, close;
+     jfieldID buffer;
+-    unsigned moved=0, next=0, count=0;
++    unsigned moved=0, next=0, count=0, streak=0;
+     std::map<uint64_t,bool> costs;
+ 
+     bool error() {
+@@ -78,14 +78,17 @@
+ 
+     void put(jobject frame,int fd) {
+         bool retire=false;
+-        if(fd>=0 && moved<96 && ++count>=next) {
++        if(fd>=0 && moved<144 && ++count) {
+             struct stat st;
+             if(!fstat(fd,&st)) {
+                 auto entry=costs.emplace(st.st_ino,false);
+                 if(entry.second) entry.first->second=expensive(fd);
+-                if(entry.first->second) {
++                if(entry.second && !entry.first->second) streak=0;
++                if(entry.first->second && count>=next) {
+                     retire=true;
+-                    next=count+(++moved<8?1:24);
++                    ++moved;
++                    ++streak;
++                    next=count+(streak<5 ? 1 : streak<12 ? 12 : streak<24 ? 48 : 96);
+                 }
+             }
+         }

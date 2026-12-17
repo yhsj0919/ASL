@@ -151,7 +151,8 @@ int asl_decoder_bind_surface(asl_decoder *decoder, uint32_t index, const struct 
 }
 
 int asl_decoder_unbind_surface(asl_decoder *decoder, uint32_t index) {
-    if (index >= VDEC_MAX_SURFACES || decoder->surfaces[index] < 0) return invalid(EINVAL);
+    if (index >= VDEC_MAX_SURFACES) return invalid(EINVAL);
+    if (decoder->surfaces[index] < 0) return 0;
     const struct vdec_capture release = { VDEC_CAPTURE, index, 0 };
     if (send_message(decoder->socket,&release,sizeof(release),-1)<0) return -1;
     close(decoder->surfaces[index]);

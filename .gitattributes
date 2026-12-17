@@ -1,5 +1,6 @@
 dependencies/patches/native/asl-native-verified-baseline.patch text eol=lf
 dependencies/patches/native/asl-dmabuf-gpu-acquire.patch text eol=lf
+dependencies/patches/native/asl-compositor-lifetime.patch text eol=lf
 
 # Preserve guest script line endings in Windows checkouts and git archives.
 app/src/main/assets/runtime/**/*.sh text eol=lf

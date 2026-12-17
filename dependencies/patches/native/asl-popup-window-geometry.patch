@@ -1,0 +1,99 @@
+--- a/waylandcomp/src/compositor.c
++++ b/waylandcomp/src/compositor.c
+@@ -270,6 +270,7 @@
+     struct wl_list children;
+     struct wl_list child_link;
+     int sub_x, sub_y, sub_pending_x, sub_pending_y, sub_pending;
++    int geometry_x, geometry_y, pending_geometry_x, pending_geometry_y, pending_geometry;
+     int below_parent;
+     int sub_desync;
+     int dialog_configure_width, dialog_configure_height;
+@@ -914,7 +915,13 @@
+     *h = scale_to_scene(*h, scale);
+ }
+ 
+-static int surface_child_offset(const struct surface *s, int value) {
++static int surface_child_offset(const struct surface *s, int vertical) {
++    int value = vertical ? s->sub_y : s->sub_x;
++    if (s->subsurface && !strcmp(wl_resource_get_class(s->subsurface), "xdg_popup")) {
++        const int parent_origin = vertical ? s->parent->geometry_y : s->parent->geometry_x;
++        const int popup_origin = vertical ? s->geometry_y : s->geometry_x;
++        value += parent_origin - popup_origin;
++    }
+     return scale_to_scene(value, surface_scale(s->parent));
+ }
+ 
+@@ -1543,6 +1550,12 @@
+     struct surface *s = wl_resource_get_user_data(r);
+     struct surface *child;
+ 
++    if (s->pending_geometry) {
++        s->geometry_x = s->pending_geometry_x;
++        s->geometry_y = s->pending_geometry_y;
++        s->pending_geometry = 0;
++    }
++
+     if (s->xdg_toplevel && !s->toplevel_committed) {
+         surface_enter_output(s);
+         s->toplevel_committed = 1;
+@@ -2344,8 +2357,8 @@
+     int width = p->width, height = p->height;
+     int scene_w, scene_h;
+     scene_size(&scene_w, &scene_h);
+-    parent_x = scale_to_surface(parent_x, scale);
+-    parent_y = scale_to_surface(parent_y, scale);
++    parent_x = scale_to_surface(parent_x, scale) + s->parent->geometry_x;
++    parent_y = scale_to_surface(parent_y, scale) + s->parent->geometry_y;
+     scene_w = scale_to_surface(scene_w, scale);
+     scene_h = scale_to_surface(scene_h, scale);
+     s->sub_x = constrain_popup_axis(p->x, p->anchor_width, &width,
+@@ -2405,7 +2418,13 @@
+     configure_popup(p, s, pos);
+ }
+ static void xdg_surface_set_geometry(struct wl_client *c, struct wl_resource *r,
+-                                     int32_t x, int32_t y, int32_t w, int32_t h) {}
++                                     int32_t x, int32_t y, int32_t w, int32_t h) {
++    struct surface *s = wl_resource_get_user_data(r);
++    if (!s || w <= 0 || h <= 0) return;
++    s->pending_geometry_x = x;
++    s->pending_geometry_y = y;
++    s->pending_geometry = 1;
++}
+ static void xdg_surface_ack_configure(struct wl_client *c, struct wl_resource *r, uint32_t serial) {}
+ static const struct xdg_surface_interface xdg_surface_impl = {
+     .destroy = xdg_surface_destroy_req,
+@@ -2736,10 +2755,10 @@
+     struct surface *c;
+     if (depth > 8) return;
+     wl_list_for_each(c, &s->children, child_link)
+-        if (c->below_parent) add_tree(dl, c, ox + surface_child_offset(c, c->sub_x), oy + surface_child_offset(c, c->sub_y), depth + 1);
++        if (c->below_parent) add_tree(dl, c, ox + surface_child_offset(c, 0), oy + surface_child_offset(c, 1), depth + 1);
+     add_surface(dl, s, ox, oy);
+     wl_list_for_each(c, &s->children, child_link)
+-        if (!c->below_parent) add_tree(dl, c, ox + surface_child_offset(c, c->sub_x), oy + surface_child_offset(c, c->sub_y), depth + 1);
++        if (!c->below_parent) add_tree(dl, c, ox + surface_child_offset(c, 0), oy + surface_child_offset(c, 1), depth + 1);
+ }
+ 
+ static void scene_size(int *w, int *h) {
+@@ -3823,8 +3842,8 @@
+         if (!s->has_content) continue;
+         int dialog = s->role == ROLE_TOPLEVEL;
+         if (!dialog && (!s->subsurface || strcmp(wl_resource_get_class(s->subsurface), "xdg_popup"))) continue;
+-        int sx = px + surface_child_offset(s, s->sub_x),
+-            sy = py + surface_child_offset(s, s->sub_y), w, h;
++        int sx = px + surface_child_offset(s, 0),
++            sy = py + surface_child_offset(s, 1), w, h;
+         struct surface *child = popup_at(s, sx, sy, x, y);
+         if (child) return child;
+         surface_size(s, &w, &h);
+@@ -3855,8 +3874,8 @@
+     *x = *y = 0;
+     if (!s) return;
+     while (s->parent) {
+-        *x += surface_child_offset(s, s->sub_x);
+-        *y += surface_child_offset(s, s->sub_y);
++        *x += surface_child_offset(s, 0);
++        *y += surface_child_offset(s, 1);
+         s = s->parent;
+     }
+     if (s->placed && s != g_desktop) {

@@ -33,6 +33,7 @@ public final class WaylandCompositor {
     public static native boolean nativeCloseToplevel(long id);
 
     public static native boolean nativeRequestStop();
+    public static native void nativeFinish();
 
     // Callback signatures required by the reused native library.
     private static void onFirstFramePresented() {}

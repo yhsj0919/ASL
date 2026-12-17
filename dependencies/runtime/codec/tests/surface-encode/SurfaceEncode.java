@@ -17,13 +17,15 @@ public class SurfaceEncode {
                Arrays.asList(info.getSupportedTypes()).contains(mime))return info.getName();
         throw new IllegalStateException(mime);
     }
-    static void run(String mode,String profile) throws Exception {
+    static void run(String mode,String profile,int rate) throws Exception {
         boolean ten=profile.equals("main10"), avc=profile.equals("high");
         boolean gpu=mode.equals("gpu");
         if(gpu)System.load("/data/local/tmp/libencgpu.so");
         boolean writer=gpu||mode.equals("writer");
         MediaExtractor x=new MediaExtractor();
-        x.setDataSource(ROOT+(ten?"-ten":"")+".mp4");
+        if(rate!=60 && rate!=120)throw new IllegalArgumentException("rate");
+        boolean retime=rate==120 && ten;
+        x.setDataSource(rate==120 && !ten ? "/data/local/tmp/asl-3840x2160.mp4" : ROOT+(ten?"-ten":"")+".mp4");
         x.selectTrack(0);
         MediaFormat in=x.getTrackFormat(0);
         MediaCodec d=MediaCodec.createDecoderByType(in.getString("mime"));
@@ -33,12 +35,13 @@ public class SurfaceEncode {
         f.setInteger("profile",avc?8:ten?2:1);
         f.setInteger("bitrate",40000000);
         f.setInteger("bitrate-mode",2);
-        f.setInteger("frame-rate",60);
+        f.setInteger("frame-rate",rate);
         f.setInteger("max-bframes",0);
         f.setInteger("i-frame-interval",1);
         f.setInteger("priority",0);
         f.setInteger("latency",1);
-        String file=ROOT+"-"+mode+"-"+profile+".mp4";
+        System.out.println("rate="+rate+" supported="+e.getCodecInfo().getCapabilitiesForType(avc?"video/avc":"video/hevc").getVideoCapabilities().areSizeAndRateSupported(W,H,rate));
+        String file=ROOT+(rate==120?"-120":"")+"-"+mode+"-"+profile+".mp4";
         MediaMuxer mux=new MediaMuxer(file,0);
         Surface target=null;
         ImageReader r=null;
@@ -96,7 +99,7 @@ public class SurfaceEncode {
                 if(!eof && (i=d.dequeueInputBuffer(0))>=0){
                     int size=x.readSampleData(d.getInputBuffer(i),0);
                     eof=size<0;
-                    d.queueInputBuffer(i,0,Math.max(0,size),eof?0:x.getSampleTime(),eof?4:0);
+                    d.queueInputBuffer(i,0,Math.max(0,size),eof?0:x.getSampleTime()/(retime?2:1),eof?4:0);
                     if(!eof){x.advance();submitted++;}
                 }
                 if((i=d.dequeueOutputBuffer(b,1000))>=0){
@@ -156,7 +159,7 @@ public class SurfaceEncode {
         }
     }
     public static void main(String[] args) throws Exception {try {for(int i=0;i<Integer.parseInt(args[2]);i++){
-            run(args[0],args[1]);
+            run(args[0],args[1],args.length>3?Integer.parseInt(args[3]):60);
             Thread.sleep(350);
             Map<String,Integer> kinds=new TreeMap<>();
             for(String fd:new File("/proc/self/fd").list())try{

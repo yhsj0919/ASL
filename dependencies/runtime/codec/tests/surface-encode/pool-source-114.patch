@@ -1,0 +1,45 @@
+--- a/dependencies/runtime/codec/tests/surface-encode/DecoderPool.java
++++ b/dependencies/runtime/codec/tests/surface-encode/DecoderPool.java
+@@ -54,7 +54,13 @@
+                     if (im.getTimestamp() != info.presentationTimeUs * 1000) throw new Exception("PTS");
+                     try (HardwareBuffer b = im.getHardwareBuffer()) {
+                         long id = b.getId();
+-                        pool.add(id);
++                        if(pool.add(id)) {
++                            int fd=BorrowEncode.imageFd(b);
++                            String exporter="unknown";
++                            for(String line:java.nio.file.Files.readAllLines(java.nio.file.Path.of("/proc/self/fdinfo/"+fd)))
++                                if(line.startsWith("exp_name:")) exporter=line.trim();
++                            System.out.println("sample "+id+" "+b.getUsage()+" "+b.getFormat()+" "+exporter+" "+slow(b));
++                        }
+                         boolean expensive = costs.computeIfAbsent(id, k -> slow(b));
+                         if (expensive) {
+                             if (expensive && frames >= 60) high++;
+@@ -87,22 +93,22 @@
+         MediaExtractor source = new MediaExtractor();
+         try (ImageReader discard = ImageReader.newInstance(3840, 2160, android.graphics.ImageFormat.PRIVATE, 2, HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
+              ImageWriter out = ImageWriter.newInstance(discard.getSurface(), 2);
+-             ImageReader reader = ImageReader.newInstance(3840, 2160, android.graphics.ImageFormat.PRIVATE,
+-                8, HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)) {
++             ImageReader reader = ImageReader.newInstance(3840, 2160, android.graphics.ImageFormat.YUV_420_888,
++                8, Long.parseLong(args[0]))) {
+             sink = discard;
+             writer = out;
+             source.setDataSource("/data/local/tmp/asl-3840x2160.mp4");
+             source.selectTrack(0);
+             MediaFormat format = source.getTrackFormat(0);
+             Set<Long> prev = new HashSet<>();
+-            for (int session = 0; session < 3; session++) {
++            for (int session = 0; session < 1; session++) {
+                 MediaCodec codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
+                 try {
+-                    codec.configure(format, reader.getSurface(), null, 0);
++                    for(String k:codec.getSupportedVendorParameters()) if(k.endsWith("surfaceUsage")) System.out.println(k+" type="+codec.getParameterDescriptor(k).getType()); codec.configure(format, reader.getSurface(), null, 0);
+                     codec.start();
+ 
+ 
+-                    for (int pass = 0; pass < 3; pass++) {
++                    for (int pass = 0; pass < 1; pass++) {
+ 
+                         limit = pass == 1 ? 24 : 0;
+                         if (pass > 0) codec.flush();

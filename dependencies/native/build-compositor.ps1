@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
 $patchDir = "$repo/dependencies/patches/native"
-$patches = @("asl-native-verified-baseline.patch", "asl-dmabuf-gpu-acquire.patch")
+$patches = @("asl-native-verified-baseline.patch", "asl-dmabuf-gpu-acquire.patch", "asl-compositor-lifetime.patch")
 $revision = 'c6169cba808d82f4d247b00bf01827506c1db54d'
 if (!$OutputRoot) {
     $OutputRoot = "$repo/app/src/main/jniLibs/arm64-v8a"
@@ -49,7 +49,8 @@ $library = "$work/obj/waylandcomp/libdroiddeckwayland.so"
 $nm = "$ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-nm.exe"
 $symbols = & $nm -D --defined-only $library
 if ($LASTEXITCODE -or !($symbols -match 'WaylandCompositor_nativeSetSessionDpi$') -or
-        !($symbols -match 'WaylandCompositor_nativeHostPresented$')) { throw 'ASL compositor JNI exports are missing' }
+        !($symbols -match 'WaylandCompositor_nativeHostPresented$') -or
+        !($symbols -match 'WaylandCompositor_nativeFinish$')) { throw 'ASL compositor JNI exports are missing' }
 if (!(Select-String -Quiet -LiteralPath "$source/app/src/main/cpp/waylandcomp/src/compositor.c" -Pattern 'DMA_BUF_IOCTL_EXPORT_SYNC_FILE')) {
     throw 'Ordinary compositor acquire-fence patch is missing'
 }
