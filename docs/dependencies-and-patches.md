@@ -41,7 +41,7 @@
 
 ### 2026-12-16 同步进度
 
-上表为初次盘点。DroidDeck 启动、音频恢复和页缓存补丁，Mesa 26.3.2、G2 927435d、FFmpeg 8.1.4+asl2、libva、终端、解压与构建工具链已分批合入。暂缓两组版本迁移，KWin 6.8 随 Plasma/Qt/KF 整体验证，Xwayland 26 等稳定版。JimVulkan 和 DroidDeck 开发分支仅供逐项参考，不代表全部移植。
+上表为初次盘点。DroidDeck 启动、音频恢复和页缓存补丁，Mesa 26.3.2、G2 [exp209 3c468a7](https://github.com/freefrank/mali-g2-panvk/commit/3c468a7)、FFmpeg 8.1.4+asl2、libva、终端、解压与构建工具链已分批合入。暂缓两组版本迁移，KWin 6.8 随 Plasma/Qt/KF 整体验证，Xwayland 26 等稳定版。JimVulkan 和 DroidDeck 开发分支仅供逐项参考，不代表全部移植。
 
 ### PipeWire 1.6.12
 

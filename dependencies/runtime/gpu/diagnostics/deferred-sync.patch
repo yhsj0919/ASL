@@ -1,0 +1,12 @@
+--- a/src/vulkan/runtime/vk_deferred_operation.c
++++ b/src/vulkan/runtime/vk_deferred_operation.c
+@@ -67,7 +67,8 @@
+ vk_common_GetDeferredOperationMaxConcurrencyKHR(UNUSED VkDevice device,
+                                                 UNUSED VkDeferredOperationKHR operation)
+ {
+-   return 1;
++   /* This synchronous implementation never leaves work pending. */
++   return 0;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL

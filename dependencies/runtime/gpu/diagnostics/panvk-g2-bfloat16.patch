@@ -1,0 +1,105 @@
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1091,10 +1091,83 @@
+    }
+ }
+ 
++/*
++ * Copyright © 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++static nir_def *
++bf2f(nir_builder *b, nir_def *x)
++{
++   return nir_pack_32_2x16_split(b, nir_imm_zero(b, x->num_components, 16), x);
++}
++
++static nir_def *
++f2bf(nir_builder *b, nir_def *x)
++{
++   /* Round ties to even, matching NIR constant folding. Keep NaNs quiet. */
++   nir_def *hi = nir_ushr_imm(b, x, 16);
++   nir_def *bias = nir_iadd_imm(b, nir_iand_imm(b, hi, 1), 0x7fff);
++   nir_def *rounded = nir_ushr_imm(b, nir_iadd(b, x, bias), 16);
++   nir_def *nan = nir_ult(b, nir_imm_int(b, 0x7f800000), nir_iand_imm(b, x, 0x7fffffff));
++   return nir_u2u16(b, nir_bcsel(b, nan, nir_ior_imm(b, hi, 0x40), rounded));
++}
++
++static nir_def *
++bfdot(nir_builder *b, nir_def *x, nir_def *y)
++{
++   b->fp_math_ctrl = nir_fp_exact;
++   nir_def *acc = nir_fmul(b, bf2f(b, nir_channel(b, x, 0)),
++                           bf2f(b, nir_channel(b, y, 0)));
++   for (unsigned i = 1; i < x->num_components; i++) {
++      acc = nir_ffma(b, bf2f(b, nir_channel(b, x, i)),
++                     bf2f(b, nir_channel(b, y, i)), acc);
++   }
++   return f2bf(b, acc);
++}
++
++static bool
++lower_bf16_instr(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
++{
++   b->cursor = nir_before_instr(&alu->instr);
++
++   nir_def *res;
++   switch (alu->op) {
++   case nir_op_bf2f:
++      res = bf2f(b, nir_ssa_for_alu_src(b, alu, 0));
++      break;
++   case nir_op_f2bf:
++      res = f2bf(b, nir_ssa_for_alu_src(b, alu, 0));
++      break;
++   case nir_op_bfdot2:
++   case nir_op_bfdot3:
++   case nir_op_bfdot4:
++   case nir_op_bfdot8:
++   case nir_op_bfdot16:
++      res = bfdot(b, nir_ssa_for_alu_src(b, alu, 0),
++                  nir_ssa_for_alu_src(b, alu, 1));
++      break;
++   default:
++      return false;
++   }
++
++   nir_def_replace(&alu->def, res);
++   return true;
++}
++
++static bool
++pan_nir_lower_bf16(nir_shader *shader)
++{
++   return nir_shader_alu_pass(shader, lower_bf16_instr,
++                              nir_metadata_control_flow, NULL);
++}
++
+ void
+ bifrost_preprocess_nir(nir_shader *nir, unsigned arch)
+ {
+    MESA_TRACE_FUNC();
++   if (arch == 15)
++      NIR_PASS(_, nir, pan_nir_lower_bf16);
+ 
+    NIR_PASS(_, nir, nir_split_var_copies);
+ 
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -114,6 +114,7 @@
+       .KHR_shader_float_controls = true,
+       .KHR_shader_float_controls2 = true,
+       .KHR_shader_float16_int8 = true,
++      .KHR_shader_bfloat16 = PAN_ARCH == 15,
+       .KHR_shader_fma = true,
+       .KHR_shader_integer_dot_product = true,
+       .KHR_shader_maximal_reconvergence = PAN_ARCH >= 9,
+@@ -430,6 +431,8 @@
+       .shaderBufferInt64Atomics = PAN_ARCH >= 9,
+       .shaderSharedInt64Atomics = PAN_ARCH >= 9,
+       .shaderFloat16 = PAN_ARCH >= 10,
++      .shaderBFloat16Type = PAN_ARCH == 15,
++      .shaderBFloat16DotProduct = PAN_ARCH == 15,
+       .shaderInt8 = true,
+       /* In theory, update-after-bind is supported on bifrost, but the
+        * descriptor limits would be too low for the descriptorIndexing feature.

@@ -174,6 +174,12 @@ if [[ -n "${ASL_DESKTOP_SIZE:-}" && -n "${ASL_PANVK_G2_ICD:-}" && -n "${ASL_MALI
        [[ "$device" == "Mali-G2-Ultra-NX MC16" ]]; then
         # Keep KWin on the linear bridge and use the qualified G2 ICD for clients.
         desktop_client_icd=$ASL_PANVK_G2_ICD
+        # A manual Manet selection applies to desktop clients, not the compositor.
+        if [[ "$gpu_mode" == MANET && -n "${ASL_MANET_ICD:-}" ]] &&
+           manet_device=$(VK_DRIVER_FILES="$ASL_MANET_ICD" timeout 3 python3 "$ASL_GPU_PROBE" 2>/dev/null) &&
+           [[ "$manet_device" == "Mali-G2-Ultra MC16" ]]; then
+            desktop_client_icd=$ASL_MANET_ICD
+        fi
         candidates=(malibridge "${candidates[@]}")
     fi
 fi
@@ -183,7 +189,13 @@ configure_gpu() {
     export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
     case "$1" in
         venus) export LIBGL_KOPPER_DRI2="${LIBGL_KOPPER_DRI2:-1}" ;;
-        manet) export ZINK_DEBUG="${ZINK_DEBUG:-norp}" ;;
+        manet)
+            export ZINK_DEBUG="${ZINK_DEBUG:-norp}"
+            # Keep PanVK's architecture guard. Only qualify the tested G2 device.
+            if [[ "$device" == "Mali-G2-Ultra MC16" ]]; then
+                export pan_enable_vertex_pipeline_stores_atomics="${pan_enable_vertex_pipeline_stores_atomics:-true}"
+            fi
+            ;;
         malibridge)
             export ASL_X11_LINEAR_DRI3=1 ASL_X11_DRI3_FLIP=1
             export ASL_MALIBRIDGE_WSI_SYNC=1

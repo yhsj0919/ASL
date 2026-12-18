@@ -382,8 +382,8 @@ index 56233f0..fc3c40b 100644
 diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
 --- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
 +++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
-@@ -135,7 +135,7 @@
- }
+@@ -143,7 +143,7 @@
+ #endif
  
  static void
 -finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue)
@@ -391,18 +391,17 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan
  {
     struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
     struct cs_builder *b = panvk_get_cs_builder(cmdbuf, subqueue);
-@@ -164,24 +164,28 @@
-    /* We need a clean because descriptor/CS memory can be returned to the
+@@ -173,30 +173,29 @@
      * command pool where they get recycled. If we don't clean dirty cache lines,
      * those cache lines might get evicted asynchronously and their content
--    * pushed back to main memory after the CPU has written new stuff there. */
+     * pushed back to main memory after the CPU has written new stuff there. */
 -   struct cs_index flush_id = cs_scratch_reg32(b, 0);
-+    * pushed back to main memory after the CPU has written new stuff there.
-+    * An idle subqueue wrote none of that memory (see EndCommandBuffer). */
-+   if (!idle) {
-+      struct cs_index flush_id = cs_scratch_reg32(b, 0);
 -
-+
++   bool clean = !idle;
+ #if PAN_ARCH == 15
+    if (debug_get_option_g2_finish_noflush() && pan_kmod_kbase_is_csf(dev->kmod.dev))
+-      goto skip_flush;
+-#endif
 -   panvk_per_arch(panvk_instr_begin_work)(subqueue, cmdbuf,
 -                                          PANVK_INSTR_WORK_TYPE_FLUSH_CACHE);
 -   cs_move32_to(b, flush_id, 0);
@@ -418,6 +417,13 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan
 -      }};
 -   panvk_per_arch(panvk_instr_end_work)(
 -      subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE, &instr_info_flush);
+-#if PAN_ARCH == 15
+-skip_flush:
+-#endif
++      clean = false;
++#endif
++   if (clean) {
++      struct cs_index flush_id = cs_scratch_reg32(b, 0);
 +      panvk_per_arch(panvk_instr_begin_work)(subqueue, cmdbuf,
 +                                             PANVK_INSTR_WORK_TYPE_FLUSH_CACHE);
 +      cs_move32_to(b, flush_id, 0);
@@ -432,8 +438,7 @@ diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan
 +            .other = MALI_CS_OTHER_FLUSH_MODE_NONE,
 +         }};
 +      panvk_per_arch(panvk_instr_end_work)(
-+         subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE,
-+         &instr_info_flush);
++         subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE, &instr_info_flush);
 +   }
  
     /* If this is a secondary command buffer, we don't poison the reg file to

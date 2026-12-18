@@ -5052,3 +5052,576 @@ The same GPU process then alternated the YouTube homepage with a 3840x2160 30 fp
 - Android 日志未见 VK_ERROR_DEVICE_LOST、0x88 或 vaBeginPicture 失败。KWin 18477 和 Chrome GPU 19252 进程保持。c2.xring.av1.decoder 硬解，NV12 会话退出 direct=0、transferred=19300、held=0，本次为转写路径。
 - 全部窗口 11911 帧掉 236（1.98%）。第 1、7 轮媒体时间仅前进 6.03、1.81 秒，结束 readyState=2，共掉 185 帧，无法单凭此判定网络或驱动。其余 18 轮 11473 帧掉 51（0.44%）。后半程另按秒取连续可见全屏区间，97.247 秒内 5834 帧掉 36，约 59.62 fps，浏览器统计不代表物理呈现。
 - 20 轮全屏段 CPU 均值（单核 100%）Chrome 进程组 61.0%、KWin 20.9%、ASL 图形进程 37.4%。按窗口起止均存在的 PID 统计。还原后 dumpsys meminfo Graphics 首轮/峰值/末轮 MiB，Chrome GPU 702/736/713，ASL 图形进程 628/665/628，关浏览器后 ASL 349。KWin 独立统计为 0，无法量化，共享内存不可直接相加。
+
+## 2026-12-17 · 隔离 KDE 的 KWin 原生 G2 对照
+
+小米平板用户 11，沿用已安装的 0.1.16 测试环境，G2 ICD 与 0.1.17 APK SHA-256 一致。保留外层启动和 GBM 设置，仅在 Plasma 会话环境选择 ICD。这里的原生指 KWin OpenGL 经 Zink 直接使用 PanVK，仍有外层 ASL 合成。通过 /proc 映射和 KWin supportInformation 区分 MESA_PANVK 与 ARM_PROPRIETARY。
+
+- 仅换成 aef52ed 的历史 G2 库，复现停在启动页。KWin 主线程 do_sys_poll，ksplashqml 在，plasmashell 未启动。会话日志依次出现 zink: could not create swapchain、X11 Unsupported extension、XIO :0。日志共享，尚不能指定失败的是哪个进程或单一上游提交。
+- 927435d 多轮进入桌面，去掉额外 ZINK_DEBUG=norp 也成功。G2 两次录屏 600、599 帧，MaliBridge 319 帧，缩至 180×120 的全图平均灰度 87–88，任务栏左侧采样无突变。短测日志未发现 0x88 或 VK_ERROR_DEVICE_LOST，不覆盖所有局部闪烁。
+- 同一 G2 客户端 vkcube --wsi wayland --width 1050 --height 705 --c 2100。关闭录屏，CPU 按约 12 秒 /proc/stat 进程时钟差值，单核 100%。桌面层按 SurfaceFlinger --latency 第二列去重计时，非逐帧物理屏校验。Graphics 为 dumpsys meminfo 单次快照，不能直接累加为独占显存。
+
+| KWin 后端 | 客户端 fps | 桌面层更新/s | KWin / 桥服务 / ASL x11 CPU | 对应 Graphics MiB |
+|---|---:|---:|---|---|
+| G2 | 89.48 | 73.39 | 41.9% / 0.1% / 39.2% | 269 / 0 / 354 |
+| MaliBridge | 109.83 | 97.29 | 30.8% / 25.6% / 43.1% | 0 / 366 / 355 |
+
+另一次带短录屏的窗口测试，桌面层分别为 73.69 和 91.01。原生 G2 更新率回退，保留正式版 KWin 使用 MaliBridge，应用使用合格 G2 的策略。后续对齐 KWin 的 Zink WSI blit、提交栅栏与外层采样，不跳过同步。已移除隔离启动脚本和历史库。
+
+## 2026-12-17 · GPU API 对照与顶点存储
+
+隔离用户 11，G2 Ultra MC16，Manet c6ffbdc5 与 G2 927435d，Zink 26.3.2。通过 ADB 部署启动脚本片段与 desktop-client，未覆盖正式 APK。测试代码见 [vertex-storage.c](../dependencies/runtime/gpu/diagnostics/vertex-storage.c)。在 KDE 的 Xwayland 编译运行，附加 visible 参数保留光栅化。
+
+- Manet 默认 vertexPipelineStoresAndAtomics=false，GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS=0。仅在识别到已验证设备的 Manet 路径使用驱动的 pan_enable_vertex_pipeline_stores_atomics 选项，保留 PAN_ARCH >= 13 限制和显式关闭值。开启后 Vulkan 返回 true、Zink 返回 16。8 次各 1024 点的 SSBO 写回逐值一致，原子计数 8192。手动 MANET 桌面客户端和融合配置函数均通过，未覆盖完整融合应用启动。KWin 维持 MaliBridge。
+- AUTO 桌面客户端仍为 G2。单次 1024，8 次无中间屏障 8192，带屏障连续三次 15360，每次 glFinish 为 16384。数值写回正常。调用次数仅作诊断，需 Vulkan 原生对照确认是否为重复执行及规范影响。未跳过同步。
+- 两驱动枚举差异待逐项功能验证，不能用扩展数推断。Manet 缺少 transformFeedbackDraw、transformFeedbackQueries、geometryStreams、pipelineStatisticsQuery、robustImageAccess2 和 descriptor heap。MSRTSS 因历史队列故障保持禁用。G2 未暴露 Manet 枚举的加速结构、光追管线、光线查询、片段着色率和 shader object。以上仅为候选缺口，不代表硬件都支持。
+
+## 2026-12-17 · G2 延迟顶点着色重复写入与 API 功能验收
+
+小米平板用户 11，KDE，应用 ICD 分别指定 G2 927435d + ASL IDVS 修复、Manet c6ffbdc5 + 顶点存储开关。KWin 继续用 MaliBridge。使用已安装的隔离系统及独立 ICD，未替换主用户 APK。
+
+- 旧 G2 原生 Vulkan 单渲染区、逐次拆分、绘制间屏障、含尾屏障四组都是 8 × 2048。每个顶点有独立计数槽，8192 个槽均重复写入。Zink 分绘制计数为前七次各 2048、最后一次 1024。单独去掉屏障不能解决原生问题。
+- G2 在 v15 无条件选 deferred IDVS。参考 [Manet 的 idvs_shading_mode](https://github.com/DsoTsin/mesa-manet/blob/c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c#L4931-L4950) 的写入限制，按实际执行变体的 writes_global 选择 early IDVS，覆盖直接与间接绘制。补丁沿用 Mesa 源文件的 MIT 许可。无全局写入的着色器保留原路径。未删屏障。对照重编只改变该条件，原生四组均 8192，缺失和重复均 0，Zink 八次各 1024。尚未单独追踪 Zink 最后一次的内部批次边界。
+- 隔离工具链的共享库链接不完整时，静态 XCB 组合可打开原生 XCB 窗口，但 GLX 交换链失败并报 BadLength。相同目标文件动态重链后通过。正式脚本校验共享库依赖，错误时停止打包。
+- 干净重编 SHA-256 为 9948ea5e62209c5b8aa4dc0a3245709b6538e44d4a182d9e2c309c527092dbe1。两套驱动各重复 3 次原生测试，均无重复或缺失，GLX 交换及 vkcube Wayland、XCB 各 90 帧退出码 0。Manet 仍有旧 kbase ioctl 警告。Gradle assembleRelease 通过，解包核对 ICD、x11-session、desktop-client 一致。更新图形安装标识，未重跑完整初始化或覆盖升级。
+
+| 接口 | 实测驱动 | 检查与结果 |
+|---|---|---|
+| 顶点 SSBO 和原子操作 | 两者 | 16 个存储块，8 × 1024 计数正确 |
+| 管线统计 | G2 | IA 顶点数及 VS 调用均为 8192 |
+| 变换反馈、流查询、按字节数间接绘制 | G2 | 查询 3/3，12 字节，首次和间接均 7、8、11 |
+| 几何着色器非零输出流 | G2 | stream 1 查询和捕获通过 |
+| robustImageAccess2 | G2 | RGBA32UI 有效位置正确，左右越界都读零 |
+| Descriptor Heap | G2 | 存储缓冲描述符写入、绑定、着色器映射和四组读回通过 |
+| MSRTSS | G2 | 4× 解析至单采样图像，256 个像素全部匹配。Manet 仍禁用 |
+| 可变着色率 | Manet | 16×16 画面 1×1 和 2×2 分别执行 256 和 64 次片段着色 |
+| 加速结构、Shader Object、光线查询 | Manet | 三角形 BLAS 和 TLAS 创建，计算着色器对象查询分别命中、未命中 |
+| 光追管线 | Manet | 光线生成、最近命中、未命中、着色器绑定表及 vkCmdTraceRaysKHR 返回 1、2 |
+
+这些是按驱动验收的功能子集。没有跨驱动拼接单个逻辑设备，也没有把另一驱动独有的能力位强行打开。未做 CTS 认证。参见 [复测脚本](../dependencies/runtime/gpu/diagnostics/check-graphics-api.sh)。
+
+### 2026-12-17 · V15 两套 ICD 交叉验收
+
+小米平板隔离用户 11，KDE 保持原合成后端。每次显式指定一个候选 ICD，运行 [check-graphics-api.sh](../dependencies/runtime/gpu/diagnostics/check-graphics-api.sh)。测试针对应用侧 Vulkan 和 Zink，未切换 KWin 本身，未做性能对比或完整 CTS。
+
+| 核对项 | G2 927435d + ASL | Manet c6ffbdc5 + ASL |
+|---|---|---|
+| 着色器对象，SPIR-V 与二进制重载 | 新增，通过 | 通过 |
+| 管线分片率，16×16 区域 | 新增，通过 | 通过 |
+| robustImageAccess2，1×1 RGBA32UI | 通过 | 新增，通过 |
+| 变换反馈查询，流 0 | 通过 | 新增，通过 |
+| 字节计数间接绘制 | 通过 | 新增，通过 |
+| 几何流（点输出） | 通过 | 新增，通过 |
+| 管线统计 | 直接、间接和混合查询通过，阶段覆盖有限 | 未开放 |
+| 描述符堆 | 存储缓冲通过 | 存储缓冲与加速结构通过 |
+| MSRTSS | 按需分配，2/4/8/16× 通过 | v15 按需分配，2/4/8/16× 通过 |
+| 加速结构、光线查询和追踪管线 | 缺少 BVH 构建、遍历和命令实现 | 命中、未命中均通过 |
+
+G2 首次加入管线速率时，Bifrost 遇到 load_frag_shading_rate 崩溃。实现 primitive flags 位 11 到 8 的读取后，1×1、1×2、2×1、2×2 的实际执行次数依次为 256、128、128、64，速率码为 0、1、4、5。仅新增管线级速率，未开放图元和附件速率。两侧顶点原子四种屏障组合各 8192，漏算和重复均为 0。图像左右越界写后中心仍为 (1,2,3,4)，越界读取为零。反馈查询为 3/3，12 字节，值为 7、8、11。查询单测跳过间接绘制，两套 ICD 另测间接绘制通过。
+
+两侧 Wayland 和 XCB 各跑 vkcube 45 帧，四次退出码均为 0。Manet 仍有 CS_QUEUE_GROUP_CREATE ioctl 警告。未逐帧检查窗口像素。Release 未签名包内两份 ICD 的 SHA-256 与隔离测试及 mesa-assets.json 一致。G2 通过 graphicsBuild 更新，Manet 由 GraphicsBackend 按 APK 更新时间重新部署。未覆盖主用户。当前仍需保留两份 ICD。
+
+#### Manet 字节计数间接绘制
+
+隔离用户 11 在同一条命令缓冲中捕获、同步并调用 vkCmdDrawIndirectByteCountEXT。Manet 用计算队列在 GPU 上转换字节计数，再把完整绘制命令交给顶点队列。两套 ICD 的计数均为 12 字节，步长 4，偏移 0、4、12 的二次捕获分别为 (7,8,11)、(7,8,0)、(0,0,0)。写入与生成的图元查询均为 3。两套完整探针返回 0。Manet 本次变更仅在 v15 启用。
+
+几何着色器的流 0 另测 gs0。原 Manet 间接几何绘制跳过反馈，新版在 GPU 的光栅参数块就绪后读取索引地址和数量，直接和间接捕获均为 (7,8,11)。隔离试开 geometryStreams 时，去掉间接绘制仍观察到流 1 查询 0/0，G2 对照为 3/3。Manet 的 poly_nir_lower_gs.c 在 lower_vertex_output_instr 中丢弃非零流，查询状态也只保留一份。该轮正式构件限制为单流，后续复测见下。未单独验证细分后接几何着色器的组合。
+
+#### Manet v15 多流点输出
+
+G2 对照，隔离用户 11。为每条流分配独立的索引区，保留原交错顶点编号，流 0 供光栅化。按变换反馈缓冲所属流选择写入目标，分别累计查询和偏移。直接、间接流 1 均捕获 7、8、11。一次绘制同时输出流 0 和另一条流（逐次使用 1、2、3），流 0 始终 3/3、12 字节，另一条 2/2、8 字节、101 和 103。流 1 容量限制为 4 字节时，查询 1/2，只有 101 写入，流 0 仍为 3/3。两个 ICD 的完整功能脚本返回 0。不声明多流线、三角形或可选光栅化流。未覆盖完整 CTS。
+
+#### 2026-12-17 隔离用户 11，Vulkan API 互补
+
+- G2 开启统计后直接绘制返回 8192/8192，原间接绘制返回 0/0，着色器实际执行 8192 次。修复后在 GPU 上读取间接记录，四种屏障组合均为 8192/8192，漏写和重复均为零。混合查询的计算调用数和原子写入分别为 56/56、104/104、152/152、200/200。仅覆盖非索引点绘制和计算，未据此声明索引复用、重启、几何输出、裁剪和片段统计准确。
+- 两侧按图像、采样档位共享内部缓冲，在首次录制对应附件时绑定，销毁图像时释放。1364×669 RGBA8 的 G2 对照组预估与创建后查询均为 115388416 字节，修复后两侧均为 4427776，与未加 MSRTSS 标志的基线一致。16×16 从 36864 降至 4096 字节。以上为初始需求，不含使用后追加的缓冲。2×、4×、8×、16× 各三次解析，每次 256 像素全部匹配。未解除 Zink 独立保护。
+- Manet v15 描述符堆存储缓冲四组各 8192 次，普通查询、堆内 TLAS 地址查询、光追管线均返回 1,2（命中、未命中）。两侧 check-graphics-api.sh 返回 0。未做完整 CTS，未覆盖所有图像与采样器组合。Manet 仍缺管线统计，G2 仍缺光追，不能删除任一 ICD。
+
+#### 管线统计的独立负例
+
+在 check-graphics-api.sh 的编译目录内运行以下附加用例，需选中相应 ICD。主脚本通过不代表这两项通过。
+
+- G2 的 `./probe stats-fragment` 返回 1。16×16 满覆盖下 1×1、1×2、2×1、2×2 的片段着色器原子写入为 256、128、128、64，四个片段查询均返回 0。未将估计值移植给 Manet。
+- Manet 的 `./probe region` 固定 1×1 着色率，1、3、5、7 边长的正方形原子写入分别为 1、9、25、49。ARM 区域计数器 0x10024 分别为 1、4、9、16，与光栅四像素组数相同。本用例返回 0 只验证实际写入量。不能用固定乘数还原有效写入，也未验证查询区间跨越渲染批次、辅助调用或提前深度测试的统计语义。
+- 本地未签名 Release 的 Manet SHA-256 为 `10574fd044c73956e0926b979e877ec4434238c0850a6113d71da5c50a78e334`，G2 为 `c6094f8c2cecce22549aa6f8c99f5aa07c7dab48f08763cfb347013d4086511e`。两者与隔离实测文件及资源清单一致。Manet 的七个补丁对固定上游源码按构建顺序逐个零模糊应用通过。
+
+### 2026-12-17 · Manet / G2 流水线统计隔离验收
+
+平板用户 11，关闭 Mesa 着色器缓存，分别指定单个 ICD。候选补丁位于
+`dependencies/runtime/gpu/diagnostics/experimental-{manet,g2}-stats.patch`，
+以当前两套已打补丁的驱动为基线。Manet 的 GPU 查询拷贝参考 JimVulkan/mali-panvk
+6dc24ce 的 csf/panvk_vX_cmd_query.c（Mesa MIT）。未接正式构建。
+
+- QA270 → 271：渲染过程中结束片段查询时，CPU 读回正确，但 GPU WAIT 拷贝可能读到 0。
+  两端在复位及等待拷贝前同步片段队列的延迟发布，32/64 位拷贝及 CPU 结果一致，可用位均为 1。
+- QA276 → 277：Manet 预处理后插入顶点统计得到 16384，应用计数为 8192。
+  改在 pan_postprocess_nir 前插入，直接、间接及混合查询的 IA 顶点与 VS 调用均为 8192，
+  计算调用依次为 56、104、152、200。候选库 SHA256 为 78a320221c7689e950647f3e6c3de62bfe780c93808a3488fbd4bba8fba63b19。
+- QA279：两端运行 `ASL_TEST_PIPELINE_STATS=1 bash check-graphics-api.sh manet` 或将最后参数换成 g2 均通过。
+  16×16 区域四档片段着色率得到 256、128、128、64。渲染内只统计第一次绘制得到 1、9、25、49。
+- 尚缺几何、裁剪、细分阶段完整统计及索引重启等边界验证。需验证未开启查询的着色器行为和缓存复用。
+  G2 光追仍缺失。以上结果不能作为完整 Vulkan 一致性或单驱动替换依据。
+
+#### QA280–284 · 索引图元重启
+
+在各自的 experimental-*-stats.patch 后应用同目录的 experimental-*-restart.patch。
+平板用户 11 上，stats-restart 每次绘制从 firstIndex=1 开始，两个 512 顶点的三角带中间插入一个重启索引，重复绘制 8 次。
+原先两端按原始索引数量统计为 8200 顶点、8184 图元。改为读取索引并分段后，16/32 位直接和间接绘制均为
+8192 顶点、8160 图元，顶点写入无缺失、无重复。QA284 打开 ASL_TEST_PIPELINE_STATS 后两端完整脚本通过。
+仅隔离验证。未覆盖 8 位索引、大规模索引缓冲和间接计数绘制。当前单线程分段扫描在大绘制下有长时间占用 GPU 的风险。
+
+#### QA288–294 · 几何着色器调用和输出图元统计
+
+隔离用户 11，在 experimental-*-stats.patch 和 experimental-*-restart.patch 之后依次应用对应驱动的 experimental-*-geometry.patch。
+Manet 在 Poly 克隆动态输出计数着色器后记录主阶段的调用与有效图元，避免辅助执行重复统计。
+G2 在排除超出实际绘制范围的线程后计数，按发射点或有效条带长度累加，查询结束保留 GPU 写入的两个槽位。
+
+| 实测项目 | Manet | G2 |
+| --- | --- | --- |
+| stats-geometry 动态点输出 | 3 次调用，4 点 | 3 次调用，4 点 |
+| 变换反馈回读 | 16 字节，7、9、10、11 | 16 字节，7、9、10、11 |
+| stats-strip 无变换反馈，三角带分别发射 4、5、4 顶点 | 3 次调用，7 个三角形 | 3 次调用，7 个三角形 |
+| QA294 关闭着色器缓存并启用 ASL_TEST_PIPELINE_STATS=1 | PASS | PASS |
+
+QA293 测试部署通配符未展开，未运行新增着色器，QA294 使用显式文件名重新部署。
+尚未覆盖多流几何统计、间接绘制、与曲面细分联用或缓存跨版本复用。候选补丁未进入正式构建。
+
+#### QA295–302 · 曲面细分流水线查询
+
+在对应 experimental-*-geometry.patch 后应用 experimental-*-tess.patch。平板隔离用户 11。
+测试在控制着色器每个面片的第 0 次调用累加一次，在求值着色器每次执行时累加一次，独立读回 SSBO 对比 Vulkan 查询结果。
+
+- QA295/296：Manet 两个统计槽均为 0。G2 按输入控制点数估算求值次数，等级 1 刚好吻合，等级 2 单面片查询为 3，着色器实际为 18。
+- QA301：按面片序号循环设置等级 1、2、3，依次绘制 1–4 个面片。Manet 求值次数为 3、10、22、25，G2 为 3、21、60、63。两端面片数与求值次数逐项等于各自着色器 SSBO。G2 按细分索引执行，Manet 的执行次数不同，此项未比较光栅化像素。
+- QA302：ASL_TEST_PIPELINE_STATS=1，禁用着色器缓存，Manet 和 G2 的 check-graphics-api.sh 均返回 0。仍须验证裁剪计数、组合查询及缓存兼容，暂不发布。
+
+#### QA303–309 · 组合查询和磁盘缓存
+
+平板用户 11。在 G2 的 experimental-g2-tess.patch 之后应用 experimental-g2-stats-sync.patch。
+stats-packed 将 IA 顶点、IA 图元、TCS 面片、TES 调用放入同一次查询，对照 CPU 64 位读回和 GPU 32/64 位拷贝与可用位。
+stats-geometry、stats-strip 同步增加了 GPU 拷贝检查。
+
+- QA303–305：G2 可用位为 1，CPU 读到 63 次求值，GPU 两种拷贝都为 0。单独等待计算队列未解决。Manet 通过。
+- QA306–307：G2 在发布几何和细分统计前加入顶点队列到计算队列的依赖。两端三项测试均通过，首轮与缓存命中复跑结果一致。G2 更新后首次组合查询 0 命中、6 未命中，再跑 6 命中、0 未命中。
+- QA309：同一隔离缓存目录连续两轮运行 ASL_TEST_PIPELINE_STATS=1 的 check-graphics-api.sh，Manet、G2 各两次返回 0。未验证任意旧版本缓存迁移。
+- 候选库 SHA256 为 Manet c85f82ad7dcf20bcf9da0972811a5c97693fa3ccb0c4dc8536f5ba68625c14d3，G2 98b72e9bee967af20009045fd7250a3f63c0cf03ae6718715118253b9a613c31。未进入正式构建。
+
+#### QA311–315 · 正式库到候选库的缓存兼容与裁剪负例
+
+隔离用户 11，显式指定单个 ICD，使用同一临时 MESA_SHADER_CACHE_DIR 和相同 vertex-storage.spv。
+旧库执行 `./probe plain - old.bin`，再用候选库执行 `./probe stats old.bin next.bin`
+和 `./probe stats next.bin repeat.bin`，每次校验输出缓存头 UUID、四种屏障下的逐顶点写入和计数。
+
+| 驱动 | 正式库 UUID | 候选库 UUID | 旧缓存大小 |
+| --- | --- | --- | --- |
+| Manet | 840786843b4cbba1adb4da72153755b5 | f8dbc1c4c83e78804dfc58132c515f3c | 11932 B |
+| G2 | c637fa94e1502a4e71555d8899f224f3 | 6b11addfb269a76be41757d54e5f76ed | 23892 B |
+
+两端首次传入旧缓存均有 2 次磁盘未命中，复跑无磁盘查询。两次测试各 24 组顶点写入均无遗漏、无重复，候选库计数均为 8192/8192。只覆盖当前正式资产到 QA309 候选库的这条升级路径。
+
+QA312 新增 ASL_TEST_CLIPPING=1 单独验收项，当前两端均失败。可见三角形 66 个片段，近面外、远面外、右侧外各 0 个片段。
+Manet 四轮裁剪输入/输出均 0/0，G2 均 1/1。片段计数仅用来核对场景，不用于推算裁剪数量。
+未发现可直接复用的逐查询裁剪计数接口，不将全局性能计数器当成查询结果。暂不启用候选统计补丁。
+
+#### QA317–326 · 直接绘制的裁剪统计（隔离候选）
+
+在 QA309 的补丁序列后使用对应的 experimental-*-clip.patch。着色器保留裁剪前位置，
+顶点队列完成后由计算队列对齐次坐标做六平面裁剪。测试通过 ASL_TEST_CLIPPING=1 和 ASL_TEST_PIPELINE_STATS=1 一起运行。
+
+| 场景 | 两端输入/输出图元 | 两端片段写入 |
+| --- | --- | --- |
+| 完全可见 | 1/1 | 66 |
+| 近面外、远面外、右侧外 | 各 1/0 | 各 0 |
+| 一个顶点在近面外 | 1/2 | 51 |
+| 两个顶点在近面外 | 1/1 | 15 |
+| 三实例，中间实例在外 | 3/2 | 132 |
+| 三实例，末实例切成两片 | 3/4 | 183 |
+
+QA318 Manet 的 Kraid 拒绝 load_vertex_id_zero_base，改用顶点 ID 减 firstVertex。
+QA323 两端原有 XFB 测试崩溃。QA325 排除 XFB 与非 IDVS 变体后，平板用户 11 开缓存连续两轮两端均 PASS。
+Manet SHA256 为 11f30c64c8a2178fa7a61ab305a3eb27e4c127c29ab4ce073744f03ba70be810，G2 为 5252293d4f66e3e2f9d1ad64c09a37676801dca2b8cdfd5b0c419c81f653a572。
+
+仅验证直接非索引三角形列表。仍缺索引、间接、条带、GS/TES、用户裁剪面和非默认深度裁剪等路径。
+排除变体未写入位置时不能消费暂存区。单线程裁剪和大绘制临时分配需处理，禁止按完整能力发布。
+
+### QA328–331 直接索引裁剪统计（隔离验证）
+
+在两端 experimental-*-clip.patch 之后应用对应 experimental-*-clip-indexed.patch。
+按索引数量建立 GPU 查找表，位置写入使用首次出现的槽，裁剪按原始顺序重放。重启标志独立处理。
+ASL_TEST_CLIPPING=1 新增 stats-clip-indexed，使用 firstIndex=1、负 vertexOffset、firstInstance=5、
+16/32 位稀疏索引、哈希碰撞及重启后复用同三个顶点。八组输入/输出图元计数分别为
+2/2、2/0、2/0、2/0、2/4、2/2、6/4、6/8，最后一组两端均有 366 个片元调用。
+用户 11 实机 QA329 单项通过，QA330 两轮图形检查均通过，QA331 核对两端日志。
+Manet SHA256 60c60c4c3e4be1707794c2c27e3615833eb6d3655d48c3c3e49a07f51c2e9c3f，
+G2 SHA256 9d370f86e0671193b84b022869a48ec30398faa9863ad257dc959e84c0dbb1f4。
+
+仅覆盖每个重启段一个三角形。未验证长条带和 8 位索引。间接绘制、GS/TES、
+未插桩变体的暂存区保护、计算预处理与索引生产者的同步仍待处理。保留隔离补丁，正式包不启用。
+
+### QA332–336 着色器变体与长条带（平板用户 11）
+
+在两端 experimental-*-clip-indexed.patch 后应用 experimental-*-clip-variant.patch。
+编译时只在插入位置写入时标记硬件变体，序列化该标志并更新缓存 UUID。未标记的变体不分配裁剪暂存区。
+ASL_TEST_CLIPPING=1 增加 8 位索引的 130 顶点条带。三种绘制各 8 组，同时核对统计和片元计数。
+QA334 两端各两轮 check-graphics-api.sh 通过，包括 XFB 和 Zink 原子累加 8192。
+长条带最后一组为 384/512、23424 次片元调用。QA336 两端各两次单测均命中磁盘缓存 4 次，未命中 0 次。
+Manet 仍报告 CS_QUEUE_GROUP_CREATE 0xc078803f 返回 ENOTTY，测试未中断，尚未核对回退路径。
+Manet SHA256 3fc01eb916a76bbd8ba8d290e12e8f7b716e860518fa633b26866f88830ccb0a，
+G2 SHA256 13ac915635e5c21c11d8bf3290a166a6ff8876ab7e70d1b02ae59a373da3b9df。
+仍需验证设备端生成索引的同步、间接绘制、GS/TES 及 XFB 同时启用裁剪统计。未合入正式驱动。
+
+### QA337–342 GPU 生成索引与跨队列同步（隔离）
+
+在 experimental-*-clip-variant.patch 之后应用 experimental-*-index-sync.patch。
+目标索引区先填重启标记，再由计算或片元着色器写入真实索引。应用仅声明写入到索引读取的屏障。
+QA337 计算生产者两端通过。QA338 测试程序重复销毁模块，修正后 QA339 仍复现两端首组
+裁剪统计 0/0、片元 132，期望 2/2。顶点队列已等到片元写入，计算预处理未继承该依赖。
+QA340 在计算读取前接入顶点队列等待后，两端均通过。QA341 单独查询输入装配，
+Manet 首组 0/0，G2 为正确的 6/2。Manet 补齐重启索引统计的独立等待，裁剪预处理已有等待时复用。
+
+QA342 用户 11，ASL_TEST_CLIPPING=1 和 ASL_TEST_PIPELINE_STATS=1，连续两轮两端通过。
+三实例末组裁剪 6/8、输入装配 18/6，片元 366。Manet 的队列创建 ENOTTY 警告仍在。
+Manet SHA256 287c557c38d981d541ddbe492a28e7999da8d803aee91731ab5500e0998ec1f0，
+G2 SHA256 8f11fd907025385ba1ff67c55aafec057442723e669b03a228bbf29f8a7e465a。
+覆盖同一命令缓冲内的直接索引绘制。间接、跨提交和 GS/TES 等组合仍未验收，未发布。
+
+### QA343–346 同队列跨提交和单条间接绘制（隔离）
+
+QA343 片元着色器写索引并在第一次提交发出二值信号量，第二次提交只在 VERTEX_INPUT 阶段等待。
+两端直接绘制均通过。QA344 换成单条索引间接绘制后，输入装配和片元正确，裁剪统计全为 0/0。
+原因是录制时直接跳过间接命令。两端在 experimental-*-index-sync.patch 后应用
+experimental-*-clip-indirect.patch，GPU 执行时读取记录的数量、实例数及 firstIndex，生成位置缓冲头和索引映射。
+QA345 末组输入装配 18/6，裁剪 6/8，片元 366。QA346 非索引间接命令后追加零实例绘制，
+末组裁剪 3/4，片元 183。用户 11 两轮 check-graphics-api.sh 两端均通过，Zink 原子累加 8192。
+Manet SHA256 59c9b8fd0775f8669078e5020460665d4500c78396cebf35dc6d3d60f3270785，
+G2 SHA256 deeb4477e80022b8292bba241f32cb6ec1848e7361158e38902c74cbefde977a。
+
+间接命令由 CPU 填写，GPU 生成索引。仅验证同队列、单条命令。每条间接命令固定预留 16384 个位置，
+顶点或索引数乘实例数超过容量时漏计，多记录、动态计数、跨队列、GS/TES 未验收。不得作为完整能力发布。
+
+### QA347–351 多记录间接绘制与动态计数（隔离）
+
+两端在 experimental-*-clip-indirect.patch 后应用 experimental-*-clip-multi.patch。
+保持一次多记录绘制，计算队列为各条记录生成位置偏移和索引表，顶点阶段按 DrawID 读取。
+QA348 用 CPU 填写命令，QA350 改为先由片元着色器写入索引、四条 24 字节步长的命令及计数。
+后一次提交在 DRAW_INDIRECT 和 VERTEX_INPUT 等待。中间空记录仍占用 DrawID，第三条以
+DrawID=2 和 InstanceIndex=8 控制输出。两端固定三条命令首组 3/3、198 片元；
+计数 12 限制到 4 时 4/4、264 片元，计数零时 0/0、零片元，计数 3 末组 7/9、432 片元。
+用户 11 上 QA351 两端各两轮 check-graphics-api.sh 通过，Zink 原子累加 8192。
+Manet SHA256 09814f6e2529fc449b8fd27e72c6fd1afc4e43248cddd7d7739e359a4f325e14，
+G2 SHA256 a6cb41b2cd45e8f5b7b4955c5de5169b779e88b24281306d5d3b5e90876360a2。
+当前 16384 个位置由一次间接绘制的所有记录共享，超过剩余容量的记录会漏计。
+未验证跨队列、GS/TES 裁剪及完整 CTS，禁止按完整查询能力发布。
+
+### QA352–359 双图形队列（仅此项合入正式构建）
+
+用户 11 实机 QA352 枚举图形队列族 0，Manet 为 2，G2 为 1（flags=7）。
+G2 原有 alloc_wls 在设备只有一条队列时共享工作组内存，多队列时使用各命令缓冲的分配。
+panvk-g2-dual-queue.patch 移除 v15 kbase 的单队列特例，按原有 v10+ 分支提供两条队列。
+
+QA353–355 两端各创建两个独立 VkQueue。队列 1 写索引、绘制记录和计数，队列 0 等待二值或
+时间线信号量并绘制。时间线也覆盖先提交等待再提交信号，逐轮核对计数器。
+两队列不相互等待的计算测试交替提交顺序，每轮核对 8192 个结果，共 32 轮。
+这验证了读写正确性，未测量硬件是否并行执行。
+
+QA357 从正式归档和正式补丁清单干净构建，未加入 experimental-*。
+QA358 ASL_TEST_DUAL_QUEUE=1，两轮 G2 图形回归通过，双队列三个绘制用例末组均为 432 片元。
+正式资产 SHA256 ecc4c19754261cd7f0b39a1e301589c753ff74a911ada331ab62039659545fa8。
+更新 mesa-assets.json 和 graphicsBuild api4，沿用 sharedRuntimeFiles 安装路径。未重装主用户。
+QA359 隔离版另开 ASL_TEST_CLIPPING=1 ASL_TEST_PIPELINE_STATS=1，两端各两轮通过。
+只验证同一队列族的跨队列提交，未覆盖不同队列族所有权转移或完整 CTS。
+
+### QA360–364 曲面细分后裁剪统计（隔离）
+
+QA360 两端均绘制 28、56、84、112 个片元，裁剪查询却全为 0/0。
+在 experimental-*-clip-multi.patch 后应用 experimental-*-clip-tess.patch。
+G2 在顶点队列使用 TES 按索引顺序生成的位置，按实际生成数量排除填充槽。
+Manet 在 TES 转为硬件顶点阶段后使用细分器输出的索引和间接绘制记录，复用裁剪前后处理。
+两端 TES 评估次数不同，不能按评估次数统一推算三角形数。
+
+QA361–363 三角形等距细分，等级循环 1、2、3，累计 1、7、20、21 个图元。
+奇数编号曲面移出近裁剪面后，输出为 1、1、14、14，末组片元由 112 降至 56。
+用户 11 QA364 两端各两轮图形检查通过，开启管线统计、裁剪和双队列测试。
+Manet SHA256 7dc144b28081d06ea6b6ea24f19d299f77793e1b9bf03362c2d0b80a9d968a53，
+G2 SHA256 9fe1cec8e2fbfa57bfb52abb138fe816a56088ae2bc463ab0cd76962655cf243。
+尚未覆盖 GS、四边形、等值线、超容量和非默认裁剪状态，未合入正式驱动。
+
+### QA365–370 · 隔离用户 11 的几何与细分裁剪统计
+
+QA366 两端均有片元输出，几何着色器裁剪计数却始终为 0/0。Manet 改为使用视口变换前的坐标及实际索引数，G2 从生成的列表读取位置并跳过重复索引填充。补丁 experimental-{manet,g2}-clip-geometry.patch 接在 clip-tess 后，仅用于隔离构建。
+QA369 三角形条带可见、完全裁掉、无输出、部分裁剪四组累计结果均为 1/1、2/1、2/1、3/3，片元数 66、66、66、117。QA365 四边形末组 30/20，等值线末组 15/10。
+QA370 两端各两轮通过，包括双队列和 Zink 原子累加 8192。Manet SHA256 dea985009ed8db7ec8251ffe594d45e79c613fcb31978a9d80361d6d6b608203，G2 SHA256 1acc8a61f63c653b26eb1d5fc9cc72f11e70c026e7704d594ebb18b3c7b3f49a。
+仍需验证 GS 点和线、间接绘制、TES 串联 GS、超容量及非默认裁剪状态。G2 当前跳过 GS 点统计。未启用正式版管线统计。
+
+### QA371–377 · G2 几何着色器点列表填充修复
+
+平板隔离用户 11。QA371 声明最多 5 个点、实际只发射 1 个时，G2 的片元原子计数为 5，Manet 为 1。未使用槽指向首个点，该点被写入后填充也参与光栅化。G2 在生成的点列表中使用重启索引跳过空槽，普通应用索引不变。
+QA372 两端点和线统计均通过。QA373 两轮包含空输出、完全裁掉、单点与满 5 点输出，累计裁剪 7/6，片元 6。额外统计补丁 experimental-g2-clip-points.patch 在 clip-geometry 后应用，仅供隔离验证。
+QA376 从正式源码包重编，仅加入 panvk-g2-point-padding.patch。QA377 两轮关闭实验性统计，raster-points 均得到 1、1、1、6，双队列 WLS、图形同步、原子累加 8192 和 G2 基础回归通过。正式资产 SHA256 58450185a66e8105ecdc0afcea9c40c81b1531a3bd2b763bd8c539d5e3da0758，graphicsBuild api5。仍需验证间接及细分串联几何输出，未宣称完整 CTS 通过。
+
+### QA378–384 · 间接绘制、细分串联几何与深度钳制
+
+隔离用户 11。QA378 单阶段间接绘制两端共 12 组通过，QA379 细分串联透传几何着色器的直接和间接绘制共 16 组通过。通过 vkCmdUpdateBuffer 在命令流中写入绘制参数，核对裁剪前后数量和片元原子计数。QA380 复制着色器时通配符未展开，改用显式路径后 QA381 两端各两轮通过。
+QA382 深度钳制开启时两端仍按六个面计算，索引绘制实际 132 个片元却报告 2/0。experimental-{manet,g2}-clip-depth.patch 跟随当前深度裁剪状态，关闭深度裁剪时保留 XY 四个面。QA383 非索引及索引均通过，QA384 扩展至间接绘制，常规检查两端各两轮通过。
+单独失败项 ./probe stats-clip-capacity depth-clamp 在两端分别得到 5461/5461、0/0、1/1，片元 360426、360492、66。第二项需 16386 个位置，超过 16384 时 helper 跳过整条记录，期望 5462/5462。该失败用例单独执行，未计入通过项。管线统计仍仅在隔离版启用。
+
+### QA385–387 · 间接绘制裁剪统计容量
+
+隔离用户 11。experimental-{manet,g2}-clip-heap.patch 接在 clip-depth 后。首次遇到需要间接裁剪统计的绘制时，按命令缓冲区申请 128 MiB 地址空间，请求 ALLOC_ON_FAULT，在 reset 和销毁时释放。GPU 按实际有效记录计算位置总数，再紧凑排列索引表。没有测量实驻页数。
+QA386、387 原失败项 5462/5462、360492 片元，两端一致。QA387 新增 32/16 位索引和重启，三次依次 10922/10922、10924/10924、2/2，片元 720852、720984、132。两项已加入 ASL_TEST_CLIPPING。含深度钳制、阶段组合、双队列的检查两端各两轮通过。
+Manet SHA256 2db8ac370b35d591747ab9016755f1d23134f1950993141aa919d79447a485fb，G2 SHA256 d9b842f9c10ddb5aead71bd9e52dd88f760dcbd188b487d9e92556fb574cbdc6。
+仍有上界：扣除命令头和裁剪暂存后每位置预留 16 字节，有索引时按 36 字节估算。超出堆上限的记录仍会跳过。尚未验证同时提交同一命令缓冲区的隔离性、用户裁剪面和超大批次；统计补丁暂不进入正式构建。
+
+### QA388–399 · 整数指令与 maintenance11
+
+用户 11 隔离环境，两套实验 ICD 的 vulkaninfo 枚举差集显示 G2 多报 VK_INTEL_shader_integer_functions2 和 VK_KHR_maintenance11。枚举差集仅作定位。Manet 还独有光追、张量、部分着色率等能力。
+QA393 Manet 只打开整数功能位时 Kraid 在 imul_32x16 崩溃，G2 通过。QA395 在 Kraid 启用 Mesa 的 lower_mul_32x16，按有无符号提取低 16 位后相乘。QA396 从 c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca 加正式八个补丁独立构建，不含实验统计。QA397 两端正式配置各两轮，通过 spirv-as、spirv-val 后对照 CPU 检查 14 条指令、9 组输入的标量与四分量向量，每轮 630 个值，双队列 WLS 和基础图形回归通过。
+Manet 仅 v15 开放整数扩展，资产 SHA256 6b5489dbffa651baf53d222e6547dcec5b9156280ad745a2c17014e429006db2，graphicsBuild api6。参考 [Khronos 整数扩展规范](https://github.khronos.org/SPIRV-Registry/extensions/INTEL/SPV_INTEL_shader_integer_functions2.html)。
+QA399 使用 Mesa 自带头文件编译，实验 Manet 增加队列属性回填，两端首队列族最小和最优传输粒度均为 1×1×1。单队列族并发缓冲、图像和单层数组视图供非数组着色器读取通过。反向视图、独立描述符集等尚未验证，maintenance11 未纳入正式构建。[扩展要求](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_maintenance11.html)
+
+### QA400–403 · 单层视图和独立描述符集
+
+QA400 在平板用户 11 验证单队列族并发缓冲和图像、最小及最优传输粒度 1×1×1、单层数组与非数组视图双向读取、独立描述符集跳过第 0 组绑定第 1 组。原子写回每组 8192 个结果，无漏写或重复。
+QA401 在 QA396 源码基础追加第九个补丁。QA402 两端正式配置各通过两轮，未启用实验统计。复测用 ASL_TEST_MAINTENANCE11=1 和固定 Mesa 源码的 include 目录。Manet SHA256 fe7ba1355b39f98427a8e5a60554ec0969a59749b58ac92904c9aaa0b8253ee1，graphicsBuild api7。
+QA403 vulkaninfo 设备扩展名 Manet 208 个、G2 192 个，G2 独有 0 个。Manet 独有 16 个，涉及视口索引、低精度浮点、光追、张量及工具等。名称覆盖不保证功能位、限制和行为相同，以上为抽测，未跑完整 CTS。
+
+### QA404 · 顶点着色器选择视口
+
+隔离用户 11，沿用 QA402 两份 ICD。ASL_TEST_VIEWPORT_INDEX=1 开启回归。两个实例分别写 ViewportIndex 0 和 1，片段着色器按索引输出洋红和绿色，4× MSRTSS 后读取 16×16 RGBA8 图像。两份 SPIR-V 已校验。Manet 三次各 256 像素无差异。G2 的 multiViewport=1、shaderOutputViewportIndex=0，返回 77，未绘制，不能计为通过。现有 G2 的几何着色器视口变换不能直接覆盖无几何着色器的管线。
+
+### QA405–420 · G2 视口索引隔离验证
+
+- QA406–408 顶点阶段存在 ViewportIndex 变量，outputs_written 尚未反映该变量，右半屏缺 128 个像素。QA409 直接加载输出触发编译器 Unhandled intrinsic load_output，QA413 改用 nir_lower_io_vars_to_temporaries 和 nir_lower_var_copies 后恢复。
+- QA415 曲面细分求值阶段选择视口时，视口表未分配，出现 0xc1 及 VK_ERROR_DEVICE_LOST。QA416 同时考虑 TES 后不再报错，但右半屏颜色仍为索引 0。QA419 保留 TES 记录阶段的标志，避免被光栅化变体清零。
+- QA420 平板用户 11，Manet stable401 与 G2 实验版。顶点双实例正序、反序、固定右侧及 TES 单独选择左右，各三次，共 30 次 16×16 RGBA8 读回，含空白背景，全部零差异。测试配置为 4× MSRTSS。
+- experimental-g2-viewport.patch 保持隔离。尚需独立着色器对象、动态裁剪、几何着色器及正式配置回归，未在正式版声明扩展。
+
+### QA421–434 · G2 v15 视口索引合入
+
+QA421 两次绘制交换左右视口，上下各保留一圈空白，检查 16×16 每个像素。QA422 G2 的独立片段着色器没有前级编译信息，漏掉裁剪和索引传递，每轮错 96 个像素。QA423 在无法获知前级时按需传递索引，在访问裁剪表之前判断非空。QA424 几何着色器双调用通过。
+QA428 干净构建暴露 v7 编译时共享函数不可见，调整条件编译后 QA430 完成 1212 步。仅 v15 新开 VK_EXT_shader_viewport_index_layer。QA431 用户 11 两个正式配置 ICD 各通过两轮 check-graphics-api.sh，设置 ASL_TEST_VIEWPORT_INDEX=1、ASL_TEST_DUAL_QUEUE=1、ASL_TEST_MAINTENANCE11=1，未启用实验统计。脚本包含静态、动态及独立着色器视口测试。
+QA433 两端分别复测顶点正序、反序、固定右侧、TES 左右、几何着色器和不写索引的默认视口，每项三轮，42 次 RGBA8 读回全部匹配。QA434 核对 shaderOutputViewportIndex、shaderOutputLayer 均为 true，Manet 208 个设备扩展，G2 193 个，差 15 个。以上为隔离实机抽测，未跑完整 CTS。
+正式构建末尾追加 panvk-g2-viewport.patch，graphicsBuild api8，G2 SHA256 a56a8faa4e14459e5c6fdd36f885e60cb3b5ab7177cf6ab988a4b65fd7f7fb32。
+
+### QA435–444 · BF16 转换与点积
+
+G2 的 SPIR-V 前端已解析 BF16。移植 Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca 的 src/panfrost/compiler/pan_nir_lower_bf16.c（Pix Philosophy (HK) Limited，MIT，保留版权及 SPDX），在 G2 v15 编译前转换为 FP32 运算。两端的 FP32 转 BF16 均使用最近偶数舍入，单独处理 NaN。
+QA440 Manet 原转换截断时 0x7f800001 变为无穷，0x3f818000 变为 0x3f810000。QA441 修正后与 G2 均通过标量对照。QA442 G2 由正式源码和补丁独立重编。QA443 平板隔离用户 11，ASL_TEST_BFLOAT16=1，两套驱动各两轮，2/3/4 分量转换及点积各 16 组，合计 192 组。普通数值对照位模式，NaN 仅检查类别。视口、整数、双队列和 maintenance11 用例同时通过。
+QA444 Manet 208、G2 194 个设备扩展。G2 shaderBFloat16Type 和 shaderBFloat16DotProduct 开启，shaderBFloat16CooperativeMatrix 仍关闭。此项使用 NIR 转换，未验证原生 BF16 吞吐。graphicsBuild api9，资产哈希见 mesa-assets.json。
+
+### QA445–453 · G2 v15 FP8
+
+G2 具备 SPIR-V 解析和 NIR 操作码，本次补上 E4M3、E5M2 与 FP32 的双向转换和饱和输出。QA449 未请求保留符号零时 Manet 两个格式的 -0 均输出 +0，G2 保留符号。QA450 使用 SignedZeroInfNanPreserve 32 后均通过。
+QA451 正式配置从源码重编。QA452 隔离用户 11，ASL_TEST_FLOAT8=1，两套驱动各两轮，分量交错读取全部 256 个编码，写回核对有限值、中点及中点相邻的两个 FP32 值，同时核对饱和输出。NaN 只检查类别，未要求载荷一致。两种格式均无差异，BF16、视口、整数、双队列和 maintenance11 回归通过。
+QA453 G2 195、Manet 208 个设备扩展。shaderFloat8=true，shaderFloat8CooperativeMatrix=false。G2 的矩阵乘加仍按位宽区分整数与浮点，暂不启用低精度矩阵。graphicsBuild api10，G2 SHA256 d8e682706e7740adbd5363801f26ab2decb2805234a3d2e2e3b4adbe0644f14c。
+
+### G2 v15 协作矩阵隔离验证（QA455–461）
+
+平板用户 11，原生 Vulkan，子组 16。QA455 Manet 通过 BF16、E4M3、E5M2 各两种尺寸。G2 首次失败在矩阵展开后生成的转换未降低，补齐后发现 v15 编码器拒绝 MMUL.f32。隔离补丁在计算着色器后处理补做转换，v15 使用 4×4 子组交换与乘加，低精度浮点在分块前扩为 FP32。未关闭指令校验。
+
+| G2 输入 | M×N×K | 三轮置换与非零累加 |
+| --- | --- | --- |
+| BF16 | 4×4×4、16×16×16 | 通过，大矩阵创建管线约 28 秒 |
+| E4M3、E5M2 | 4×8×8 | 两者通过 |
+| E4M3、E5M2 | 16×32×32 | 各 150 秒超时，未从 vkCreateComputePipelines 返回，未提交 |
+| 有符号、无符号 INT8 | 4×16×16 | 两者通过，32 位累加 |
+| FP32 | 4×4×4、16×16×16 | 通过，大矩阵创建管线约 27 秒 |
+
+诊断目录下 experimental-g2-cmat-v15.patch 仅供隔离构建。选定试验 ICD 后执行 sh check-cmat.sh，需新版 Vulkan 头文件与 SPIR-V Tools。输入覆盖稀疏置换、正负单位值和零，未验证通用精度、列主序或 FP16 混合累加。继续定位大矩阵编译停留阶段，验证通过前不修改正式包的协作矩阵能力。
+
+### G2 v15 固定通道矩阵读取（QA463–471）
+
+QA463–467 将 16×32×32 E4M3 超时定位到后端 SSA 预溢出处理。寄存器峰值需求 149，SSA 编号数 31664。将预留改为 24、复用入口数组分别仍在 60、90 秒超时，均未纳入候选。动态 shuffle 在该后端产生大量控制流。改用固定通道 read_invocation 和行列选择后，QA468–469 通过，未修改编码器检查。
+
+QA470 从干净源码编译，不含调试计时和临时分配改动。G2 SHA256 0d4e2aa34a350fec58815a6e505ba4f82bcdb52819f7232a8b1089afc58903bf。QA471 用户 11，Manet stable441 与 G2 stable470 各 12/12 通过，覆盖前表全部尺寸及 FP16 输入 FP32 累加的 4×8×8 和 16×32×32。每组 3 次提交，CPU 逐元素核对。此前两项 150 秒超时已消除。仅计入隔离验证。尚需补测 FP16 累加、BF16 与 FP32 双向混合、列主序及舍入边界。
+
+### G2 v15 与 Manet 协作矩阵对照（QA472–474）
+
+QA472 在隔离用户 11 干净构建，G2 SHA256 0ce27792db40de98c7b659c09a290d57ceaa58f9f9af2e811140a0837af0617d。补齐 FP16 输入和累加、BF16 输入 FP32 累加、FP32 输入 BF16 累加各两种尺寸。只对 v15 开启固定通道与扩精度路径。
+
+QA473 运行 diagnostics/check-cmat.sh。Manet stable441、G2 stable472 各 18 个配置，分别行主序和列主序，合计 72/72 通过。每项三组置换，16 位输出另测对 1 和其下一表示值加半个 ULP 的偶数舍入。未覆盖所有异常值和混合布局，不能据此认定 Vulkan 一致性通过。
+QA474 两套驱动各两轮回归通过，G2 的 shaderFloat8CooperativeMatrix 已实际报告 true。设备扩展名 Manet 208、G2 195，G2 仍缺 13 个扩展。矩阵补丁现名 panvk-g2-cmat-v15.patch，接入正式构建、资产校验与 graphicsBuild api11，本次未覆盖主用户。
+
+### VK_KHR_deferred_host_operations（QA475–477）
+
+G2 复用已链接的 Mesa Vulkan runtime，两个驱动统一修正同步完成后并发数为 0，依据 [Khronos 的并发数定义](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetDeferredOperationMaxConcurrencyKHR.html)。只覆盖同步完成语义，未验证异步任务、光追管线或加速结构。
+隔离用户 11 编译 diagnostics/deferred-host.c（cc deferred-host.c -lvulkan），用 VK_DRIVER_FILES 分别选择单个 ICD。原 Manet 256/256 次并发数不符，原 G2 创建启用扩展的设备返回 -7。候选两边均能找到全部五个入口，注入分配失败返回 VK_ERROR_OUT_OF_HOST_MEMORY，随后交替使用默认和自定义分配器各 128 次，查询、join 和销毁均通过，测试分配器存活计数归零。
+QA477 两套各两轮图形回归通过。G2 196、Manet 208 个设备扩展，G2 独有 0，Manet 独有 12。产物哈希已核对，接入两套构建脚本及 graphicsBuild api12，未覆盖主用户。
+
+### G2 分区性能计数器（QA480–482，api13）
+
+- 从 Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca（Pix Philosophy，MIT）移植 VK_ARM_performance_counters_by_region，覆盖 v15 命令、动态渲染和传统 render pass。隔离用户 11 从源码重建，G2 SHA-256 为 5ded977f4197ced08b40c42e250a414658b960c71818991028c961bbf48c6992。
+- 两驱动分别执行 vertex-storage-vk region dynamic 和 region classic，均枚举 128 项，短数组返回 VK_INCOMPLETE。边长 1/3/5/7 的片元写入为 1/9/25/49，四格计数为 1/4/9/16。VRS 四档为 256/128/128/64。未覆盖全部计数器或多层渲染。
+- 两驱动各两轮回归通过，含双队列 WLS、FP8、BF16、整数函数和 MSRTSS。Manet 有队列创建 ioctl 兼容告警，实测命令完成。G2 的 197 个设备扩展名均在 Manet 的 208 项内。剩余 11 项涉及着色器插桩、张量、光追及微映射，扩展名对齐不代表所有功能位一致。此轮仅验证隔离驱动，未覆盖正式用户。
+
+### G2 着色器插桩（QA485–490，隔离候选）
+
+- Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca 的对象、读回及命令状态实现按 MIT 移植。G2 包只有 Kraid 头文件，采用 NIR 着色器入口原子计数，实际报告一个 invocations 指标。Manet 的六类指令指标尚未等价实现。
+- experimental-g2-instrumentation.patch 放在 panvk-g2-region 后。计算测试把 instrumentation.comp 编到 instr.spv，与 instrumentation-compute.c 生成的程序放在同目录。图形测试仅在临时目录给 vertex-storage-vk.c 应用 experimental-g2-instrumentation-test.patch，运行 vrs。
+- 隔离用户 11，QA487/489 两次运行分别得到 96、224，重提交为 192、448，清零重提为 96、224。结束插桩后的 11 组没有进入结果。启用磁盘缓存，但未单独确认缓存命中。
+- QA488 每个三角形误计 6 次顶点。插入写操作后补上 nir->info.writes_memory，使编译器执行 IDVS 原子写处理。QA489 两轮每次 3 个顶点，四档片元 256、128、128、64，符合着色器独立写回。QA490 Manet 和 G2 各两轮回归通过，候选 G2 SHA-256 3e294174f5c95a090d6421309f1a59f2e9edc139cda130233e18c6b5bc078950。扩展名 198 对 208，仍差张量两项及光追相关八项。
+- 未启用正式构建。仍需验证间接命令、图形辅助调用、缓存反序列化，以及无插桩区间的安全性。不能以一个指标代替六类指令计数。
+
+### G2 插桩第二轮（QA491–500）
+
+- QA491 在禁用磁盘缓存后销毁管线并从序列化数据创建新缓存。两轮均收到 feedback=3，直接提交和间接提交为 96、224，重提后翻倍，清零后恢复。
+- QA495 将 Bifrost 的执行单元分类接入基本块常量表，增加 FMA、CVT、SFU、访存、纹理、插值六项。QA496 和 QA497 显示一旦 VS 输出插值，前版仍将 3 个顶点计为 6 个。原因是插桩晚于 IDVS 原子操作处理。QA498 改在 pan_postprocess_nir 前插入，用 load_sysval 交给后续统一处理，顶点恢复为 3。
+- QA499 在隔离用户 11 测带纹理采样的直接和间接 dispatch。每轮 3 次提交，每次检查 672 个结果，含区间外 352 个，全部正确。应用管线缓存 9268 字节，feedback=3。96 次调用时 FMA 96、CVT 1248、访存 96、纹理 96。图形 VRS 四档片元分别为 256/128/128/64，插值与 SFU 各一次每片元。两轮无失败。
+- 复现时先将 src/compiler/nir/nir_intrinsics.py 转为 LF，在 panvk-g2-region 后应用 experimental-g2-instrumentation.patch。使用 instrumentation.comp 生成 instr.spv，运行 instrumentation-compute.c；临时复制 vertex-storage-vk.c 后应用 experimental-g2-instrumentation-test.patch，用 instrumentation.vert/frag 生成 vrs.vert.spv 和 vrs.frag.spv，执行 vrs。
+- QA500 两驱动各两轮回归通过，G2 候选 06603ee7c944f6753c3ea2dded78877081781ce90d48b8d9760c1e84ba4bebfe，198 项，Manet 208 项。暂不推入正式驱动。还需核查分支循环的动态计数和 IDVS 克隆后的基本块表项归属。不同编译器的指令数不能按同值验收。
+- QA501 动态循环两轮通过。给计算着色器和 C 探针同时定义 TEST_LOOP，每组线程分别采样 0/1/2/3 次。96 和 224 次调用对应 144 和 336 次采样，重提为 288 和 672，清零恢复，输出逐个校验正确。
+
+### G2 IDVS 分阶段计数及本地合入（QA502–507，api14）
+
+- QA502 只改变位置或插值输出中的反平方根计算。未增加、只加位置、只加插值、同时增加四组特殊函数计数为 0/0/3/3。IDVS 克隆的基本块共用同一行常量表，后写的插值指令覆盖了位置统计。
+- QA504 为位置、属性和插值分别保留表项，位置阶段单独记顶点调用次数。四组恢复 0/3/3/6。QA506 从干净源码重建 panvk-g2-instrumentation.patch，取代前述单指标实验补丁。QA507 在平板用户 11 运行两轮 check-instrumentation.sh，四组各四档的 32 次绘制均符合预期，每次 3 个顶点。直线与循环采样各两轮，显式管线缓存重建反馈 3，直接、间接、重复提交、清零、区间外写回均通过。Manet 和 G2 基础回归各两轮通过。
+- 本地 G2 资产 SHA-256 492098b060c30823cf84c7920a50f2cadffa1897b8f964fbbe458a303a1aabc7，构建脚本、清单与 graphicsBuild 同步。未发布 APK。仅验证上述用例，不代表完整 Vulkan CTS。剩余扩展名差异 10 项，包括张量两项、光追和微映射等八项。
+
+### Manet 张量基线（QA508–511）
+
+- 隔离用户 11，系统 Vulkan loader，Manet SHA-256 a9ddfff72ef0175db027cb063274ef78d7002b0082b359a055eaeadeb7382d75 与应用资产匹配。tensor、shader、nonpacked 均为 1，未开启 data graph。
+- 选定目标 ICD 后执行 `sh dependencies/runtime/gpu/diagnostics/check-tensors.sh /path/to/manet`。编译 Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca 的 tensor-device.c 和 tensor_cases.py 生成的着色器，测试用补丁仅用于临时副本。
+- 91 组普通访问、91 组越界填充、28 组复制，共 25270 个元素，并核对目标内存、填充和保护区。补测一维线性滚动源，长度 19，元素 1/2/4/8 字节，窗口 1/7/8/19，按索引取模检查 304 个结果。QA511 统一脚本 226 组通过。窗口约束参照 [Khronos 滚动存储定义](https://docs.vulkan.org/refpages/latest/refpages/source/VkTensorRollingBackingCreateInfoARM.html)。
+- 未覆盖非线性布局或多维滚动。G2 927435d 的 spirv.h 有操作码，但 spirv_to_nir.c 缺少 TensorReadARM、TensorWriteARM 和 TensorQuerySizeARM 处理，PanVK 也缺张量对象与描述符实现。本次未向 G2 宣告这两项扩展。
+
+### G2 张量对象和 GPU 复制（隔离 QA512–516）
+
+- 小米平板用户 11，G2 927435d 加 ASL 补丁。候选驱动 SHA256 为 `b1e1cf0d696fd7933c61f87f7766999c570d1638e62a7531b3b5f25f062e3fe3`。正式驱动未启用。
+- `dependencies/runtime/gpu/diagnostics/experimental-g2-tensors.patch` 移植 Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca 的 MIT 张量对象代码。复制使用 G2 的 CmdCopyMemoryKHR。仅隔离 ICD 设置 `ASL_TEST_TENSOR_OBJECTS=true`。
+- 64 个对象完成内存需求对照、分配、绑定、视图创建、映射和销毁。整张量复制 28/28，局部复制 28/28（最内维源偏移 1、目标偏移 3、长度 13）。覆盖 1–4 维、1/2/4/8 字节、紧密及带填充布局，逐字节比较目标、填充和保护区。
+- 复测时对上述 Manet tests/tensor-device.c 的临时副本应用 `tensor-copy-only.patch`，使用 Manet include 和 -ldl 编译，运行 `./test system - rank bytes width padded 2`，width 取 1（全部）或 2（局部），一维跳过 padded=1。
+- shaderTensorAccess 仍为 0。描述符绑定、SPIR-V 张量读写、越界行为和滚动存储还需在 G2 上验收。不能据复制测试宣称完整支持。
+
+### G2 张量描述符（隔离 QA518–519）
+
+候选 SHA256 为 `1b0f4c1a877b508c419efde0d6ea8b5dea2ba6a87286dd6595265f2db470f130`。更新上述实验补丁和同名诊断补丁，沿用相同命令。按 64 字节对齐张量描述符并扩充池和推送存储。真机创建布局和描述符池，写入两个视图并绑定计算描述符集后，整张量和局部复制共 56/56 通过。复制命令直接读取张量句柄，尚未验证着色器读取描述符、模板更新或推送描述符，正式包保持关闭。
+
+### G2 着色器张量访问（隔离 QA522–525）
+
+- 基于上述 Manet 提交移植 SPIR-V 前端和 NIR 张量指令。G2 通过两个连续描述符槽读取基址、尺寸、跨度和滚动长度，按维度做边界检查后使用全局内存读写。仅开启计算着色器。optimal 使用线性存储，未声明砖块、Block U、图像别名或非一致索引。
+- 隔离补丁应用前按正式构建规则清理换行，并额外将 src/compiler/spirv/meson.build 转为 LF。使用 ASL_TEST_TENSOR_OBJECTS=true 和候选 ICD 运行 check-tensors.sh 与 check-tensor-indexing.sh，均传入 Manet 源码根目录。
+- QA523、QA524 各通过 91 组尺寸查询及读写、91 组越界、28 组复制（25270 个元素）和 16 组滚动窗口。QA524 的驱动 SHA256 为 `359a36b19a94c81ccfc5bd70dc6245485566f6b8086ca370e2a65cd137c49eae`。QA525 校验格式查询和动态一致索引，SPIR-V OpAccessChain 使用运行时下标，四种元素大小共 76 个元素通过。
+- 尚需从干净源码复建并回归现有图形 API，验证模板更新、推送存储边界及更多类型。未进入正式包。
+
+### G2 张量干净构建和绑定回归（隔离 QA527–529）
+
+QA527 从归档和补丁重新构建，SHA256 与 QA524 一致。210 项基础用例、16 项滚动、4 项动态索引再次通过。QA528 在 32 项数组的第 30、31 号槽读写，四种字宽分别测试直接写入、模板更新、描述符复制和推送，16/16 通过。双驱动图形回归各 2 轮、G2 插桩 2 轮通过。G2 枚举 200 项、Manet 208 项，剩余 8 项涉及加速结构、光追和不透明度微映射。扩展数未反映功能位差异。
+
+QA529 另测有符号 8/16/32/64 位、FP16/32 和布尔值共 7 组，每组 19 元素，检查输出和保护区，全部通过。复测脚本为 check-tensor-bindings.sh 和 check-tensor-formats.sh，参数与 check-tensors.sh 一致。以上为隔离构建结果。
+
+### G2 默认张量能力（QA530–531，api15）
+
+隔离用户 11 从原始归档重建，清除 ASL_TEST_TENSOR_OBJECTS 后运行，SHA256 为 `1ead9662b185ebb0df2436b35832ec85da93066c6187291725da3149dab10149`。210 组基础、16 组滚动、4 组索引、7 组格式和 16 组绑定共 253 组通过。Manet 和 G2 原有回归各两轮，插桩两轮通过。正式构建改用 panvk-g2-tensors.patch，更新资产清单和 graphicsBuild。仅 v15，计算阶段，线性布局，不发布 BF16/FP8 张量或图像别名。此处为针对性验证，未运行完整 Vulkan CTS。Manet 独有 8 项光追相关扩展，功能位另计。
+
+### G2 加速结构首轮（QA532–537，仅隔离）
+
+从同一 Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca 移植 BVH 公共运行库、构建着色器和命令，沿用源文件 MIT 声明。隔离工作树基于 QA524 实验分支。将根 meson.build 转为 LF，按 runtime、objects、commands、device 顺序应用 experimental-g2-bvh 系列补丁。G2 设置 ASL_TEST_BVH=true。诊断程序 bvh-build.c 以 -lvulkan 链接，单个参数指定三角形数量，直接检查 PanVK 私有头部。
+
+真机 Manet 和 G2 分别构建 1、2、31、32、33、65、129、1025 个三角形，均通过。节点数依次为 1、1、10、11、11、28、51、359，包围盒、图元数、几何数和原始顶点一致。未验证 TLAS、实际相交、复制、重建或微映射。此测试不能证明完整光追功能。未纳入正式构建。
+
+### G2 顶层实例同步（QA538–541，仅隔离）
+
+bvh-instances.c 对每份 BLAS 构建三个平移实例。QA538 一组三角形使用标准 AS 构建写到 AS 构建读屏障，Manet 返回正确，G2 的 TLAS 仅有平移向量的范围 (0,-6,2) 至 (20,-6,2)，应为 (-1,-8,-1) 至 (23,-2,3)。QA539 全命令及内存屏障对照两边均通过。
+
+QA540 只补计算子队列阶段映射，恢复原始标准屏障后 Manet 8/8、G2 24/24。QA541 再加入只读缓存失效处理，用 bvh-clone-instances.c 克隆 BLAS，比较头部前 48 字节并以副本构建 TLAS，Manet 8/8、G2 24/24。两个测试均以 -lvulkan 链接，参数沿用 QA537。补丁 experimental-g2-bvh-sync.patch 在 device 之后应用。以上不包含光线查询或管线测试。
+
+### 光线查询基线和 G2 编译前端（隔离）
+
+QA542 在 Manet 上通过设备地址传入 TLAS，bvh-query.comp 的八条射线中三条分别命中实例 11、12、13，距离约 8.667，其余五条未命中，覆盖掩码为零、距离不足和场景外。QA543 在 G2 上编译通过查询降级、遍历和推送常量三个对象。experimental-g2-bvh-query-nir.patch 接在 sync 之后，仅供隔离构建。尚未验证 G2 指令生成和运行结果，正式包不开放该能力。
+
+### G2 原生光线查询与跨进程缓存（隔离，未发布）
+
+- QA550 两组 Manet 对照通过，G2 普通查询的八条记录保留 0xcd。QA554 在 RT_TRACE 前的标记可见，后续标记缺失。QA558–559 的状态缓冲为 4 MiB，线程间距 128 字节。QA560–562 改等待位置、寄存器位置、全屏障均未解决。两份 BLAS/TLAS 共 728 字节，只有三个实例的 BLAS 地址随分配变化。
+- QA566 队列请求掩码 0x1d、0x12、0x11，实际命令只有 0x0d、0x02、0x01。旧的 PAN_ARCH >= 11 分支覆盖了 v15 的 RT 位。QA567 改为互斥分支后，三个掩码与命令一致。BEGIN、BEGIN + RESUME 两种查询均通过。
+- QA568 第一次成功，第二次缓存命中时触发 0x009003c1，vkQueueWaitIdle 返回 -4。v15 的查询槽位序列化误放在 PAN_ARCH < 9 内。修正后 QA569 G2 与 QA570 Manet 分别通过 9/9 个独立进程、72/72 条射线。每次检查实例 11、12、13、图元 0、距离 8.665–8.668，五条未命中及尾部哨兵。G2 每组仅首轮打印编译指令。
+- 将 bvh-query-check.sh 与同目录下的 bvh-query.c、bvh-descriptor.c、三份 comp 文件一起运行。分别选择隔离 ICD 和独立的 MESA_SHADER_CACHE_DIR，G2 设置 ASL_TEST_BVH=true，不能禁用着色器缓存。包含设备地址、非不透明候选确认、常规描述符集，尚未覆盖描述符堆、图形阶段和完整光追管线。
+- experimental-g2-bvh-query-nir 后依次应用 query-backend、query-resources、query-descriptors（同前缀）。归一化 meson.build 和 src/panfrost/compiler/bifrost/IR_pseudo.xml 的换行。此处测试不代表正式包开放扩展。
+
+QA572 用 927435d 源码归档和正式张量补丁重新构建，通过前三组 9/9。QA573–575 增加 bvh-position，BLAS 设置 ALLOW_DATA_ACCESS，逐顶点比较 (-1,-2,0)、(3,0,1)、(0,4,-3)。QA575 使用统一脚本，Manet 和 G2 各通过 12/12，共 192 条射线。位置读取已在隔离版按查询路径验证，光追管线仍未验证。
+
+### QA576–584 · G2 不透明度微映射和属性查询（隔离验证）
+
+- 小米平板用户 11，Manet 与 G2 stable582 分别运行 `dependencies/runtime/gpu/diagnostics/bvh-omm-check.sh`，G2 使用 ASL_TEST_BVH=true。QA584 两端各通过 16/16，覆盖直接构建、克隆、二状态与四状态、混合透明度以及未知值强制转二状态。每例检查 8 条射线。混合样本中心未命中，角部命中距离 8.25。
+- 从查询槽 1 开始写入，微映射和加速结构的可用位分别为 010 和 011。槽 0 未写入，整组返回 VK_NOT_READY。当前样本微映射序列化 152 字节，BLAS/TLAS 分别为 352/488 字节。这些大小只用于当前 PanVK 样本回归。
+- 候选补丁 experimental-g2-bvh-omm.patch 依赖前序 BVH 补丁。未验证完整光追管线及其管线库，未在正式包开放此组扩展。
+
+### QA585–600 · G2 光追管线与寄存器分配（隔离候选）
+
+- 复用 Manet 的 NIR 合并路径，将各光追阶段链接成计算着色器，G2 继续使用原有编译器。仅在 v15 同时设置 ASL_TEST_BVH=true 和 ASL_TEST_RT_PIPELINE=true 时枚举候选管线。未引入 Kraid 原生二进制执行。
+- QA591 同一组 8 条射线 Manet 命中 3 条，G2 全部未命中。QA592 禁用 Manet 原生链接仍通过。QA593–596 验证未命中着色器、起点和掩码，分别关闭五项优化及遍历前后增加等待都无效。QA598 编译结果显示 8 字向量占用 r46–r53，与 r48–r57 暂存区重叠，先写的 r48/r49 覆盖后续源值。
+- QA599 在按分量偏移右移寄存器可用掩码前先限制寄存器上界。撤除诊断等待和诊断着色器后，命中 11、12、13，距离 8.666666–8.666667，其他 5 条未命中。QA600 Manet 与 G2 直接调用、间接调用、间接调用 2 共 6/6，通过输出边界检查。
+- 复测入口为 diagnostics/bvh-rt-check.sh，使用当前选定 ICD。覆盖三角形最近命中、未命中、射线掩码和长度限制。尚不能据此认定所有光追功能符合规范。
+
+### QA601–612 · 光追管线、间接构建与功能位对照
+
+- QA601 从干净源码构建（1249 步），候选 SHA-256 为 1f87dc1f2f656b0040d47c3e078a4aceca914bdf324f798a4248d8fb0f4d8cb9。查询 12、微映射 16、管线调用 3×2 合计 34/34。此哈希早于下述增量改动。
+- QA602 在 Manet 和 G2 上先创建包含 miss 与 closest-hit 的库，链接后销毁原库，核对句柄，再进行三种调用。加上带微映射的管线测试共 18/18。QA603 以无微映射的普通三角形验证 [ARM 禁用微映射标志](https://docs.vulkan.org/refpages/latest/refpages/source/VK_ARM_pipeline_opacity_micromap.html)，两端通过。
+- QA604 运行张量、统计、渲染及插桩回归。选定隔离 ICD 下设备扩展名均为 208，名称差集为空。QA606 以 LC_ALL=C 排序比较 vulkaninfo 的 true 字段，G2 独有 pipelineStatisticsQuery，Manet 另有 9 个字段。此方法只用于定位差异，不等于完整功能或一致性认证。
+- QA607 销毁光追管线后用捕获的着色器组句柄重建，验证句柄一致和跳过三角形、跳过 AABB 标志。QA608 间接构建 BLAS/TLAS，实例数据偏移 16 字节。QA610 在命令录制结束后更新加速结构描述符。QA611 运行 diagnostics/bvh-rt-check.sh，Manet 与 G2 stable610 各 18/18，合计 36/36。QA611 为增量候选，合并整理后的补丁仍须干净重建。
+- 余项为 G2 的 bufferDeviceAddressCaptureReplay、accelerationStructureCaptureReplay、micromapCaptureReplay、attachmentFragmentShadingRate、primitiveFragmentShadingRate，以及 Manet 的 pipelineStatisticsQuery。QA612 已核对 G2 kbase_kmod.c 的普通 MEM_ALLOC 和 Manet kbase-rs 的 MEM_ALLOC_EX 差异。固定地址尚未实测，不能仅开启枚举。正式包暂未启用这批隔离扩展。
+
+### QA613 · 整理补丁后干净重建
+
+- 隔离用户 11 从源码重编 1249 步，产物 SHA-256 为 70b19bc8921e663ec57f75780cdb348361584e3fff69d887a42b91e3a774f7c9。射线查询 12 项、微映射 16 项、完整管线脚本 18 项两轮，合计 64/64。后续张量回归完成，Manet 和 G2 渲染回归各两轮，插桩两轮通过。
+- 两端各 208 个设备扩展。隔离候选进一步确认 G2 尚缺缓冲、加速结构、微映射的地址捕获重放和两项片段着色率。Manet 尚缺 pipelineStatisticsQuery。已通过的着色器组句柄捕获重放不代表缓冲地址捕获重放。
+
+### G2 地址捕获与回放（隔离 QA614–616）
+
+- 在小米平板隔离用户下，对照 Manet 和 G2。两端均通过 4096 和 262144 字节缓冲各 5 轮分配、GPU 填充、逐字校验和地址回放。
+- QA615 第二轮录制崩溃源于测试程序复用了已销毁的查询池。QA616 将销毁移到所有轮次之后，两个驱动分别通过 2/2、4/1、4/2 三种微映射克隆组合，每组 3 轮，核对 BLAS、TLAS 地址和射线结果。
+- 候选补丁 experimental-g2-bvh-capture.patch 依次应用在 RT 管线补丁之后，隔离开关 ASL_TEST_BVH=true、ASL_TEST_CAPTURE=true。完整矩阵入口 bvh-capture-check.sh。上述结果不覆盖地址冲突和其他内核，正式包暂不启用。
+
+- QA617 完整矩阵在隔离用户熄屏跑完。Manet 和 G2 各通过 8 组直接创建和 8 组克隆，32/32 组、96 轮。两端缓冲地址测试再次通过。
+- QA618 对照两种大小，每个驱动分别两次申请仍被占用的回放地址，均返回 VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS (-1000257000)。原缓冲 GPU 填充和释放后重新分配均通过。
+
+### G2 图元着色率（隔离 QA620–621）
+
+- 候选 experimental-g2-primitive-rate.patch，ASL_TEST_PRATE=true。check-primitive-rate.sh 在两个 ICD 分别运行。16×16 像素区域中，REPLACE 的 4 个图元值与 4 个管线值交叉，分别得到 256、128、128、64 次片元执行，速率编码 0、1、4、5。
+- 加上未写图元值的 REPLACE 和普通 KEEP，各 24 项，合计 48/48。尚未覆盖附件速率，暂不作为完整扩展验收。
+
+
+### G2 附件着色率（隔离 QA622–625）
+
+- QA622 接入 R8_UINT 最优平铺速率图、片元队列同步、VRS_IMAGE 寄存器与中间渲染状态。原有 48 项图元与管线检查完成。QA623 用四象限速率图对照，Manet 的 8、16、32 三档通过，G2 三档均为队列 0 的 0x008702c0，vkQueueWaitIdle 返回 VK_ERROR_DEVICE_LOST。
+- v15.xml 的 VRS Image Plane 字段从第 5 位开始。原定义没有在打包前将对齐地址右移 5 位，导致硬件读取错误地址。QA624 仅补 modifier="shr(5)" 后两套驱动全部通过。该结论限于本次附件访问，不能用来解释其他设备丢失。
+- QA625 两端分别运行 check-attachment-rate.sh 等价测试。16×16 渲染区按四象限验证调用数和 gl_ShadingRateEXT，4 帧轮换速率值、第 5 帧撤下附件、第 6 帧重新绑定，双驱动 × 3 档 × 6 帧 × 4 区域，144/144。候选 experimental-g2-attachment-rate.patch 依赖图元补丁，ASL_TEST_ARATE=true。尚未声明分层附件或非平凡组合运算。
+
+
+### G2 正式构建接入（QA626–629，api16）
+
+- 小米平板隔离用户 11。QA626 从干净源码构建隔离候选。QA628 将经验证的 Manet 移植和 G2 修复整理为 panvk-g2-rt.patch、panvk-g2-vrs.patch，移除实验开关、RT 调试打印和变体环境变量，再从原始归档完整构建。来源 Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca，MIT。仅在 G2 v15 声明新增接口，固定地址回放要求 KBase CSF 1.9 及以上的对应分配接口。
+- QA628 未启用光追、张量、回放及着色率测试开关。通过射线查询、图元和附件着色率、占用地址拒绝、地址回放、微映射和两轮光追管线测试。张量脚本完成，Manet 与 G2 既有图形回归各两轮 PASS，插桩两轮 PASS。图形脚本保留既有顶点原子操作环境参数。
+- QA629 单独取消 pan_enable_vertex_pipeline_stores_atomics 和 ASL_TEST_*，以 vulkaninfo 按结构名及字段比对。两端各 208 项设备扩展，名称及修订号差集为空。Manet 启用字段 255，G2 为 257，Manet 独有 0，G2 独有 vertexPipelineStoresAndAtomics 与 pipelineStatisticsQuery。ASL 会话对已验证 Manet 启用前者，因此 QA628 会话差集只剩后者。此项枚举不证明属性上限相同、所有格式可用或通过 Vulkan CTS。
+- 正式构建脚本、Android 内置资产、mesa-assets.json、UbuntuRuntime.graphicsBuild 已在本地同步为 api16。实测库 SHA-256 为 083980df994b5d2e65333f630a4b4a3c967fb6aac1539c39fc3ab73d5ce449a0。本轮未覆盖安装主用户 APK。未开放 Manet 实验裁剪统计，仍需处理 QA393 前记录的大批次和并发提交限制。未做性能优化。
+
+
+### Mali-G2 Ultra MC16 隔离验收 QA630–641（api17）
+
+- Manet 新增流水线统计。QA632 索引重启和实例组合跨旧分配阈值，裁剪输入和输出分别为 7280/7280、7282/7282。间接绘制共享索引表，按需使用 128 MiB 工作区。超过工作区的绘制仍有漏计风险。
+- QA634 复现用户裁剪后统计错误。QA636–637 顶点着色器 1、4、5、8 个裁剪面，直接、索引及间接绘制共 96 组通过。整套图形检查连续通过两轮，包含信号量排序的重复提交。QA638 光追查询、地址回放、微映射、光追管线通过。
+- QA639–641 两个驱动均枚举 208 项扩展，版本一致。裸 ICD 的真值特性 Manet 256、G2 257。ASL 会话启用 pan_enable_vertex_pipeline_stores_atomics 后两者 257 项集合相同。未修改裸 ICD 默认策略。枚举相同不等于 CTS 通过，几何及细分阶段的用户裁剪面未覆盖。
+- 复核 15 个编译源文件，包括先应用 manet-g2-streams 再应用 manet-pipeline-stats。合入本地构建及运行时资产，Manet SHA256 9637f4304a42be32203ed84f2166990873d84ecd3326a68414bc9f979f2f2535。仅隔离用户 11 验证，未覆盖主用户。
+
+### G2 PanVK exp209 隔离回归（QA642–655，api18）
+
+小米平板用户 11，Mali-G2-Ultra-NX MC16。[上游 927435d 到 3c468a7](https://github.com/freefrank/mali-g2-panvk/compare/927435d...3c468a7) 共 36 个提交。逐个核对 13 个 driver 源文件 Git blob。WSI 保持 cad5ef5。保留 exp209 五项新默认值，不开启跳过屏障实验。
+
+| 同机比较 | 旧版 927435d | exp209 去掉本地 IDVS 规则 | exp209 最终版 |
+|---|---:|---:|---:|
+| 原生 Vulkan 每轮原子计数（预期 8192，四种提交） | 8192 | 16384 | 8192 |
+| Zink 可见绘制计数 | 8192 | 15360 | 8192 |
+| 1920×1080 离屏着色每帧中位耗时（微秒） | 1646 | 1455 | 1626 |
+
+QA646 在同一套 ASL API 补丁上仅切换 panvk-g2-idvs-global-writes。三版轮换 6 轮，GLX/Zink 离屏全屏三角形，14 次正弦迭代，预热 24 帧后 240 帧逐帧 glFinish，中心像素一致。非桌面上屏帧率。去掉规则导致每个顶点重复写入，不能由上游位置副本裁减代替。保留写全局内存的顶点着色器走 EARLY，其他着色器继续用上游策略。空闲子队列跳过 clean，非空闲遵守上游 kbase FINISH_NOFLUSH。QA643 发现 IDVS 分阶段特殊函数计数变成 0，给各分支独有的统计原子操作标注 ACCESS_INSTRUMENT_PAN。QA645 三轮插桩通过，预期 0/3/3/6。光追查询、捕获回放、微映射、光追管线、可变速率、张量 210 例 25270 检查及两轮图形与流水线统计通过。QA651 对比 208 扩展含版本、257 项已启用字段无差异。
+
+原子微基准每模式预热 12 次，计时 120 次提交及等待，每次复核计数。QA644 首版基准额外提交前未清零，计时作废。QA646、651 候选带屏障耗时有波动，QA651 模式 3 中位数 433→514 微秒。QA652 轮换 8 轮同模式旧版 513、候选 498、恢复旧提交选项 510、恢复旧编译选项 514 微秒，未见可重复收益支持撤回上游默认。QA653 旧版模式 0 一次出现 9378，中断轮不计成绩。QA654 最终版独立连续 24 轮四模式通过。测试受屏幕电源状态、调频和调度影响，不能据此宣称稳定提速。
+
+正式 KDE 使用 MaliBridge 合成，mpv 进程映射候选 G2。QA648 原版 mpv Wayland 输出 1080p60 H.264，日志确认 c2.xring.avc.decoder、vaapi[nv12]。两次窗口取样 YLOW 49、YHIGH 202，SATAVG 约 105。QA650 关闭 mpv 取样，亮屏按旧新新旧播放各 5 秒，末次读取 frame-drop-count 71、40、66、71，decoder-frame-drop-count 均 0。短测仍有呈现掉帧，不等同物理显示计数。QA648/655 额外嵌套 KWin 两版均出现 DRM 节点不可用和 Zink swapchain 错误并回退，未验收原生 G2 作为 KWin 合成器。保留正式后端策略。
+
+构建库 SHA-256 为 aee9b4933ca887becf6d360d2857d4e31377929a151c855aefe990a9a9e3f1cd。首次准备和已有环境图形标记失效后都调用 installWindowComponents，安装同一内置资产。未重置主用户或在主用户覆盖安装。
+
+### KWin 6.6.7+asl3 的 G2 渲染节点回归
+
+隔离用户 11 安装四个 arm64 KWin Debian 包。不设置 DROIDDECK_NESTED_SCALE，使用 G2 exp209 和 KWIN_RENDER_NODES=/dev/mali0 启动嵌套 KWin。日志确认选择 /dev/mali0，mpv 以 VA-API NV12 播放 1080p60 H.264，Android Codec2 选择 c2.xring.avc.decoder。未出现此前的交换链创建失败。独立 X11 测试窗口打开，常规 KDE 桌面重启后 Plasma 和 KWin 运行，并提交 GPU 帧。
+
+构建使用 Ubuntu KWin 6.6.7 源包、现有 KWin 补丁和保留的 EGL 写入栅栏补丁。打包时在 debian/shlibs.local 指定 libgbm 1 libgbm1 (>= 26.3.2)，使用 Clang 和 LLD。构建使用 Ubuntu 的成套 PipeWire 开发依赖，测试前恢复 ASL 的 1.6.12 运行包。首次安装 KDE 和已有 asl2 桌面升级共用 APK 内同一组 asl3 包。

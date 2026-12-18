@@ -1,0 +1,902 @@
+--- a/src/panfrost/vulkan/panvk_cmd_desc_state.h
++++ b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+@@ -70,7 +70,18 @@
+ 
+    uint32_t dyn_buf_offsets[MAX_SETS][MAX_DYNAMIC_BUFFERS];
+    uint32_t dyn_ssbos[MAX_SETS];
++
++#if PAN_ARCH >= 9
++   /* VK_EXT_descriptor_heap, indexed by PANVK_HEAP_RESOURCE/SAMPLER. */
++   struct {
++      uint64_t addr;
++      uint64_t size;
++   } heaps[2];
++#endif
+ };
++
++#define PANVK_HEAP_RESOURCE 0
++#define PANVK_HEAP_SAMPLER  1
+ 
+ #if PAN_ARCH < 9
+ VkResult panvk_per_arch(cmd_prepare_dyn_ssbos)(
+@@ -102,4 +113,13 @@
+    struct panvk_cmd_buffer *cmdbuf, struct panvk_descriptor_state *desc_state,
+    uint32_t used_set_mask);
+ 
++#if PAN_ARCH >= 9
++void panvk_per_arch(cmd_bind_desc_heap)(struct panvk_cmd_buffer *cmdbuf,
++                                        uint32_t heap,
++                                        const VkBindHeapInfoEXT *info);
++
++void panvk_per_arch(cmd_inherit_desc_heaps)(
++   struct panvk_cmd_buffer *cmdbuf, const VkCommandBufferBeginInfo *info);
+ #endif
++
++#endif
+--- a/src/panfrost/vulkan/panvk_descriptor_set_layout.h
++++ b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
+@@ -41,6 +41,14 @@
+ #define MAX_SETS 7
+ 
+ #define PANVK_DYN_BUF_TABLE (MAX_SETS + 1)
++
++/* VK_EXT_descriptor_heap resource table entries, after the driver set (0)
++ * and the descriptor sets (1..MAX_SETS). A heap byte offset is a descriptor
++ * index times PANVK_DESCRIPTOR_SIZE inside the table. */
++#define PANVK_HEAP_RESOURCE_TABLE (MAX_SETS + 1)
++#define PANVK_HEAP_SAMPLER_TABLE  (MAX_SETS + 2)
++#define PANVK_HEAP_EMBEDDED_TABLE (MAX_SETS + 3)
++#define PANVK_HEAP_TABLE_END      (MAX_SETS + 4)
+ 
+ #if PAN_ARCH < 9
+ 
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -959,6 +959,7 @@
+                                    panvk_image_get_sparse_size(image),
+                                    VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+ 
++   simple_mtx_init(&image->heap_payloads.lock, mtx_plain);
+    if (pCreateInfo->flags &
+        VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)
+    {
+@@ -1025,6 +1026,14 @@
+       panvk_image_report_binding(device, image,
+                                  VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+    }
++
++   util_dynarray_foreach(&image->heap_payloads.entries,
++                         struct panvk_heap_payload, p) {
++      panvk_pool_free_mem(&p->mem);
++      free(p->data);
++   }
++   util_dynarray_fini(&image->heap_payloads.entries);
++   simple_mtx_destroy(&image->heap_payloads.lock);
+ 
+    vk_image_destroy(&device->vk, pAllocator, &image->vk);
+ }
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -10,6 +10,7 @@
+ #include "util/format/u_format.h"
+ 
+ #include "util/simple_mtx.h"
++#include "util/u_dynarray.h"
+ #include "vk_format.h"
+ #include "vk_image.h"
+ 
+@@ -58,6 +59,19 @@
+    VkFormat bc_emu_format;
+ 
+    bool yuv_swap_chroma;
++   /* Texture payloads that descriptor heap image descriptors point at
++    * (VK_EXT_descriptor_heap has no view object to own them), deduplicated
++    * by content and freed with the image. */
++   struct {
++      simple_mtx_t lock;
++      struct util_dynarray entries; /* struct panvk_heap_payload */
++   } heap_payloads;
++};
++
++struct panvk_heap_payload {
++   void *data;
++   uint32_t size;
++   struct panvk_priv_mem mem;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image, vk.base, VkImage,
+--- a/src/panfrost/vulkan/panvk_image_view.h
++++ b/src/panfrost/vulkan/panvk_image_view.h
+@@ -26,7 +26,9 @@
+ 
+    struct pan_image_view pview;
+ 
++   /* Texture payloads the descriptors below point at. */
+    struct panvk_priv_mem mem;
++   uint32_t mem_size;
+ 
+    struct {
+       union {
+--- a/src/panfrost/vulkan/panvk_sampler.h
++++ b/src/panfrost/vulkan/panvk_sampler.h
+@@ -28,4 +28,9 @@
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_sampler, vk.base, VkSampler,
+                                VK_OBJECT_TYPE_SAMPLER)
+ 
++/* Packs the first sampler plane of a sampler state, for samplers that have
++ * no VkSampler object (descriptor heap writes, embedded samplers). */
++void panvk_per_arch(sampler_state_fill_desc)(
++   const struct vk_sampler_state *state, struct mali_sampler_packed *desc);
++
+ #endif
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -483,6 +483,15 @@
+       uint32_t count;
+    } dyn_bufs;
+    uint32_t fs_varying_attr_desc_count;
++
++   /* VK_EXT_descriptor_heap: the shader reads the bound heaps through the
++    * PANVK_HEAP_*_TABLE resource table entries. Embedded samplers are packed
++    * at compile time and get their own table. */
++   bool uses_heaps;
++   struct {
++      struct panvk_priv_mem descs;
++      uint32_t count;
++   } embedded_samplers;
+ #endif
+ };
+ 
+--- a/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_desc_state.c
+@@ -262,7 +262,9 @@
+ {
+    uint32_t first_unused_set = util_last_bit(desc_info->used_set_mask);
+    uint32_t res_count =
+-      ALIGN_POT(1 + first_unused_set, MALI_RESOURCE_TABLE_SIZE_ALIGNMENT);
++      ALIGN_POT(desc_info->uses_heaps ? PANVK_HEAP_TABLE_END
++                                      : 1 + first_unused_set,
++                MALI_RESOURCE_TABLE_SIZE_ALIGNMENT);
+    struct pan_ptr dyn_bufs = {0};
+ 
+    if (!PANVK_DRIVER_SET_HAS_DYN_BUFS && desc_info->dyn_bufs.count) {
+@@ -325,6 +327,29 @@
+          }
+       }
+ 
++      if (desc_info->uses_heaps) {
++         static const uint32_t heap_tables[] = {
++            [PANVK_HEAP_RESOURCE] = PANVK_HEAP_RESOURCE_TABLE,
++            [PANVK_HEAP_SAMPLER] = PANVK_HEAP_SAMPLER_TABLE,
++         };
++
++         for (uint32_t h = 0; h < ARRAY_SIZE(heap_tables); h++) {
++            pan_pack(&res_table[heap_tables[h]], RESOURCE, cfg) {
++               cfg.address = desc_state->heaps[h].addr;
++               cfg.size = desc_state->heaps[h].size;
++               cfg.contains_descriptors = cfg.size > 0;
++            }
++         }
++
++         pan_pack(&res_table[PANVK_HEAP_EMBEDDED_TABLE], RESOURCE, cfg) {
++            cfg.address = panvk_priv_mem_dev_addr(
++               desc_info->embedded_samplers.descs);
++            cfg.size = desc_info->embedded_samplers.count *
++                       PANVK_DESCRIPTOR_SIZE;
++            cfg.contains_descriptors = true;
++         }
++      }
++
+       res_table += res_count;
+    }
+ 
+@@ -392,6 +417,68 @@
+                               pBindDescriptorSetsInfo);
+ #endif
+ }
++
++#if PAN_ARCH >= 9
++void
++panvk_per_arch(cmd_bind_desc_heap)(struct panvk_cmd_buffer *cmdbuf,
++                                   uint32_t heap,
++                                   const VkBindHeapInfoEXT *info)
++{
++   /* Heaps are shared by every bind point. */
++   struct panvk_descriptor_state *states[] = {
++      &cmdbuf->state.gfx.desc_state,
++      &cmdbuf->state.compute.desc_state,
++   };
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(states); i++) {
++      states[i]->heaps[heap].addr = info->heapRange.address;
++      states[i]->heaps[heap].size = info->heapRange.size;
++   }
++
++   gfx_state_set_dirty(cmdbuf, DESC_STATE);
++   compute_state_set_dirty(cmdbuf, DESC_STATE);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdBindSamplerHeapEXT)(VkCommandBuffer commandBuffer,
++                                      const VkBindHeapInfoEXT *pBindInfo)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++
++   panvk_per_arch(cmd_bind_desc_heap)(cmdbuf, PANVK_HEAP_SAMPLER, pBindInfo);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdBindResourceHeapEXT)(VkCommandBuffer commandBuffer,
++                                       const VkBindHeapInfoEXT *pBindInfo)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++
++   panvk_per_arch(cmd_bind_desc_heap)(cmdbuf, PANVK_HEAP_RESOURCE, pBindInfo);
++}
++
++void
++panvk_per_arch(cmd_inherit_desc_heaps)(struct panvk_cmd_buffer *cmdbuf,
++                                       const VkCommandBufferBeginInfo *info)
++{
++   if (cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
++       !info->pInheritanceInfo)
++      return;
++
++   const VkCommandBufferInheritanceDescriptorHeapInfoEXT *heap_info =
++      vk_find_struct_const(info->pInheritanceInfo->pNext,
++                           COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT);
++   if (!heap_info)
++      return;
++
++   if (heap_info->pSamplerHeapBindInfo)
++      panvk_per_arch(cmd_bind_desc_heap)(cmdbuf, PANVK_HEAP_SAMPLER,
++                                         heap_info->pSamplerHeapBindInfo);
++   if (heap_info->pResourceHeapBindInfo)
++      panvk_per_arch(cmd_bind_desc_heap)(cmdbuf, PANVK_HEAP_RESOURCE,
++                                         heap_info->pResourceHeapBindInfo);
++}
++#endif
+ 
+ static void
+ push_desc_set_write(struct panvk_cmd_buffer *cmd,
+--- a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+@@ -154,3 +154,21 @@
+       }
+    }
+ }
++
++#if PAN_ARCH >= 9
++/* VK_EXT_descriptor_heap push data lives in the push constant space and is
++ * visible to every stage. */
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdPushDataEXT)(VkCommandBuffer commandBuffer,
++                               const VkPushDataInfoEXT *pPushDataInfo)
++{
++   VkPushConstantsInfo info = {
++      .sType = VK_STRUCTURE_TYPE_PUSH_CONSTANTS_INFO,
++      .stageFlags = VK_SHADER_STAGE_ALL,
++      .offset = pPushDataInfo->offset,
++      .size = pPushDataInfo->data.size,
++      .pValues = pPushDataInfo->data.address,
++   };
++   panvk_per_arch(CmdPushConstants2KHR)(commandBuffer, &info);
++}
++#endif
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+@@ -35,6 +35,9 @@
+ #include "panvk_macros.h"
+ #include "panvk_priv_bo.h"
+ #include "panvk_sampler.h"
++
++#include "pan_buffer.h"
++#include "pan_desc.h"
+ 
+ static const void *
+ get_desc_slot_ptr(struct panvk_descriptor_set *set, uint32_t binding,
+@@ -1051,3 +1054,210 @@
+    set->descs.dirty_min = SIZE_MAX;
+    set->descs.dirty_max = 0;
+ }
++
++#if PAN_ARCH >= 9
++/* VK_EXT_descriptor_heap */
++
++/* Returns the GPU address of a copy of a texture payload owned by the image,
++ * or 0 on allocation failure. */
++static uint64_t
++get_heap_payload(struct panvk_device *dev, struct panvk_image *image,
++                 const void *data, uint32_t size)
++{
++   uint64_t addr = 0;
++
++   simple_mtx_lock(&image->heap_payloads.lock);
++
++   util_dynarray_foreach(&image->heap_payloads.entries,
++                         struct panvk_heap_payload, p) {
++      if (p->size == size && !memcmp(p->data, data, size)) {
++         addr = panvk_priv_mem_dev_addr(p->mem);
++         goto out;
++      }
++   }
++
++   struct panvk_heap_payload p = {
++      .data = malloc(size),
++      .size = size,
++   };
++   if (!p.data)
++      goto out;
++
++   memcpy(p.data, data, size);
++   /* Over-aligned on purpose: the payload keeps its offsets relative to the
++    * view's allocation, whose alignment it then still satisfies. */
++   p.mem = panvk_pool_upload_aligned(&dev->mempools.rw, data, size, 256);
++   if (!panvk_priv_mem_check_alloc(p.mem)) {
++      free(p.data);
++      goto out;
++   }
++
++   util_dynarray_append(&image->heap_payloads.entries, p);
++   addr = panvk_priv_mem_dev_addr(p.mem);
++
++out:
++   simple_mtx_unlock(&image->heap_payloads.lock);
++   return addr;
++}
++
++static void
++write_heap_null_desc(void *dst)
++{
++   pan_cast_and_pack(dst, NULL_DESCRIPTOR, cfg)
++      ;
++}
++
++/* Texture descriptors point at a payload in the view's memory. The view is
++ * temporary, so the payload moves to the image and the descriptor's Surfaces
++ * pointer follows it. */
++static void
++write_heap_image_desc(struct panvk_device *dev,
++                      const VkImageDescriptorInfoEXT *info,
++                      VkDescriptorType type, void *dst)
++{
++   VkImageView view_h;
++
++   if (!info || !info->pView ||
++       panvk_per_arch(CreateImageView)(panvk_device_to_handle(dev),
++                                       info->pView, NULL,
++                                       &view_h) != VK_SUCCESS) {
++      write_heap_null_desc(dst);
++      return;
++   }
++
++   VK_FROM_HANDLE(panvk_image_view, view, view_h);
++   struct panvk_image *image =
++      container_of(view->vk.image, struct panvk_image, vk);
++   struct mali_texture_packed desc = type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
++                                        ? view->descs.storage_tex[0]
++                                        : view->descs.tex[0];
++   const uint64_t view_mem = panvk_priv_mem_dev_addr(view->mem);
++   uint64_t surfaces;
++
++   STATIC_ASSERT(sizeof(desc) == PANVK_DESCRIPTOR_SIZE);
++   memcpy(&surfaces, (uint8_t *)&desc + 16, sizeof(surfaces));
++
++   if (view->mem_size && surfaces >= view_mem &&
++       surfaces < view_mem + view->mem_size) {
++      uint64_t payload =
++         get_heap_payload(dev, image, panvk_priv_mem_host_addr(view->mem),
++                          view->mem_size);
++      if (payload) {
++         surfaces = payload + (surfaces - view_mem);
++         memcpy((uint8_t *)&desc + 16, &surfaces, sizeof(surfaces));
++         memcpy(dst, &desc, sizeof(desc));
++      } else {
++         write_heap_null_desc(dst);
++      }
++   } else {
++      write_heap_null_desc(dst);
++   }
++
++   panvk_per_arch(DestroyImageView)(panvk_device_to_handle(dev), view_h, NULL);
++}
++
++static void
++write_heap_buffer_desc(const VkDeviceAddressRangeEXT *range,
++                       VkDescriptorType type, void *dst)
++{
++   if (!range || !range->address) {
++      write_heap_null_desc(dst);
++      return;
++   }
++
++   const bool is_ssbo = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++   assert(range->size <= UINT32_MAX);
++
++   pan_cast_and_pack(dst, BUFFER, cfg) {
++      cfg.address = range->address;
++      cfg.size = align(range->size, is_ssbo ? 4 : 16);
++   }
++}
++
++static void
++write_heap_texel_buffer_desc(const VkTexelBufferDescriptorInfoEXT *info,
++                             void *dst)
++{
++   if (!info || !info->addressRange.address) {
++      write_heap_null_desc(dst);
++      return;
++   }
++
++   enum pipe_format pfmt = vk_format_to_pipe_format(info->format);
++   struct pan_buffer_view bview = {
++      .format = pfmt,
++      .width_el = info->addressRange.size / util_format_get_blocksize(pfmt),
++      .base = info->addressRange.address,
++   };
++
++   GENX(pan_buffer_texture_emit)(&bview, dst);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_per_arch(WriteSamplerDescriptorsEXT)(
++   VkDevice _device, uint32_t samplerCount,
++   const VkSamplerCreateInfo *pSamplers,
++   const VkHostAddressRangeEXT *pDescriptors)
++{
++   for (uint32_t i = 0; i < samplerCount; i++) {
++      struct vk_sampler_state state;
++      struct mali_sampler_packed desc;
++
++      vk_sampler_state_init(&state, &pSamplers[i]);
++      panvk_per_arch(sampler_state_fill_desc)(&state, &desc);
++
++      assert(pDescriptors[i].size >= sizeof(desc));
++      memcpy(pDescriptors[i].address, &desc, sizeof(desc));
++   }
++
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_per_arch(WriteResourceDescriptorsEXT)(
++   VkDevice _device, uint32_t resourceCount,
++   const VkResourceDescriptorInfoEXT *pResources,
++   const VkHostAddressRangeEXT *pDescriptors)
++{
++   VK_FROM_HANDLE(panvk_device, dev, _device);
++
++   for (uint32_t i = 0; i < resourceCount; i++) {
++      const VkResourceDescriptorInfoEXT *res = &pResources[i];
++      void *dst = pDescriptors[i].address;
++
++      assert(pDescriptors[i].size >= PANVK_DESCRIPTOR_SIZE);
++
++      switch (res->type) {
++      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
++         write_heap_image_desc(dev, res->data.pImage, res->type, dst);
++         break;
++#if PAN_ARCH >= 15
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
++         const VkDeviceAddressRangeEXT *range = res->data.pAddressRange;
++         pan_cast_and_pack(dst, BUFFER, cfg) {
++            if (range && range->address) {
++               cfg.address = range->address;
++               cfg.size = UINT32_MAX;
++            }
++         }
++         break;
++      }
++#endif
++      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
++      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
++         write_heap_buffer_desc(res->data.pAddressRange, res->type, dst);
++         break;
++      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
++      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
++         write_heap_texel_buffer_desc(res->data.pTexelBuffer, dst);
++         break;
++      default:
++         UNREACHABLE("Unsupported descriptor heap resource type");
++      }
++   }
++
++   return VK_SUCCESS;
++}
++#endif
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -130,6 +130,7 @@
+ #endif
+ 
+    view->mem = panvk_pool_alloc_mem(&dev->mempools.rw, alloc_info);
++   view->mem_size = alloc_info.size;
+    if (!panvk_priv_mem_check_alloc(view->mem))
+       return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+--- a/src/panfrost/vulkan/panvk_vX_sampler.c
++++ b/src/panfrost/vulkan/panvk_vX_sampler.c
+@@ -177,6 +177,39 @@
+       cfg.reduction_mode = panvk_translate_reduction_mode(reduction_mode);
+ #endif
+    }
++}
++
++void
++panvk_per_arch(sampler_state_fill_desc)(const struct vk_sampler_state *s,
++                                        struct mali_sampler_packed *desc)
++{
++   const VkSamplerCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++      .flags = s->flags,
++      .magFilter = s->mag_filter,
++      .minFilter = s->min_filter,
++      .mipmapMode = s->mipmap_mode,
++      .addressModeU = s->address_mode_u,
++      .addressModeV = s->address_mode_v,
++      .addressModeW = s->address_mode_w,
++      .mipLodBias = s->mip_lod_bias,
++      .anisotropyEnable = s->anisotropy_enable,
++      .maxAnisotropy = s->max_anisotropy,
++      .compareEnable = s->compare_enable,
++      .compareOp = s->compare_op,
++      .minLod = s->min_lod,
++      .maxLod = s->max_lod,
++      .borderColor = s->border_color,
++      .unnormalizedCoordinates = s->unnormalized_coordinates,
++   };
++   VkClearColorValue border_color = s->border_color_value;
++
++#if PAN_ARCH == 7
++   panvk_afbc_reswizzle_border_color(&border_color, s->format);
++#endif
++
++   panvk_sampler_fill_desc(&info, desc, border_color, s->min_filter,
++                           s->mag_filter, s->reduction_mode, s->flags);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+--- a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
+@@ -883,6 +883,12 @@
+ {
+    bool progress = false;
+ 
++#if PAN_ARCH >= 9
++   /* Already lowered from descriptor heap offsets (lower_heap_tex). */
++   if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0)
++      return false;
++#endif
++
+    b->cursor = nir_before_instr(&tex->instr);
+ 
+    /* Remove index for input attachments, since after this pass the index is
+@@ -1136,6 +1142,135 @@
+       return false;
+    }
+ }
++
++#if PAN_ARCH >= 9
++/* VK_EXT_descriptor_heap. vk_nir_lower_descriptor_heaps turned every
++ * resource access into a byte offset in the resource or sampler heap. Both
++ * heaps are bound as resource table entries holding 32-byte descriptors, so
++ * a heap offset is a resource handle in that table. */
++static nir_def *
++heap_handle(nir_builder *b, uint32_t table, nir_def *offset_B)
++{
++   return nir_iadd_imm(
++      b, nir_ushr_imm(b, offset_B, util_logbase2(PANVK_DESCRIPTOR_SIZE)),
++      pan_res_handle(table, 0));
++}
++
++static bool
++lower_heap_tex(nir_builder *b, nir_tex_instr *tex)
++{
++   bool progress = false;
++
++   b->cursor = nir_before_instr(&tex->instr);
++
++   for (unsigned i = 0; i < tex->num_srcs; i++) {
++      switch (tex->src[i].src_type) {
++      case nir_tex_src_texture_heap_offset:
++         nir_src_rewrite(&tex->src[i].src,
++                         heap_handle(b, PANVK_HEAP_RESOURCE_TABLE,
++                                     tex->src[i].src.ssa));
++         tex->src[i].src_type = nir_tex_src_texture_handle;
++         progress = true;
++         break;
++      case nir_tex_src_sampler_heap_offset:
++         nir_src_rewrite(&tex->src[i].src,
++                         heap_handle(b, PANVK_HEAP_SAMPLER_TABLE,
++                                     tex->src[i].src.ssa));
++         tex->src[i].src_type = nir_tex_src_sampler_handle;
++         progress = true;
++         break;
++      default:
++         break;
++      }
++   }
++
++   if (!progress)
++      return false;
++
++   /* Entry 0 of the embedded sampler table is a default sampler for the ops
++    * that take none: the texture instructions always need one. */
++   if (nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) < 0) {
++      uint32_t idx = tex->embedded_sampler ? tex->sampler_index + 1 : 0;
++      nir_tex_instr_add_src(
++         tex, nir_tex_src_sampler_handle,
++         nir_imm_int(b, pan_res_handle(PANVK_HEAP_EMBEDDED_TABLE, idx)));
++      tex->embedded_sampler = false;
++   }
++
++   tex->texture_index = 0;
++   tex->sampler_index = 0;
++   return true;
++}
++
++static bool
++lower_heap_intrinsic(nir_builder *b, nir_intrinsic_instr *intr)
++{
++   b->cursor = nir_before_instr(&intr->instr);
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_heap_descriptor: {
++#if PAN_ARCH >= 15
++      if (nir_intrinsic_resource_type(intr) == nir_resource_type_acceleration_structure) {
++         nir_def *desc = heap_handle(b, PANVK_HEAP_RESOURCE_TABLE, intr->src[0].ssa);
++         nir_def_replace(&intr->def, pan_nir_load_va_desc(b, 1, 64, desc, 8));
++         return true;
++      }
++#endif
++      /* Buffer descriptors, in the vec2_index_32bit_offset form
++       * build_buffer_addr_for_res_index produces: (handle, array index,
++       * offset). */
++      assert(intr->def.num_components == 3 && intr->def.bit_size == 32);
++      nir_def *handle =
++         heap_handle(b, PANVK_HEAP_RESOURCE_TABLE, intr->src[0].ssa);
++      nir_def_replace(&intr->def,
++                      nir_vec3(b, handle, nir_imm_int(b, 0), nir_imm_int(b, 0)));
++      return true;
++   }
++
++   case nir_intrinsic_load_resource_heap_data: {
++      /* Table 62 exposes the resource table entries as buffers: this reads
++       * the resource heap memory itself. */
++      nir_def *heap = nir_imm_int(
++         b, pan_res_handle(VALHALL_RESOURCE_TABLE_IDX, PANVK_HEAP_RESOURCE_TABLE));
++      nir_def *val = nir_load_ubo(
++         b, intr->def.num_components, intr->def.bit_size, heap,
++         intr->src[0].ssa, .range = ~0u,
++         .align_mul = nir_intrinsic_align_mul(intr),
++         .align_offset = nir_intrinsic_align_offset(intr));
++      nir_def_replace(&intr->def, val);
++      return true;
++   }
++
++   case nir_intrinsic_image_heap_load:
++   case nir_intrinsic_image_heap_sparse_load:
++   case nir_intrinsic_image_heap_store:
++   case nir_intrinsic_image_heap_atomic:
++   case nir_intrinsic_image_heap_atomic_swap:
++   case nir_intrinsic_image_heap_size:
++   case nir_intrinsic_image_heap_samples:
++      nir_rewrite_image_intrinsic(
++         intr, heap_handle(b, PANVK_HEAP_RESOURCE_TABLE, intr->src[0].ssa),
++         nir_image_intrinsic_type_default);
++      return true;
++
++   default:
++      return false;
++   }
++}
++
++static bool
++lower_heap_instr(nir_builder *b, nir_instr *instr, UNUSED void *data)
++{
++   switch (instr->type) {
++   case nir_instr_type_tex:
++      return lower_heap_tex(b, nir_instr_as_tex(instr));
++   case nir_instr_type_intrinsic:
++      return lower_heap_intrinsic(b, nir_instr_as_intrinsic(instr));
++   default:
++      return false;
++   }
++}
++#endif
+ 
+ static bool
+ lower_descriptors_instr(nir_builder *b, nir_instr *instr, void *data)
+@@ -1551,6 +1686,11 @@
+       }
+    }
+ 
++#if PAN_ARCH >= 9
++   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_heap_instr,
++            nir_metadata_control_flow, NULL);
++#endif
++
+    NIR_PASS(progress, nir, nir_shader_instructions_pass,
+             collect_instr_desc_access, nir_metadata_all, &ctx);
+    if (!progress)
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -213,6 +213,7 @@
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+       .EXT_display_control = true,
+ #endif
++      .EXT_descriptor_heap = PAN_ARCH == 15,
+       .EXT_descriptor_indexing = PAN_ARCH >= 9,
+       .EXT_dynamic_rendering_unused_attachments = true,
+       .EXT_extended_dynamic_state = true,
+@@ -714,6 +715,10 @@
+ 
+       /* VK_EXT_custom_border_color */
+       .customBorderColors = true,
++
++      /* VK_EXT_descriptor_heap */
++      .descriptorHeap = PAN_ARCH == 15,
++      .descriptorHeapCaptureReplay = false,
+ 
+       /* VK_EXT_border_color_swizzle */
+       .borderColorSwizzle = true,
+@@ -1509,6 +1514,28 @@
+       .fragmentShadingRateWithCustomSampleLocations = false,
+       .fragmentShadingRateStrictMultiplyCombiner = PAN_ARCH >= 14,
+ 
++      /* VK_EXT_descriptor_heap: each heap is a resource table entry of
++       * PANVK_DESCRIPTOR_SIZE descriptors, indexed by a 24-bit handle. */
++      .samplerHeapAlignment = 64,
++      .resourceHeapAlignment = 64,
++      .maxSamplerHeapSize = PANVK_DESCRIPTOR_SIZE << 24,
++      .maxResourceHeapSize = PANVK_DESCRIPTOR_SIZE << 24,
++      .minSamplerHeapReservedRange = 0,
++      .minSamplerHeapReservedRangeWithEmbedded = 0,
++      .minResourceHeapReservedRange = 0,
++      .samplerDescriptorSize = PANVK_DESCRIPTOR_SIZE,
++      .imageDescriptorSize = PANVK_DESCRIPTOR_SIZE,
++      .bufferDescriptorSize = PANVK_DESCRIPTOR_SIZE,
++      .samplerDescriptorAlignment = PANVK_DESCRIPTOR_SIZE,
++      .imageDescriptorAlignment = PANVK_DESCRIPTOR_SIZE,
++      .bufferDescriptorAlignment = PANVK_DESCRIPTOR_SIZE,
++      .maxPushDataSize = 256, /* maxPushConstantsSize */
++      .imageCaptureReplayOpaqueDataSize = 0,
++      .maxDescriptorHeapEmbeddedSamplers = 2048,
++      .samplerYcbcrConversionCount = 1,
++      .sparseDescriptorHeaps = false,
++      .protectedDescriptorHeaps = false,
++
+       /* VK_EXT_graphics_pipeline_library */
+       .graphicsPipelineLibraryFastLinking = true,
+       .graphicsPipelineLibraryIndependentInterpolationDecoration = true,
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1850,6 +1850,11 @@
+                         uint32_t binding, uint32_t array_index)
+ {
+    const struct lower_ycbcr_state *state = _state;
++
++   /* Descriptor heap embedded samplers: no YCbCr conversion support. */
++   if (set == VK_NIR_YCBCR_SET_IMMUTABLE_SAMPLERS)
++      return NULL;
++
+    assert(set < state->set_layout_count);
+    assert(state->set_layouts[set] != NULL);
+    const struct panvk_descriptor_set_layout *set_layout =
+@@ -2675,10 +2680,55 @@
+ 
+ #if PAN_ARCH < 9
+    panvk_pool_free_mem(&shader->desc_info.others.map);
++#else
++   panvk_pool_free_mem(&shader->desc_info.embedded_samplers.descs);
+ #endif
+ 
+    vk_shader_free(vk_dev, pAllocator, &shader->vk);
+ }
++
++#if PAN_ARCH >= 9
++/* The PANVK_HEAP_EMBEDDED_TABLE contents: a default sampler (see
++ * lower_heap_tex) followed by the embedded samplers. */
++static VkResult
++upload_embedded_samplers(struct panvk_device *dev, struct panvk_shader *shader,
++                         const struct mali_sampler_packed *descs,
++                         uint32_t count)
++{
++   shader->desc_info.uses_heaps = true;
++   shader->desc_info.embedded_samplers.count = count;
++   shader->desc_info.embedded_samplers.descs = panvk_pool_upload_aligned(
++      &dev->mempools.rw, descs, count * sizeof(*descs), PANVK_DESCRIPTOR_SIZE);
++   if (!panvk_priv_mem_check_alloc(shader->desc_info.embedded_samplers.descs))
++      return panvk_error(shader, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++init_heap_desc_info(struct panvk_device *dev, struct panvk_shader *shader,
++                    const struct vk_shader_compile_info *info)
++{
++   if (!(info->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT))
++      return VK_SUCCESS;
++
++   const uint32_t count = 1 + info->embedded_sampler_count;
++   struct mali_sampler_packed *descs = malloc(count * sizeof(*descs));
++   if (!descs)
++      return panvk_error(shader, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   pan_pack(&descs[0], SAMPLER, cfg) {
++      cfg.clamp_integer_array_indices = false;
++   }
++   for (uint32_t i = 0; i < info->embedded_sampler_count; i++)
++      panvk_per_arch(sampler_state_fill_desc)(&info->embedded_samplers[i],
++                                              &descs[i + 1]);
++
++   VkResult result = upload_embedded_samplers(dev, shader, descs, count);
++   free(descs);
++   return result;
++}
++#endif
+ 
+ static const struct vk_shader_ops panvk_shader_ops;
+ 
+@@ -2706,6 +2756,14 @@
+                              pAllocator, size);
+    if (shader == NULL)
+       return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++#if PAN_ARCH >= 9
++   result = init_heap_desc_info(dev, shader, info);
++   if (result != VK_SUCCESS) {
++      panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
++      return result;
++   }
++#endif
+ 
+    nir_variable_mode robust_modes = 0;
+    if (info->robustness->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
+@@ -4371,6 +4429,18 @@
+                    sizeof(*shader->desc_info.dyn_bufs.map) *
+                       shader->desc_info.dyn_bufs.count);
+    shader->desc_info.fs_varying_attr_desc_count = blob_read_uint32(blob);
++
++   const uint32_t embedded_count = blob_read_uint32(blob);
++   if (embedded_count) {
++      const struct mali_sampler_packed *descs = blob_read_bytes(
++         blob, embedded_count * sizeof(struct mali_sampler_packed));
++      if (blob->overrun)
++         return panvk_error(shader, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
++      VkResult result =
++         upload_embedded_samplers(dev, shader, descs, embedded_count);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+ #endif
+ 
+    return VK_SUCCESS;
+@@ -4662,6 +4732,14 @@
+                     sizeof(*shader->desc_info.dyn_bufs.map) *
+                        shader->desc_info.dyn_bufs.count);
+    blob_write_uint32(blob, shader->desc_info.fs_varying_attr_desc_count);
++
++   /* Nonzero exactly when the shader uses heaps. The GPU never writes the
++    * table, so the host copy is current. */
++   const uint32_t embedded_count = shader->desc_info.embedded_samplers.count;
++   blob_write_uint32(blob, embedded_count);
++   blob_write_bytes(
++      blob, panvk_priv_mem_host_addr(shader->desc_info.embedded_samplers.descs),
++      embedded_count * sizeof(struct mali_sampler_packed));
+ #endif
+ }
+ 
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -1323,6 +1323,7 @@
+    }
+ 
+    panvk_per_arch(cmd_inherit_render_state)(cmdbuf, pBeginInfo);
++   panvk_per_arch(cmd_inherit_desc_heaps)(cmdbuf, pBeginInfo);
+ 
+    if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
+       const VkCommandBufferInheritanceConditionalRenderingInfoEXT *cond_info =

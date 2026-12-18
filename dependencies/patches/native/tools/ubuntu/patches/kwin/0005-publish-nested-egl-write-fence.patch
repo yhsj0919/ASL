@@ -1,0 +1,45 @@
+diff --git a/src/backends/wayland/wayland_egl_backend.cpp b/src/backends/wayland/wayland_egl_backend.cpp
+index 66ae1b2..2689d0b 100644
+--- a/src/backends/wayland/wayland_egl_backend.cpp
++++ b/src/backends/wayland/wayland_egl_backend.cpp
+@@ -28,6 +28,8 @@
+ #include <cmath>
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
++#include <linux/dma-buf.h>
++#include <sys/ioctl.h>
+ #include <unistd.h>
+ 
+ namespace KWin
+@@ -105,9 +107,29 @@ bool WaylandEglLayer::doEndFrame(const Region &renderedDeviceRegion, const Regio
+     // Flush rendering commands to the dmabuf.
+     glFlush();
+     EGLNativeFence releaseFence{m_backend->eglDisplayObject()};
++    auto fence = releaseFence.takeFileDescriptor();
++    auto *buffer = m_buffer->buffer();
++
++    // The nested compositor consumes this buffer through implicit DMA-BUF
++    // synchronization. Publish this frame's EGL write fence before handing
++    // the buffer to Wayland. Complete the write locally if import is unavailable.
++    const auto *attributes = buffer->dmabufAttributes();
++    bool published = fence.isValid() && attributes && attributes->planeCount > 0;
++    if (published) {
++        dma_buf_import_sync_file sync = {DMA_BUF_SYNC_WRITE, fence.get()};
++        for (int plane = 0; plane < attributes->planeCount; ++plane) {
++            if (ioctl(attributes->fd[plane].get(), DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &sync) != 0) {
++                published = false;
++                break;
++            }
++        }
++    }
++    if (!published) {
++        glFinish();
++    }
+ 
+-    setBuffer(m_backend->backend()->importBuffer(m_buffer->buffer()), damagedDeviceRegion);
+-    m_swapchain->release(m_buffer, releaseFence.takeFileDescriptor());
++    setBuffer(m_backend->backend()->importBuffer(buffer), damagedDeviceRegion);
++    m_swapchain->release(m_buffer, std::move(fence));
+ 
+     m_damageJournal.add(damagedDeviceRegion);
+     return true;

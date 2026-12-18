@@ -1,0 +1,743 @@
+Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca, MIT, Copyright 2026 Pix Philosophy (HK) Limited and Mesa contributors.
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_perf_counters_by_region.c
+@@ -0,0 +1,158 @@
++/*
++ * Copyright © 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "panvk_perf_counters_by_region.h"
++
++#include "util/macros.h"
++
++const struct panvk_perf_counter_by_region
++   panvk_perf_counters_by_region[PANVK_PERF_COUNTERS_BY_REGION_COUNT] = {
++   {0x80000000, "RESERVED"},
++   {0x80000001, "RESERVED"},
++   {0x80000002, "RESERVED"},
++   {0x80000003, "RESERVED"},
++   {0x1d5, "Main phase active cycles"},
++   {0x12e, "Narrow arithmetic instructions"},
++   {0xd3, "Rasterized primitives"},
++   {0xd4, "Forward pixel kill buffer active cycles"},
++   {0x1d7, "Main phase front-end starvation cycles"},
++   {0xd6, "Fragment warps"},
++   {0xd9, "Partial rasterized fine quads"},
++   {0xd8, "Rasterized fine quads"},
++   {0xda, "Early ZS tested quads"},
++   {0xdb, "Early ZS updated quads"},
++   {0xdc, "Early ZS killed quads"},
++   {0xdd, "Late ZS tested quads"},
++   {0xde, "Late ZS killed quads"},
++   {0x80000011, "RESERVED"},
++   {0xdf, "Tiles"},
++   {0xe0, "Killed unchanged tiles"},
++   {0xe1, "Occluding quads"},
++   {0xe8, "Full warps"},
++   {0x1d8, "Compute or binning phase active cycles"},
++   {0xe3, "Non-main phase core tasks"},
++   {0xe4, "Non-fragment warps"},
++   {0x1da, "Compute or binning phase starvation cycles"},
++   {0xe6, "Execution core active cycles"},
++   {0xf1, "Arithmetic FMA pipe instructions"},
++   {0xf2, "Arithmetic CVT pipe instructions"},
++   {0xf3, "Arithmetic SFU pipe instructions"},
++   {0xf4, "Message instructions"},
++   {0xeb, "Diverged instructions"},
++   {0x1a3, "Processing unit I-cache starvation cycles"},
++   {0xec, "Processing unit starvation cycles"},
++   {0xf7, "Blend shader instructions"},
++   {0x10b, "Texture message read beats"},
++   {0x10e, "Texture descriptor stall cycles"},
++   {0x10f, "Texture fetch stall cycles"},
++   {0x110, "Texture filtering stall cycles"},
++   {0xfd, "Texture filtering cycles"},
++   {0x38, "Ray tracing unit read beats from L2 cache"},
++   {0x39, "Ray tracing unit read beats from external memory"},
++   {0x13b, "Texture messages"},
++   {0x10c, "Texture message write beats"},
++   {0x113, "Load/store unit full read issues"},
++   {0x114, "Load/store unit partial read issues"},
++   {0x115, "Load/store unit full write issues"},
++   {0x116, "Load/store unit partial write issues"},
++   {0x117, "Load/store unit atomic issues"},
++   {0x80000031, "RESERVED"},
++   {0x143, "32-bit interpolation slots"},
++   {0x144, "16-bit interpolation slots"},
++   {0x80000034, "RESERVED"},
++   {0xcf, "Any workload active cycles"},
++   {0x11d, "Fragment front-end read beats from L2 cache"},
++   {0x11e, "Fragment front-end read beats from external memory"},
++   {0x11f, "Load/store unit read beats from L2 cache"},
++   {0x120, "Load/store unit read beats from external memory"},
++   {0x121, "Texture unit read beats from L2 cache"},
++   {0x122, "Texture unit read beats from external memory"},
++   {0x123, "Miscellaneous read beats from L2 cache"},
++   {0x124, "Load/store unit write beats to L2 memory system"},
++   {0x127, "Tile unit write beats to L2 memory system"},
++   {0x128, "Miscellaneous write beats to L2 memory system"},
++   {0x222, "Core cycles with 0-25% thread occupancy"},
++   {0x223, "Core cycles with 25-50% thread occupancy"},
++   {0x224, "Core cycles with 50-75% thread occupancy"},
++   {0x80000043, "RESERVED"},
++   {0x3b, "Rasterized coarse quads"},
++   {0x10024, "All fragment threads"},
++   {0x1ab, "Neural unit active shader clock cycles"},
++   {0x177, "Any slot arithmetic issue cycles"},
++   {0x187, "Slot 0 arithmetic issue cycles"},
++   {0x176, "Slot 1 arithmetic issue cycles"},
++   {0x215, "Ray tracing non-opaque opacity micromap hits"},
++   {0x214, "Ray tracing opaque opacity micromap hits"},
++   {0x216, "Ray tracing micromap misses"},
++   {0x1b9, "Ray tracing deep traversals"},
++   {0x139, "Ray tracing box tester issue cycles"},
++   {0x13a, "Ray tracing triangle tester issue cycles"},
++   {0x134, "Ray tracing opaque triangle hits"},
++   {0x135, "Ray tracing non-opaque triangle hits"},
++   {0x136, "Ray tracing first hit terminations"},
++   {0x137, "Ray tracing ray misses"},
++   {0x138, "Ray tracing started rays"},
++   {0x1ae, "Ray tracing box tests"},
++   {0x1b1, "Ray tracing triangle primitive tests"},
++   {0x156, "L1 texture cache load cycles"},
++   {0x152, "Simple texture load cycles"},
++   {0x155, "L1 texture cache output cycles"},
++   {0x154, "L1 texture cache lookup cycles"},
++   {0x151, "Texture messages with single quad"},
++   {0x159, "Texture cache lookup cycles"},
++   {0x153, "Complex texture load cycles"},
++   {0x158, "Texture index calculation cycles"},
++   {0x226, "Warps using 0-32 registers"},
++   {0x227, "Warps using 33-80 registers"},
++   {0x180, "Loaded fragment primitives"},
++   {0x182, "Fragment prepass culled primitives"},
++   {0x181, "Loaded fragment prepass primitives"},
++   {0x183, "Fragment prepass uncullable primitives"},
++   {0x184, "Fragment prepass early ZS updated quads"},
++   {0x185, "Fragment prepass tested quads"},
++   {0x186, "Fragment prepass killed quads"},
++   {0x17d, "Fragment prepass warps"},
++   {0x17f, "Fragment main pass stall cycles"},
++   {0x16e, "Deferred vertex warps"},
++   {0x1a1, "Blend unit issue cycles"},
++   {0x19f, "Attribute unit issue cycles"},
++   {0x19d, "Ray tracing unit backpressure cycles"},
++   {0x1af, "Ray tracing unit cache hit"},
++   {0x1b0, "Ray tracing unit cache miss"},
++   {0x17a, "Texture unit backpressure cycles"},
++   {0x17b, "Varying unit backpressure cycles"},
++   {0x178, "Blend unit backpressure cycles"},
++   {0x17c, "ZS unit backpressure cycles"},
++   {0x179, "Load/store unit backpressure cycles"},
++   {0x16f, "Attribute unit backpressure cycles"},
++   {0x217, "Ray tracing unit load/store cache write beats"},
++   {0x213, "Ray tracing box tests due to resumes"},
++   {0x1b6, "Ray tracing new trace messages"},
++   {0x1b7, "Ray tracing resume trace messages"},
++   {0x1ad, "Ray tracing unit issue cycles"},
++   {0x1b8, "Ray tracing resumed rays"},
++   {0x1b2, "Ray tracing TLAS box tests"},
++   {0x1b3, "Ray tracing BLAS instances"},
++   {0x1b5, "Ray tracing culled primitives"},
++   {0x1b4, "Ray tracing culled BLAS instances"},
++};
++
++uint32_t
++panvk_perf_counters_by_region_select(const uint32_t *ids, uint32_t count)
++{
++   const uint32_t n = MIN2(count, PANVK_PERF_COUNTERS_BY_REGION_MAX);
++   uint32_t select = 0;
++
++   for (uint32_t i = 0; i < n; i++) {
++      for (uint32_t c = 0; c < PANVK_PERF_COUNTERS_BY_REGION_COUNT; c++) {
++         if (panvk_perf_counters_by_region[c].id == ids[i]) {
++            select |= c << (8 * i);
++            break;
++         }
++      }
++   }
++
++   return select;
++}
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_perf_counters_by_region.h
+@@ -0,0 +1,28 @@
++/*
++ * Copyright © 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef PANVK_PERF_COUNTERS_BY_REGION_H
++#define PANVK_PERF_COUNTERS_BY_REGION_H
++
++#include <stdint.h>
++
++#define PANVK_PERF_COUNTERS_BY_REGION_COUNT 128
++#define PANVK_PERF_COUNTERS_BY_REGION_MAX   4
++#define PANVK_PERF_COUNTERS_REGION_SIZE     64
++#define PANVK_PERF_COUNTERS_REGION_STRIDE   16
++#define PANVK_PERF_COUNTERS_ROW_ALIGN       64
++
++struct panvk_perf_counter_by_region {
++   uint32_t id;
++   const char *name;
++};
++
++extern const struct panvk_perf_counter_by_region
++   panvk_perf_counters_by_region[PANVK_PERF_COUNTERS_BY_REGION_COUNT];
++
++uint32_t panvk_perf_counters_by_region_select(const uint32_t *ids,
++                                              uint32_t count);
++
++#endif
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -66,6 +66,7 @@
+   'panvk_nir_lower_gs.c',
+   'panvk_nir_lower_tile_image.c',
+   'panvk_physical_device.c',
++  'panvk_perf_counters_by_region.c',
+   'panvk_priv_bo.c',
+   'panvk_utrace.c',
+   'panvk_wsi.c',
+--- a/src/panfrost/genxml/v15.xml
++++ b/src/panfrost/genxml/v15.xml
+@@ -583,6 +583,8 @@
+     <value name="SYNC_SET64" value="52"/>
+     <value name="SYNC_WAIT64" value="53"/>
+     <value name="ARITH_REG64" value="57"/>
++    <value name="PERF_COUNTER_ENABLE" value="58"/>
++    <value name="PERF_COUNTER_DISABLE" value="59"/>
+     <value name="ENOP" value="128"/>
+   </enum>
+ 
+@@ -811,6 +813,14 @@
+     <field name="Draw ID" size="8" start="40" type="uint"/>
+     <field name="Stage" size="4" start="48" type="IDVS Pipeline Stage" default="Internal"/>
+     <field name="Opcode" size="8" start="56" type="CS Opcode" default="RUN_IDVS2"/>
++  </struct>
++
++  <struct name="CS PERF_COUNTER_ENABLE" size="2">
++    <field name="Opcode" size="8" start="56" type="CS Opcode" default="PERF_COUNTER_ENABLE"/>
++  </struct>
++
++  <struct name="CS PERF_COUNTER_DISABLE" size="2">
++    <field name="Opcode" size="8" start="56" type="CS Opcode" default="PERF_COUNTER_DISABLE"/>
+   </struct>
+ 
+   <struct name="CS RUN_FRAGMENT2" size="2">
+@@ -1499,7 +1509,8 @@
+     <value name="SAMPLE_POSITION_ARRAY_POINTER" value="44"/>
+     <value name="FRAME_SHADER_DCD_POINTER" value="46"/>
+     <value name="VRS_IMAGE" value="48"/>
+-    <!-- 50-51, 53 zero -->
++    <value name="PERF_COUNTER_PLANE_POINTER" value="50"/>
++    <value name="PERF_COUNTER_SELECT" value="53"/>
+     <value name="FBD_POINTER" value="54"/> <!-- SW ABI -->
+   </enum>
+ 
+@@ -2273,7 +2284,8 @@
+   <struct name="Fragment Flags 1" size="1">
+     <field name="Sample Count" size="3" start="0:0" type="uint" default="1" modifier="log2"/>
+     <field name="Sample Pattern" size="3" start="0:3" type="Sample Pattern"/>
+-    <!-- 0:6-0:7 zero -->
++    <field name="Perf Counters Enable" size="1" start="0:6" type="bool"/>
++    <field name="Serialize Regions" size="1" start="0:7" type="bool"/>
+     <field name="Effective Tile Size" size="4" start="0:9" type="uint" modifier="log2"/>
+     <field name="First provoking vertex" size="1" start="0:14" type="bool"/>
+     <field name="Point sprite coord origin max Y" size="1" start="0:15" type="bool" default="true"/>
+--- a/src/panfrost/genxml/cs_builder.h
++++ b/src/panfrost/genxml/cs_builder.h
+@@ -2365,6 +2365,37 @@
+    }
+ }
+ 
++#if PAN_ARCH >= 15
++static inline void
++cs_perf_counter_enable(struct cs_builder *b)
++{
++   cs_emit(b, PERF_COUNTER_ENABLE, I)
++      ;
++}
++
++static inline void
++cs_perf_counter_disable(struct cs_builder *b)
++{
++   cs_emit(b, PERF_COUNTER_DISABLE, I)
++      ;
++}
++#endif
++
++#if PAN_ARCH >= 15
++static inline void
++cs_bfins_imm32(struct cs_builder *b, struct cs_index dest, struct cs_index src,
++               uint8_t position, uint8_t width, uint16_t imm)
++{
++   cs_emit(b, BFINS_IMM32, I) {
++      I.destination = cs_dst32(b, dest);
++      I.source = cs_src32(b, src);
++      I.position = position;
++      I.width = width;
++      I.imm = imm;
++   }
++}
++#endif
++
+ static inline void
+ cs_error_barrier(struct cs_builder *b)
+ {
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -40,6 +40,7 @@
+ #include "panvk_entrypoints.h"
+ #include "panvk_image.h"
+ #include "panvk_instance.h"
++#include "panvk_perf_counters_by_region.h"
+ #include "panvk_physical_device.h"
+ #include "panvk_wsi.h"
+ 
+@@ -704,6 +705,41 @@
+       }
+    }
+    return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_EnumeratePhysicalDeviceQueueFamilyPerformanceCountersByRegionARM(
++   VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex,
++   uint32_t *pCounterCount, VkPerformanceCounterARM *pCounters,
++   VkPerformanceCounterDescriptionARM *pCounterDescriptions)
++{
++   VK_FROM_HANDLE(panvk_physical_device, physical_device, physicalDevice);
++   const uint32_t count =
++      physical_device->vk.supported_extensions.ARM_performance_counters_by_region &&
++            queueFamilyIndex == PANVK_QUEUE_FAMILY_GPU
++         ? PANVK_PERF_COUNTERS_BY_REGION_COUNT
++         : 0;
++
++   if (!pCounters && !pCounterDescriptions) {
++      *pCounterCount = count;
++      return VK_SUCCESS;
++   }
++
++   const uint32_t written = MIN2(*pCounterCount, count);
++   for (uint32_t i = 0; i < written; i++) {
++      if (pCounters)
++         pCounters[i].counterID = panvk_perf_counters_by_region[i].id;
++
++      if (pCounterDescriptions) {
++         pCounterDescriptions[i].flags = 0;
++         snprintf(pCounterDescriptions[i].name,
++                  sizeof(pCounterDescriptions[i].name), "%s",
++                  panvk_perf_counters_by_region[i].name);
++      }
++   }
++
++   *pCounterCount = written;
++   return written < count ? VK_INCOMPLETE : VK_SUCCESS;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -24,6 +24,7 @@
+ #include "panvk_cmd_draw.h"
+ #include "panvk_gs.h"
+ #include "panvk_descriptor_set_layout.h"
++#include "panvk_perf_counters_by_region.h"
+ #include "panvk_physical_device.h"
+ #include "panvk_wsi.h"
+ 
+@@ -222,6 +223,7 @@
+       .EXT_shader_atomic_float = true,
+       .EXT_shader_demote_to_helper_invocation = true,
+       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
++      .ARM_performance_counters_by_region = PAN_ARCH >= 15,
+       .KHR_fragment_shading_rate = PAN_ARCH == 15,
+       .EXT_shader_module_identifier = true,
+       .EXT_shader_object = PAN_ARCH == 15,
+@@ -728,6 +730,8 @@
+       .workgroupMemoryExplicitLayout16BitAccess = true,
+ 
+       /* VK_EXT_shader_module_identifier */
++      /* VK_ARM_performance_counters_by_region */
++      .performanceCountersByRegion = PAN_ARCH >= 15,
+       .pipelineFragmentShadingRate = PAN_ARCH == 15,
+       .shaderModuleIdentifier = true,
+       .shaderObject = PAN_ARCH == 15,
+@@ -1309,6 +1313,15 @@
+       .maxCombinedImageSamplerDescriptorCount = 1,
+       .maxFragmentSize = {2, 2},
+       .maxFragmentSizeAspectRatio = 2,
++#if PAN_ARCH >= 15
++      /* VK_ARM_performance_counters_by_region */
++      .maxPerRegionPerformanceCounters = PANVK_PERF_COUNTERS_BY_REGION_MAX,
++      .performanceCounterRegionSize = {PANVK_PERF_COUNTERS_REGION_SIZE,
++                                       PANVK_PERF_COUNTERS_REGION_SIZE},
++      .rowStrideAlignment = PANVK_PERF_COUNTERS_ROW_ALIGN,
++      .regionAlignment = PANVK_PERF_COUNTERS_REGION_STRIDE,
++      .identityTransformOrder = true,
++#endif
+       .maxFragmentShadingRateCoverageSamples = 16,
+       .maxFragmentShadingRateRasterizationSamples = VK_SAMPLE_COUNT_4_BIT,
+       .fragmentShadingRateClampCombinerInputs = false,
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -63,6 +63,13 @@
+ };
+ 
+ struct panvk_rendering_state {
++#if PAN_ARCH >= 15
++   struct {
++      struct pan_ptr planes;
++      uint32_t select;
++      bool serialize;
++   } perf_counters;
++#endif
+    VkRenderingFlags flags;
+    uint32_t layer_count;
+    uint32_t view_mask;
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -100,6 +100,9 @@
+ 
+    /** GPU address to the RENDER_TARGET descriptors. */
+    uint64_t rtd_pointer;
++#if PAN_ARCH >= 15
++   uint64_t perf_counter_plane;
++#endif
+ } __attribute__((aligned(64)));
+ #endif /* PAN_ARCH >= 14 */
+ 
+@@ -311,8 +314,14 @@
+     * PANVK_G2_IRD is enabled. */
+    PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_0_START = 5,
+    PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_0_END = 47,
++#if PAN_ARCH >= 15
++   PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_1_START = 50,
++   PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_1_END = 53,
++#else
+    PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_1_START = 52,
+    PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_1_END = 52,
++#endif
++
+    PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_2_START = 54,
+    PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_2_END = 55,
+ #else
+@@ -1226,6 +1235,23 @@
+    cs_load64_to(b, cs_sr_reg64(b, FRAGMENT, FRAME_SHADER_DCD_POINTER), fbd_ptr,
+                 offsetof(struct panvk_fb_layer_state, dcd_pointer));
+ }
++#if PAN_ARCH >= 15
++static inline void
++cs_emit_layer_perf_counter_state(struct cs_builder *b, struct cs_index fbd_ptr)
++{
++   struct cs_index plane = cs_sr_reg64(b, FRAGMENT, PERF_COUNTER_PLANE_POINTER);
++   struct cs_index flags1 = cs_sr_reg32(b, FRAGMENT, FLAGS_1);
++
++   cs_load64_to(b, plane, fbd_ptr,
++                offsetof(struct panvk_fb_layer_state, perf_counter_plane));
++
++   /* Perf Counters Enable is bit 6 of Fragment Flags 1. */
++   cs_if(b, MALI_CS_CONDITION_NEQUAL, plane)
++      cs_bfins_imm32(b, flags1, flags1, 6, 1, 1);
++   cs_else(b)
++      cs_bfins_imm32(b, flags1, flags1, 6, 1, 0);
++}
++#endif
+ #endif /* PAN_ARCH >= 14 */
+ 
+ void panvk_per_arch(collect_crc_invalidation_deps)(const VkDependencyInfo *info,
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -20,6 +20,7 @@
+ 
+ #include "panvk_buffer.h"
+ #include "panvk_cmd_alloc.h"
++#include "panvk_perf_counters_by_region.h"
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_cmd_desc_state.h"
+ #include "panvk_cmd_draw.h"
+@@ -2080,6 +2081,23 @@
+ }
+ 
+ #if PAN_ARCH >= 14
++#if PAN_ARCH >= 15
++static uint64_t
++get_perf_counter_plane(const struct panvk_rendering_state *render,
++                       uint32_t layer)
++{
++   const struct pan_ptr planes = render->perf_counters.planes;
++
++   if (!planes.gpu)
++      return 0;
++
++   const struct mali_generic_plane_packed *descs = planes.cpu;
++   pan_unpack(&descs[layer], GENERIC_PLANE, plane);
++
++   return plane.pointer ? planes.gpu + layer * pan_size(GENERIC_PLANE) : 0;
++}
++#endif
++
+ static void
+ init_layer_fragment_state(const struct pan_fb_desc_info *info,
+                           const struct pan_ptr fbd, const bool has_zs_crc_ext)
+@@ -2487,6 +2505,10 @@
+       uint32_t new_fbd_flags = GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
+ #if PAN_ARCH >= 14
+       init_layer_fragment_state(&fbd_info, fbd, has_zs_crc_ext);
++#if PAN_ARCH >= 15
++      ((struct panvk_fb_layer_state *)fbd.cpu)->perf_counter_plane =
++         get_perf_counter_plane(&cmdbuf->state.gfx.render, i);
++#endif
+ #endif
+ 
+       /* Make sure all FBDs have the same flags. */
+@@ -5686,6 +5708,61 @@
+    }
+ }
+ 
++#if PAN_ARCH >= 15
++static void
++init_perf_counters(struct panvk_cmd_buffer *cmdbuf,
++                   const VkRenderingInfo *rendering)
++{
++   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
++   const VkRenderPassPerformanceCountersByRegionBeginInfoARM *info =
++      vk_find_struct_const(rendering->pNext,
++                           RENDER_PASS_PERFORMANCE_COUNTERS_BY_REGION_BEGIN_INFO_ARM);
++
++   memset(&render->perf_counters, 0, sizeof(render->perf_counters));
++   if (!info)
++      return;
++
++   const uint32_t layer_count = calc_enabled_layer_count(cmdbuf);
++   struct pan_ptr planes =
++      panvk_cmd_alloc_desc_array(cmdbuf, layer_count, GENERIC_PLANE);
++   if (!planes.gpu)
++      return;
++
++   const struct pan_fb_bbox *area = &render->fb.layout.render_area_px;
++   const uint32_t cols = area->max_x / PANVK_PERF_COUNTERS_REGION_SIZE + 1;
++   const uint32_t rows = area->max_y / PANVK_PERF_COUNTERS_REGION_SIZE + 1;
++   const uint32_t row_stride =
++      ALIGN_POT(cols * PANVK_PERF_COUNTERS_REGION_STRIDE,
++                PANVK_PERF_COUNTERS_ROW_ALIGN);
++   struct mali_generic_plane_packed *descs = planes.cpu;
++
++   for (uint32_t i = 0; i < layer_count; i++) {
++      const uint64_t addr =
++         i < info->counterAddressCount ? info->pCounterAddresses[i] : 0;
++
++      if (!addr) {
++         memset(&descs[i], 0, sizeof(descs[i]));
++         continue;
++      }
++
++      pan_pack(&descs[i], GENERIC_PLANE, cfg) {
++         cfg.clump_ordering = MALI_CLUMP_ORDERING_LINEAR;
++         cfg.clump_format = MALI_CLUMP_FORMAT_RAW128;
++         cfg.size = row_stride * rows;
++         cfg.pointer = addr;
++         cfg.row_stride = row_stride;
++         cfg.width = cols;
++         cfg.height = rows;
++      }
++   }
++
++   render->perf_counters.planes = planes;
++   render->perf_counters.select = panvk_perf_counters_by_region_select(
++      info->pCounterIndices, info->counterIndexCount);
++   render->perf_counters.serialize = info->serializeRegions;
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+                                   const VkRenderingInfo *pRenderingInfo)
+@@ -5757,6 +5834,9 @@
+    panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
+    if (cmdbuf->vk.record_result != VK_SUCCESS)
+       return;
++#if PAN_ARCH >= 15
++   init_perf_counters(cmdbuf, pRenderingInfo);
++#endif
+ 
+ #if PAN_ARCH == 15
+    if (g2_clear_rt >= 0) {
+@@ -6496,6 +6576,8 @@
+       cfg.point_sprite_coord_origin_max_y = false;
+       cfg.first_provoking_vertex = get_first_provoking_vertex(cmdbuf);
+ #if PAN_ARCH == 15
++      cfg.serialize_regions =
++         render->perf_counters.planes.gpu && render->perf_counters.serialize;
+       cfg.blend_suppress_inf = true;
+       cfg.blend_suppress_nan = true;
+       cfg.blend_suppress_signed_zero = true;
+@@ -6678,11 +6760,29 @@
+    }
+ 
+    struct cs_index fbd_pointer = cs_sr_reg64(b, FRAGMENT, FBD_POINTER);
++#if PAN_ARCH >= 15
++   const bool perf_counters =
++      cmdbuf->state.gfx.render.perf_counters.planes.gpu != 0;
++
++   if (perf_counters) {
++      cs_wait_slots(b, dev->csf.sb.all_mask);
++      cs_perf_counter_enable(b);
++      cs_update_frag_ctx(b)
++         cs_move32_to(b, cs_sr_reg32(b, FRAGMENT, PERF_COUNTER_SELECT),
++                      cmdbuf->state.gfx.render.perf_counters.select);
++   }
++#endif
++
+ 
+    if (cmdbuf->state.gfx.render.layer_count <= 1) {
+ #if PAN_ARCH >= 14
+-      cs_update_frag_ctx(b)
++      cs_update_frag_ctx(b) {
+          cs_emit_layer_fragment_state(b, fbd_pointer);
++#if PAN_ARCH >= 15
++         if (perf_counters)
++            cs_emit_layer_perf_counter_state(b, fbd_pointer);
++#endif
++      }
+       cs_trace_run_fragment2(b, tracing_ctx, cs_scratch_reg_tuple(b, 0, 4),
+                              false, MALI_TILE_RENDER_ORDER_Z_ORDER);
+ #else
+@@ -6698,8 +6798,13 @@
+          cs_add_imm32(b, remaining_layers, remaining_layers, -1);
+ 
+ #if PAN_ARCH >= 14
+-         cs_update_frag_ctx(b)
++         cs_update_frag_ctx(b) {
+             cs_emit_layer_fragment_state(b, fbd_pointer);
++#if PAN_ARCH >= 15
++            if (perf_counters)
++               cs_emit_layer_perf_counter_state(b, fbd_pointer);
++#endif
++         }
+          cs_trace_run_fragment2(b, tracing_ctx, run_fragment_regs, false,
+                                 MALI_TILE_RENDER_ORDER_Z_ORDER);
+ #else
+@@ -6793,6 +6898,13 @@
+                          SB_ID(DEFERRED_SYNC));
+ #else
+       async = cs_defer(SB_WAIT_ITER(sb_upd_ctx.cur_sb), SB_ID(DEFERRED_SYNC));
++#endif
++
++#if PAN_ARCH >= 15
++      if (perf_counters) {
++         cs_wait_slots(b, dev->csf.sb.all_mask);
++         cs_perf_counter_disable(b);
++      }
+ #endif
+ 
+       if (free_render_descs) {
+--- a/src/vulkan/runtime/vk_command_buffer.h
++++ b/src/vulkan/runtime/vk_command_buffer.h
+@@ -181,6 +181,7 @@
+    struct vk_attachment_state _attachments[8];
+ 
+    VkRenderPassSampleLocationsBeginInfoEXT *pass_sample_locations;
++   VkRenderPassPerformanceCountersByRegionBeginInfoARM *pass_perf_counters;
+ 
+    /**
+     * Bitmask of shader stages bound via a vk_pipeline since the last call to
+--- a/src/vulkan/runtime/vk_render_pass.c
++++ b/src/vulkan/runtime/vk_render_pass.c
+@@ -1390,6 +1390,54 @@
+    return new_loc;
+ }
+ 
++static VkRenderPassPerformanceCountersByRegionBeginInfoARM *
++clone_rp_perf_counters(
++   const VkRenderPassPerformanceCountersByRegionBeginInfoARM *info)
++{
++   VK_MULTIALLOC(ma);
++   VK_MULTIALLOC_DECL(&ma, VkRenderPassPerformanceCountersByRegionBeginInfoARM,
++                      new_info, 1);
++   VK_MULTIALLOC_DECL(&ma, VkDeviceAddress, addrs, info->counterAddressCount);
++   VK_MULTIALLOC_DECL(&ma, uint32_t, indices, info->counterIndexCount);
++   if (!vk_multialloc_alloc(&ma, vk_default_allocator(),
++                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT))
++      return NULL;
++
++   typed_memcpy(addrs, info->pCounterAddresses, info->counterAddressCount);
++   typed_memcpy(indices, info->pCounterIndices, info->counterIndexCount);
++
++   *new_info = (VkRenderPassPerformanceCountersByRegionBeginInfoARM) {
++      .sType =
++         VK_STRUCTURE_TYPE_RENDER_PASS_PERFORMANCE_COUNTERS_BY_REGION_BEGIN_INFO_ARM,
++      .counterAddressCount = info->counterAddressCount,
++      .pCounterAddresses = addrs,
++      .serializeRegions = info->serializeRegions,
++      .counterIndexCount = info->counterIndexCount,
++      .pCounterIndices = indices,
++   };
++
++   return new_info;
++}
++
++static VkRenderPassPerformanceCountersByRegionBeginInfoARM
++get_subpass_perf_counters(const struct vk_command_buffer *cmd_buffer)
++{
++   const struct vk_render_pass *pass = cmd_buffer->render_pass;
++   const VkRenderPassPerformanceCountersByRegionBeginInfoARM *info =
++      cmd_buffer->pass_perf_counters;
++   const uint32_t stride = pass->is_multiview
++                              ? util_bitcount(pass->view_mask)
++                              : cmd_buffer->framebuffer->layers;
++   const uint32_t first = MIN2(cmd_buffer->subpass_idx * stride,
++                               info->counterAddressCount);
++
++   VkRenderPassPerformanceCountersByRegionBeginInfoARM subpass_info = *info;
++   subpass_info.pNext = NULL;
++   subpass_info.counterAddressCount =
++      MIN2(stride, info->counterAddressCount - first);
++   subpass_info.pCounterAddresses = info->pCounterAddresses + first;
++   return subpass_info;
++}
+ static const VkSampleLocationsInfoEXT *
+ get_subpass_sample_locations(const VkRenderPassSampleLocationsBeginInfoEXT *loc,
+                              uint32_t subpass_idx)
+@@ -2501,6 +2549,12 @@
+    if (subpass->mrtss.multisampledRenderToSingleSampledEnable)
+       __vk_append_struct(&rendering, (void *)&subpass->mrtss);
+ 
++   VkRenderPassPerformanceCountersByRegionBeginInfoARM perf_counters;
++   if (cmd_buffer->pass_perf_counters) {
++      perf_counters = get_subpass_perf_counters(cmd_buffer);
++      __vk_append_struct(&rendering, &perf_counters);
++   }
++
+    disp->CmdBeginRendering(vk_command_buffer_to_handle(cmd_buffer),
+                            &rendering);
+ 
+@@ -2777,6 +2831,15 @@
+          att_state->clear_value = pRenderPassBeginInfo->pClearValues[a];
+    }
+ 
++   const VkRenderPassPerformanceCountersByRegionBeginInfoARM *rp_pc_info =
++      vk_find_struct_const(pRenderPassBeginInfo->pNext,
++                           RENDER_PASS_PERFORMANCE_COUNTERS_BY_REGION_BEGIN_INFO_ARM);
++   if (rp_pc_info) {
++      cmd_buffer->pass_perf_counters = clone_rp_perf_counters(rp_pc_info);
++      if (!cmd_buffer->pass_perf_counters)
++         vk_command_buffer_set_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
+    const VkRenderPassSampleLocationsBeginInfoEXT *rp_sl_info =
+       vk_find_struct_const(pRenderPassBeginInfo->pNext,
+                            RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT);
+@@ -2816,6 +2879,9 @@
+    if (cmd_buffer->attachments != cmd_buffer->_attachments)
+       free(cmd_buffer->attachments);
+    cmd_buffer->attachments = NULL;
++   if (cmd_buffer->pass_perf_counters != NULL)
++      vk_free(vk_default_allocator(), cmd_buffer->pass_perf_counters);
++   cmd_buffer->pass_perf_counters = NULL;
+    if (cmd_buffer->pass_sample_locations != NULL)
+       vk_free(vk_default_allocator(), cmd_buffer->pass_sample_locations);
+    cmd_buffer->pass_sample_locations = NULL;

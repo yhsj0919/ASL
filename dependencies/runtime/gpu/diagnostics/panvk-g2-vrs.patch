@@ -1,0 +1,336 @@
+SPDX-License-Identifier: MIT
+Adapted from Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca, Pix Philosophy and Mesa contributors.
+
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.h
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.h
+@@ -76,7 +76,7 @@
+ bool valhall_can_merge_workgroups(nir_shader *nir);
+ 
+ #define VALHAL_EX_FIFO_VARYING_BITS \
+-   (VARYING_BIT_PSIZ | VARYING_BIT_LAYER | VARYING_BIT_PRIMITIVE_ID)
++   (VARYING_BIT_PSIZ | VARYING_BIT_LAYER | VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_PRIMITIVE_SHADING_RATE)
+ 
+ #define DEFINE_OPTIONS(name, arch, merge_workgroups)                           \
+    static const nir_shader_compiler_options name = {                           \
+--- a/src/panfrost/compiler/bifrost/valhall/valhall.h
++++ b/src/panfrost/compiler/bifrost/valhall/valhall.h
+@@ -204,6 +204,7 @@
+    case VARYING_SLOT_PSIZ:
+    case VARYING_SLOT_LAYER:
+    case VARYING_SLOT_PRIMITIVE_ID:
++   case VARYING_SLOT_PRIMITIVE_SHADING_RATE:
+       return VA_SHADER_OUTPUT_ATTRIB;
+    default:
+       return VA_SHADER_OUTPUT_VARY;
+--- a/src/panfrost/compiler/pan_compiler.h
++++ b/src/panfrost/compiler/pan_compiler.h
+@@ -435,7 +435,7 @@
+ /* Varyings which go in PAN_VARYING_SECTION_ATTRIBS */
+ #define PAN_ATTRIB_VARYING_BITS                                   \
+    (VARYING_BIT_PSIZ | VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | \
+-    VARYING_BIT_PRIMITIVE_ID)
++    VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_PRIMITIVE_SHADING_RATE)
+ 
+ /* Varyings which go in PAN_VARYING_SECTION_SPECIAL (Midgard only) */
+ #define PAN_SPECIAL_VARYING_BITS                                  \
+--- a/src/panfrost/compiler/pan_nir_collect_varyings.c
++++ b/src/panfrost/compiler/pan_nir_collect_varyings.c
+@@ -307,6 +307,17 @@
+ static struct pan_varying_slot
+ hw_varying_slot(unsigned arch, mesa_shader_stage stage, gl_varying_slot slot)
+ {
++   if (arch >= 6 && stage != MESA_SHADER_FRAGMENT &&
++       slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
++      return (struct pan_varying_slot){
++         .location = VARYING_SLOT_PRIMITIVE_SHADING_RATE,
++         .alu_type = nir_type_uint8,
++         .ncomps = 1,
++         .section = PAN_VARYING_SECTION_ATTRIBS,
++         .offset = 4,
++      };
++   }
++
+    bool vs_pos = slot == VARYING_SLOT_POS && stage == MESA_SHADER_VERTEX;
+    /* pos is only special in fragment shader input, not vertex shader output */
+    if (arch < 6 && !vs_pos) {
+--- a/src/panfrost/genxml/v15.xml
++++ b/src/panfrost/genxml/v15.xml
+@@ -2392,7 +2392,7 @@
+ 
+   <struct name="VRS Image" size="2">
+     <field name="VRS Image Rate" size="3" start="0" type="VRS Image Rate"/>
+-    <field name="VRS Image Plane" size="59" start="5" type="address"/>
++    <field name="VRS Image Plane" size="59" start="5" type="address" modifier="shr(5)"/>
+   </struct>
+ 
+   <struct name="CRC" align="64" size="16">
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -105,6 +105,7 @@
+    uint64_t rtd_pointer;
+ #if PAN_ARCH >= 15
+    uint64_t perf_counter_plane;
++   struct mali_vrs_image_packed vrs_image;
+ #endif
+ } __attribute__((aligned(64)));
+ #endif /* PAN_ARCH >= 14 */
+@@ -1158,6 +1159,7 @@
+    case PANVK_SUBQUEUE_FRAGMENT:
+       return VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
++             VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+              VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+@@ -1251,6 +1253,10 @@
+                 offsetof(struct panvk_fb_layer_state, frame_argument));
+    cs_load64_to(b, cs_sr_reg64(b, FRAGMENT, FRAME_SHADER_DCD_POINTER), fbd_ptr,
+                 offsetof(struct panvk_fb_layer_state, dcd_pointer));
++#if PAN_ARCH == 15
++   cs_load64_to(b, cs_sr_reg64(b, FRAGMENT, VRS_IMAGE), fbd_ptr,
++                offsetof(struct panvk_fb_layer_state, vrs_image));
++#endif
+ }
+ #if PAN_ARCH >= 15
+ static inline void
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -591,6 +591,7 @@
+       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+       VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+       VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
++      VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+       VK_ACCESS_2_MICROMAP_READ_BIT_EXT;
+ 
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -2076,6 +2076,23 @@
+ 
+ #if PAN_ARCH >= 14
+ #if PAN_ARCH >= 15
++static struct mali_vrs_image_packed
++get_vrs_image(const struct panvk_rendering_state *render, uint32_t layer)
++{
++   struct mali_vrs_image_packed vrs = {0};
++
++   if (render->fsr.present && render->fsr.planes) {
++      pan_pack(&vrs, VRS_IMAGE, cfg) {
++         cfg.vrs_image_rate = render->fsr.granule;
++         cfg.vrs_image_plane =
++            render->fsr.planes +
++            pan_size(GENERIC_PLANE) * MIN2(layer, render->fsr.layers - 1);
++      }
++   }
++
++   return vrs;
++}
++
+ static uint64_t
+ get_perf_counter_plane(const struct panvk_rendering_state *render,
+                        uint32_t layer)
+@@ -2502,6 +2519,8 @@
+ #if PAN_ARCH >= 15
+       ((struct panvk_fb_layer_state *)fbd.cpu)->perf_counter_plane =
+          get_perf_counter_plane(&cmdbuf->state.gfx.render, i);
++      ((struct panvk_fb_layer_state *)fbd.cpu)->vrs_image =
++         get_vrs_image(&cmdbuf->state.gfx.render, layer_idx);
+ #endif
+ #endif
+ 
+@@ -2582,6 +2601,10 @@
+             GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
+ #if PAN_ARCH >= 14
+          init_layer_fragment_state(&fbd_info, fbd, has_zs_crc_ext);
++#if PAN_ARCH == 15
++         ((struct panvk_fb_layer_state *)fbd.cpu)->vrs_image =
++            get_vrs_image(&cmdbuf->state.gfx.render, layer_idx);
++#endif
+ #endif
+ 
+          /* Make sure all FBDs have the same flags. */
+@@ -4277,9 +4300,27 @@
+ #if PAN_ARCH >= 14
+          cfg.view_mask = cmdbuf->state.gfx.render.view_mask;
+ #if PAN_ARCH == 15
+-         /* Only pipeline rates. Per-sample shading requires fine fragments. */
++         /* Per-sample shading requires fine fragments. */
+          if (fs && !fs->info.fs.sample_shading) {
+-            const VkExtent2D size = dyns->fsr.fragment_size;
++            VkExtent2D size = dyns->fsr.fragment_size;
++            VkFragmentShadingRateCombinerOpKHR op = dyns->fsr.combiner_ops[0];
++            if (!(vs->info.outputs_written & VARYING_BIT_PRIMITIVE_SHADING_RATE)) {
++               if (op == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR ||
++                   op == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR)
++                  size = (VkExtent2D){1, 1};
++               op = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
++            }
++            VkFragmentShadingRateCombinerOpKHR image_op = dyns->fsr.combiner_ops[1];
++            if (!cmdbuf->state.gfx.render.fsr.present) {
++               if (image_op == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR ||
++                   image_op == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR) {
++                  size = (VkExtent2D){1, 1};
++                  op = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
++               }
++               image_op = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
++            }
++            cfg.vrs_combiner_1 = (enum mali_vrs_combiner)image_op;
++            cfg.vrs_combiner_0 = (enum mali_vrs_combiner)op;
+             cfg.vrs_draw_rate = (size.width == 2 ? 4 : 0) |
+                                 (size.height == 2 ? 1 : 0);
+          }
+--- a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+@@ -66,6 +66,12 @@
+    cs_store(b, cs_scratch_reg_tuple(b, 0, 2), dst, BITFIELD_MASK(2),
+             8 * sizeof(uint32_t));
+ 
++#if PAN_ARCH == 15
++   cs_load_to(b, cs_scratch_reg_tuple(b, 0, 2), src_other, BITFIELD_MASK(2),
++              offsetof(struct panvk_fb_layer_state, vrs_image));
++   cs_store(b, cs_scratch_reg_tuple(b, 0, 2), dst, BITFIELD_MASK(2),
++            offsetof(struct panvk_fb_layer_state, vrs_image));
++#endif
+    if (has_zs_ext)
+       cs_add_imm64(b, cs_scratch_reg64(b, 0), dst, dbd_offset);
+    else
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -69,6 +69,12 @@
+       uint32_t select;
+       bool serialize;
+    } perf_counters;
++   struct {
++      uint64_t planes;
++      uint32_t layers;
++      unsigned granule;
++      bool present;
++   } fsr;
+ #endif
+    VkRenderingFlags flags;
+    uint32_t layer_count;
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -65,7 +65,8 @@
+ 
+    if (image->vk.usage &
+        (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+-        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
++        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
++           VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
+       iusage.bind |= PAN_BIND_SAMPLER_VIEW;
+ 
+    if (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)
+@@ -248,7 +249,8 @@
+ 
+       /* Can't do AFBC if store/host copy is requested. */
+       if ((image->vk.usage | image->vk.stencil_usage) &
+-          (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
++          (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT |
++           VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR))
+          return false;
+ 
+       /* Can't do AFBC on v7- if mutable format is requested. */
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -1281,13 +1281,18 @@
+    VkFormatFeatureFlags2 buffer =
+       get_buffer_format_features(physical_device, format);
+ 
++   VkFormatFeatureFlags2 optimal = tex;
++   if (format == VK_FORMAT_R8_UINT &&
++       pan_arch(physical_device->kmod.dev->props.gpu_id) == 15)
++      optimal |= VK_FORMAT_FEATURE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++
+    VkFormatFeatureFlags tex_legacy = vk_format_features2_to_features(tex);
+    VkFormatFeatureFlags buffer_legacy =
+       vk_format_features2_to_features(buffer);
+ 
+    pFormatProperties->formatProperties = (VkFormatProperties){
+       .linearTilingFeatures = tex_legacy,
+-      .optimalTilingFeatures = tex_legacy,
++      .optimalTilingFeatures = vk_format_features2_to_features(optimal),
+       .bufferFeatures = buffer_legacy,
+    };
+ 
+@@ -1327,7 +1332,7 @@
+       vk_find_struct(pFormatProperties->pNext, FORMAT_PROPERTIES_3);
+    if (formatProperties3) {
+       formatProperties3->linearTilingFeatures = tex;
+-      formatProperties3->optimalTilingFeatures = tex;
++      formatProperties3->optimalTilingFeatures = optimal;
+       formatProperties3->bufferFeatures = buffer;
+    }
+ 
+@@ -1675,6 +1680,13 @@
+       }
+    }
+ 
++   if (all_usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) {
++      if (info->format != VK_FORMAT_R8_UINT || info->tiling != VK_IMAGE_TILING_OPTIMAL ||
++          pan_arch(physical_device->kmod.dev->props.gpu_id) != 15)
++         goto unsupported;
++      sampleCounts = VK_SAMPLE_COUNT_1_BIT;
++   }
++
+    *pImageFormatProperties = (VkImageFormatProperties){
+       .maxExtent = maxExtent,
+       .maxMipLevels = maxMipLevels,
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -677,6 +677,21 @@
+    memset(&render->s_attachment, 0, sizeof(render->s_attachment));
+    memset(&render->fb, 0, sizeof(render->fb));
+    render->bound_attachments = 0;
++#if PAN_ARCH == 15
++   memset(&render->fsr, 0, sizeof(render->fsr));
++   const VkRenderingFragmentShadingRateAttachmentInfoKHR *fsr_att =
++      vk_find_struct_const(pRenderingInfo->pNext,
++                           RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR);
++   if (fsr_att && fsr_att->imageView != VK_NULL_HANDLE) {
++      VK_FROM_HANDLE(panvk_image_view, fsr_view, fsr_att->imageView);
++      pan_unpack(&fsr_view->descs.tex[0], TEXTURE, fsr_tex);
++      render->fsr.present = true;
++      render->fsr.planes = fsr_tex.surfaces;
++      render->fsr.layers = MAX2(fsr_view->vk.layer_count, 1);
++      render->fsr.granule =
++         util_logbase2(fsr_att->shadingRateAttachmentTexelSize.width) - 3;
++   }
++#endif
+ 
+    const VkMultisampledRenderToSingleSampledInfoEXT *ms2ss_info =
+       vk_find_struct_const(pRenderingInfo,
+--- a/src/panfrost/vulkan/panvk_vX_image_view.c
++++ b/src/panfrost/vulkan/panvk_vX_image_view.c
+@@ -440,6 +440,9 @@
+    tex_usage_mask |= VK_IMAGE_USAGE_STORAGE_BIT;
+ #endif
+ 
++#if PAN_ARCH == 15
++   tex_usage_mask |= VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
++#endif
+    if (view->vk.usage & tex_usage_mask) {
+       result = prepare_tex_descs(view);
+       if (result != VK_SUCCESS)
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -766,7 +766,9 @@
+       /* VK_ARM_performance_counters_by_region */
+       .shaderInstrumentation = PAN_ARCH == 15,
+       .performanceCountersByRegion = PAN_ARCH >= 15,
++      .attachmentFragmentShadingRate = PAN_ARCH == 15,
+       .pipelineFragmentShadingRate = PAN_ARCH == 15,
++      .primitiveFragmentShadingRate = PAN_ARCH == 15,
+       .shaderModuleIdentifier = true,
+       .shaderObject = PAN_ARCH == 15,
+ 
+@@ -1382,6 +1384,9 @@
+ #endif
+       .maxFragmentShadingRateCoverageSamples = 16,
+       .maxFragmentShadingRateRasterizationSamples = VK_SAMPLE_COUNT_4_BIT,
++      .minFragmentShadingRateAttachmentTexelSize = {8, 8},
++      .maxFragmentShadingRateAttachmentTexelSize = {32, 32},
++      .maxFragmentShadingRateAttachmentTexelSizeAspectRatio = 1,
+       .fragmentShadingRateClampCombinerInputs = false,
+       .defaultRobustnessStorageBuffers =
+          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,

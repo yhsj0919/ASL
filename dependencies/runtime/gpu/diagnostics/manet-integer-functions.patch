@@ -1,0 +1,28 @@
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -130,6 +130,7 @@
+       .KHR_maintenance8 = true,
+       .KHR_maintenance9 = true,
+       .KHR_maintenance10 = true,
++      .INTEL_shader_integer_functions2 = PAN_ARCH == 15,
+       .KHR_map_memory2 = true,
+       .KHR_multiview = true,
+       .KHR_pipeline_binary = true,
+@@ -431,6 +432,7 @@
+       .shaderFloat64 = false,
+       .shaderInt64 = true,
+       .shaderInt16 = true,
++      .shaderIntegerFunctions2 = PAN_ARCH == 15,
+       .shaderResourceResidency = false,
+       .shaderResourceMinLod = false,
+       .sparseBinding = has_sparse,
+--- a/src/panfrost/compiler/kraid/compile.rs
++++ b/src/panfrost/compiler/kraid/compile.rs
+@@ -19,6 +19,7 @@
+ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
+     nir_shader_compiler_options {
+         lower_scmp: true,
++        lower_mul_32x16: true,
+         lower_flrp16: true,
+         lower_flrp32: true,
+         lower_flrp64: true,

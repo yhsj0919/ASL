@@ -1,0 +1,1550 @@
+Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca, MIT, Copyright 2026 Pix Philosophy (HK) Limited and Mesa contributors.
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_tensor.c
+@@ -0,0 +1,464 @@
++/*
++ * Copyright 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "panvk_tensor.h"
++#include "panvk_device.h"
++#include "panvk_device_memory.h"
++#include "panvk_entrypoints.h"
++#include "panvk_physical_device.h"
++
++#include "util/format/u_format.h"
++#include "util/u_math.h"
++#include "vk_format.h"
++#include "vk_log.h"
++#include "vk_util.h"
++
++struct panvk_tensor_format {
++   VkFormat format;
++   uint8_t size;
++   bool block_u;
++};
++
++static const struct panvk_tensor_format tensor_formats[] = {
++   {VK_FORMAT_R8_UINT, 1, true},     {VK_FORMAT_R8_SINT, 1, true},
++   {VK_FORMAT_R8_BOOL_ARM, 1, true}, {VK_FORMAT_R16_UINT, 2, true},
++   {VK_FORMAT_R16_SINT, 2, true},    {VK_FORMAT_R16_SFLOAT, 2, false},
++   {VK_FORMAT_R32_UINT, 4, true},    {VK_FORMAT_R32_SINT, 4, true},
++   {VK_FORMAT_R32_SFLOAT, 4, false}, {VK_FORMAT_R64_UINT, 8, false},
++   {VK_FORMAT_R64_SINT, 8, false},
++};
++
++static const struct panvk_tensor_format *
++find_tensor_format(VkFormat format)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(tensor_formats); i++) {
++      if (tensor_formats[i].format == format)
++         return &tensor_formats[i];
++   }
++
++   return NULL;
++}
++
++unsigned
++panvk_tensor_format_size(VkFormat format)
++{
++   const struct panvk_tensor_format *fmt = find_tensor_format(format);
++   return fmt ? fmt->size : 0;
++}
++
++static enum panvk_tensor_tiling
++get_tensor_tiling(VkTensorTilingARM tiling)
++{
++   switch (tiling) {
++   case VK_TENSOR_TILING_BRICK_16_WIDE_ARM:
++      return PANVK_TENSOR_TILING_BRICK_16;
++   case VK_TENSOR_TILING_BRICK_8_WIDE_ARM:
++      return PANVK_TENSOR_TILING_BRICK_8;
++   case VK_TENSOR_TILING_BRICK_4_WIDE_ARM:
++      return PANVK_TENSOR_TILING_BRICK_4;
++   case VK_TENSOR_TILING_BLOCK_U_INTERLEAVED_ARM:
++      return PANVK_TENSOR_TILING_BLOCK_U;
++   case VK_TENSOR_TILING_BLOCK_U_INTERLEAVED_64K_ARM:
++      return PANVK_TENSOR_TILING_BLOCK_U_64K;
++   default:
++      return PANVK_TENSOR_TILING_LINEAR;
++   }
++}
++
++static unsigned
++brick_width(enum panvk_tensor_tiling tiling)
++{
++   switch (tiling) {
++   case PANVK_TENSOR_TILING_BRICK_16:
++      return 16;
++   case PANVK_TENSOR_TILING_BRICK_8:
++      return 8;
++   case PANVK_TENSOR_TILING_BRICK_4:
++      return 4;
++   default:
++      UNREACHABLE("Not a brick tiling");
++   }
++}
++
++VkFormatFeatureFlags2
++panvk_get_tensor_format_features(const struct panvk_physical_device *pdev,
++                                 VkFormat format, VkTensorTilingARM tiling)
++{
++   const struct panvk_tensor_format *fmt = find_tensor_format(format);
++   if (!fmt || !pdev->vk.supported_extensions.ARM_tensors)
++      return 0;
++
++   const VkFormatFeatureFlags2 transfer =
++      VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
++      VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
++   if (get_tensor_tiling(tiling) != PANVK_TENSOR_TILING_LINEAR)
++      return 0;
++   return transfer | VK_FORMAT_FEATURE_2_TENSOR_SHADER_BIT_ARM;
++}
++
++bool
++panvk_tensor_image_aliasing_supported(VkFormat format)
++{
++   const VkImageAspectFlags aspects = vk_format_aspects(format);
++   if (aspects == VK_IMAGE_ASPECT_DEPTH_BIT ||
++       aspects == VK_IMAGE_ASPECT_STENCIL_BIT)
++      return true;
++
++   if (aspects != VK_IMAGE_ASPECT_COLOR_BIT)
++      return false;
++
++   const enum pipe_format pfmt = vk_format_to_pipe_format(format);
++   const struct util_format_description *desc = util_format_description(pfmt);
++   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN || util_format_is_srgb(pfmt) ||
++       util_format_is_scaled(pfmt))
++      return false;
++
++   const unsigned size = desc->channel[0].size;
++   if (size < 8 || size > 64 || !util_is_power_of_two_nonzero(size))
++      return false;
++
++   for (unsigned i = 1; i < desc->nr_channels; i++) {
++      if (desc->channel[i].size != size)
++         return false;
++   }
++
++   return true;
++}
++
++static void
++block_u_64k_granularity(unsigned bpp, unsigned *width, unsigned *height)
++{
++   switch (bpp) {
++   case 1:
++      *width = 256;
++      *height = 256;
++      break;
++   case 2:
++      *width = 256;
++      *height = 128;
++      break;
++   case 4:
++      *width = 128;
++      *height = 128;
++      break;
++   case 8:
++      *width = 128;
++      *height = 64;
++      break;
++   case 16:
++      *width = 64;
++      *height = 64;
++      break;
++   default:
++      *width = 1;
++      *height = 1;
++      break;
++   }
++}
++
++static void
++init_image_aliasing_strides(struct panvk_tensor *tensor, unsigned elem)
++{
++   const unsigned n = tensor->dim_count;
++   const uint32_t *d = tensor->dims;
++   uint32_t *s = tensor->strides;
++
++   const uint32_t bpp = elem * d[n - 1];
++   const uint32_t width = n >= 2 ? d[n - 2] : 1;
++   const uint32_t height = n >= 3 ? d[n - 3] : 1;
++   const uint32_t depth = n >= 4 ? d[n - 4] : 1;
++   const uint32_t row_stride = ALIGN_POT(width * bpp, 64);
++
++   s[n - 1] = elem;
++   if (n >= 2)
++      s[n - 2] = bpp;
++   if (n >= 3)
++      s[n - 3] = height > 1 ? row_stride : bpp * width;
++   if (n >= 4)
++      s[n - 4] = depth > 1 ? row_stride * height : s[n - 3] * height;
++}
++
++static void
++init_tensor_strides(struct panvk_tensor *tensor,
++                    const VkTensorDescriptionARM *desc)
++{
++   const unsigned n = tensor->dim_count;
++   const unsigned elem = panvk_tensor_format_size(tensor->format);
++   const uint32_t *d = tensor->rolling ? tensor->wraps : tensor->dims;
++   uint32_t *s = tensor->strides;
++
++   if (desc->pStrides) {
++      for (unsigned i = 0; i < n; i++)
++         s[i] = desc->pStrides[i];
++      return;
++   }
++
++   if (desc->tiling == VK_TENSOR_TILING_OPTIMAL_ARM &&
++       (desc->usage & VK_TENSOR_USAGE_IMAGE_ALIASING_BIT_ARM)) {
++      init_image_aliasing_strides(tensor, elem);
++      return;
++   }
++
++   s[n - 1] = elem;
++
++   switch (tensor->tiling) {
++   case PANVK_TENSOR_TILING_LINEAR:
++      for (unsigned i = n - 1; i > 0; i--)
++         s[i - 1] = s[i] * d[i];
++      break;
++
++   case PANVK_TENSOR_TILING_BRICK_16:
++   case PANVK_TENSOR_TILING_BRICK_8:
++   case PANVK_TENSOR_TILING_BRICK_4: {
++      const unsigned width = brick_width(tensor->tiling);
++      if (n >= 2)
++         s[n - 2] = DIV_ROUND_UP(d[n - 1], 64 / width / elem) * 64;
++      if (n >= 3)
++         s[n - 3] = s[n - 2] * DIV_ROUND_UP(d[n - 2], width);
++      for (unsigned i = n >= 3 ? n - 3 : 0; i > 0; i--)
++         s[i - 1] = s[i] * d[i];
++      break;
++   }
++
++   case PANVK_TENSOR_TILING_BLOCK_U:
++      if (n >= 2)
++         s[n - 2] = (elem * d[n - 1]) << 8;
++      if (n >= 3)
++         s[n - 3] = s[n - 2] * DIV_ROUND_UP(d[n - 2], 16);
++      if (n >= 4)
++         s[n - 4] = s[n - 3] * DIV_ROUND_UP(d[n - 3], 16);
++      break;
++
++   case PANVK_TENSOR_TILING_BLOCK_U_64K: {
++      unsigned width, height;
++      block_u_64k_granularity(elem * (d[n - 1] == 3 ? 4 : d[n - 1]), &width,
++                              &height);
++      if (n >= 2)
++         s[n - 2] = 0x10000;
++      if (n >= 3)
++         s[n - 3] = DIV_ROUND_UP(d[n - 2], width) << 16;
++      if (n >= 4)
++         s[n - 4] = s[n - 3] * DIV_ROUND_UP(d[n - 3], height);
++      break;
++   }
++   }
++}
++
++static void
++init_tensor_size(struct panvk_tensor *tensor)
++{
++   const unsigned n = tensor->dim_count;
++   const uint32_t *d = tensor->rolling ? tensor->wraps : tensor->dims;
++   uint64_t outer = d[0];
++
++   tensor->alignment = 64;
++
++   switch (tensor->tiling) {
++   case PANVK_TENSOR_TILING_LINEAR:
++      break;
++
++   case PANVK_TENSOR_TILING_BRICK_16:
++   case PANVK_TENSOR_TILING_BRICK_8:
++   case PANVK_TENSOR_TILING_BRICK_4:
++      if (n < 3)
++         outer = DIV_ROUND_UP(d[0], brick_width(tensor->tiling));
++      break;
++
++   case PANVK_TENSOR_TILING_BLOCK_U:
++      if (n <= 2)
++         outer = DIV_ROUND_UP(d[0], 16);
++      break;
++
++   case PANVK_TENSOR_TILING_BLOCK_U_64K:
++      tensor->alignment = 0x10000;
++      if (n < 4) {
++         unsigned width, height;
++         block_u_64k_granularity(
++            panvk_tensor_format_size(tensor->format) * d[n - 1], &width,
++            &height);
++         outer = DIV_ROUND_UP(d[0], height);
++      }
++      break;
++   }
++
++   tensor->size = tensor->strides[0] * outer;
++}
++
++static void
++init_tensor(struct panvk_tensor *tensor, const VkTensorCreateInfoARM *info)
++{
++   const VkTensorDescriptionARM *desc = info->pDescription;
++
++   tensor->flags = info->flags;
++   tensor->usage = desc->usage;
++   tensor->format = desc->format;
++   tensor->tiling = get_tensor_tiling(desc->tiling);
++   tensor->dim_count = desc->dimensionCount;
++   for (unsigned i = 0; i < desc->dimensionCount; i++)
++      tensor->dims[i] = desc->pDimensions[i];
++
++   const VkTensorRollingBackingCreateInfoARM *rolling =
++      vk_find_struct_const(info->pNext, TENSOR_ROLLING_BACKING_CREATE_INFO_ARM);
++   if (rolling) {
++      tensor->rolling = true;
++      memcpy(tensor->wraps, rolling->wraps,
++             desc->dimensionCount * sizeof(uint32_t));
++   }
++
++   init_tensor_strides(tensor, desc);
++   init_tensor_size(tensor);
++}
++
++static void
++get_tensor_memory_requirements(const struct panvk_device *device,
++                               const struct panvk_tensor *tensor,
++                               VkMemoryRequirements2 *reqs)
++{
++   const struct panvk_physical_device *pdev =
++      to_panvk_physical_device(device->vk.physical);
++   const bool dedicated = tensor->tiling == PANVK_TENSOR_TILING_BLOCK_U_64K;
++
++   reqs->memoryRequirements = (VkMemoryRequirements){
++      .size = tensor->size,
++      .alignment = tensor->alignment,
++      .memoryTypeBits = BITFIELD_MASK(pdev->memory.type_count),
++   };
++
++   vk_foreach_struct(sType, ext, reqs->pNext) {
++      switch (sType) {
++      case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
++         VkMemoryDedicatedRequirements *ded = (void *)ext;
++         ded->prefersDedicatedAllocation = dedicated;
++         ded->requiresDedicatedAllocation = dedicated;
++         break;
++      }
++      default:
++         vk_debug_ignored_stype(sType);
++         break;
++      }
++   }
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_CreateTensorARM(VkDevice _device, const VkTensorCreateInfoARM *pCreateInfo,
++                      const VkAllocationCallbacks *pAllocator,
++                      VkTensorARM *pTensor)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++
++   struct panvk_tensor *tensor = vk_object_zalloc(
++      &device->vk, pAllocator, sizeof(*tensor), VK_OBJECT_TYPE_TENSOR_ARM);
++   if (!tensor)
++      return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   init_tensor(tensor, pCreateInfo);
++
++   *pTensor = panvk_tensor_to_handle(tensor);
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_DestroyTensorARM(VkDevice _device, VkTensorARM _tensor,
++                       const VkAllocationCallbacks *pAllocator)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++   VK_FROM_HANDLE(panvk_tensor, tensor, _tensor);
++
++   if (!tensor)
++      return;
++
++   if (tensor->dev_addr)
++      panvk_address_binding_report(device, &tensor->base, tensor->dev_addr,
++                                   tensor->size,
++                                   VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
++
++   vk_object_free(&device->vk, pAllocator, tensor);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetTensorMemoryRequirementsARM(
++   VkDevice _device, const VkTensorMemoryRequirementsInfoARM *pInfo,
++   VkMemoryRequirements2 *pMemoryRequirements)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++   VK_FROM_HANDLE(panvk_tensor, tensor, pInfo->tensor);
++
++   get_tensor_memory_requirements(device, tensor, pMemoryRequirements);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetDeviceTensorMemoryRequirementsARM(
++   VkDevice _device, const VkDeviceTensorMemoryRequirementsARM *pInfo,
++   VkMemoryRequirements2 *pMemoryRequirements)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++   struct panvk_tensor tensor = {0};
++
++   init_tensor(&tensor, pInfo->pCreateInfo);
++   get_tensor_memory_requirements(device, &tensor, pMemoryRequirements);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_BindTensorMemoryARM(VkDevice _device, uint32_t bindInfoCount,
++                          const VkBindTensorMemoryInfoARM *pBindInfos)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++
++   for (uint32_t i = 0; i < bindInfoCount; i++) {
++      VK_FROM_HANDLE(panvk_tensor, tensor, pBindInfos[i].tensor);
++      VK_FROM_HANDLE(panvk_device_memory, mem, pBindInfos[i].memory);
++
++      tensor->dev_addr = mem->addr.dev + pBindInfos[i].memoryOffset;
++      panvk_address_binding_report(device, &tensor->base, tensor->dev_addr,
++                                   tensor->size,
++                                   VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
++   }
++
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_DestroyTensorViewARM(VkDevice _device, VkTensorViewARM tensorView,
++                           const VkAllocationCallbacks *pAllocator)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++   VK_FROM_HANDLE(panvk_tensor_view, view, tensorView);
++
++   if (view)
++      vk_object_free(&device->vk, pAllocator, view);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceExternalTensorPropertiesARM(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceExternalTensorInfoARM *pExternalTensorInfo,
++   VkExternalTensorPropertiesARM *pExternalTensorProperties)
++{
++   VK_FROM_HANDLE(panvk_physical_device, pdev, physicalDevice);
++   const VkExternalMemoryHandleTypeFlagBits handle_type =
++      pExternalTensorInfo->handleType;
++   VkExternalMemoryProperties props = {0};
++
++   switch (handle_type) {
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
++      props.externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++      props.compatibleHandleTypes = handle_type;
++      break;
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID:
++      if (pdev->vk.supported_extensions
++             .ANDROID_external_memory_android_hardware_buffer) {
++         props.externalMemoryFeatures =
++            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++            VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++         props.exportFromImportedHandleTypes = handle_type;
++         props.compatibleHandleTypes = handle_type;
++      }
++      break;
++   default:
++      break;
++   }
++
++   pExternalTensorProperties->externalMemoryProperties = props;
++}
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_tensor.h
+@@ -0,0 +1,78 @@
++/*
++ * Copyright 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef PANVK_TENSOR_H
++#define PANVK_TENSOR_H
++
++#include <stdint.h>
++
++#include "panvk_macros.h"
++
++#include "panvk_tensor_desc.h"
++
++#include "vk_object.h"
++
++#define PANVK_MAX_TENSOR_DIMS        4
++
++struct panvk_cmd_buffer;
++struct panvk_physical_device;
++
++enum panvk_tensor_tiling {
++   PANVK_TENSOR_TILING_LINEAR = 0,
++   PANVK_TENSOR_TILING_BRICK_16 = 1,
++   PANVK_TENSOR_TILING_BRICK_8 = 2,
++   PANVK_TENSOR_TILING_BRICK_4 = 3,
++   PANVK_TENSOR_TILING_BLOCK_U = 4,
++   PANVK_TENSOR_TILING_BLOCK_U_64K = 5,
++};
++
++struct panvk_tensor {
++   struct vk_object_base base;
++
++   VkTensorCreateFlagsARM flags;
++   VkTensorUsageFlagsARM usage;
++   VkFormat format;
++   enum panvk_tensor_tiling tiling;
++
++   uint32_t dim_count;
++   uint32_t dims[PANVK_MAX_TENSOR_DIMS];
++   uint32_t strides[PANVK_MAX_TENSOR_DIMS];
++
++   bool rolling;
++   uint32_t wraps[PANVK_MAX_TENSOR_DIMS];
++
++   uint64_t size;
++   uint64_t alignment;
++   uint64_t dev_addr;
++};
++
++VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_tensor, base, VkTensorARM,
++                               VK_OBJECT_TYPE_TENSOR_ARM)
++
++struct panvk_tensor_view {
++   struct vk_object_base base;
++
++   struct panvk_tensor *tensor;
++   VkFormat format;
++   uint32_t desc[PANVK_TENSOR_DESCRIPTOR_SIZE / 4];
++};
++
++VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_tensor_view, base, VkTensorViewARM,
++                               VK_OBJECT_TYPE_TENSOR_VIEW_ARM)
++
++unsigned panvk_tensor_format_size(VkFormat format);
++
++VkFormatFeatureFlags2
++panvk_get_tensor_format_features(const struct panvk_physical_device *pdev,
++                                 VkFormat format, VkTensorTilingARM tiling);
++
++bool panvk_tensor_image_aliasing_supported(VkFormat format);
++
++#ifdef PAN_ARCH
++void panvk_per_arch(meta_copy_tensor)(struct panvk_cmd_buffer *cmdbuf,
++                                      const VkCopyTensorInfoARM *info);
++#endif
++
++#endif
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_tensor_desc.h
+@@ -0,0 +1,43 @@
++#ifndef PANVK_TENSOR_DESC_H
++#define PANVK_TENSOR_DESC_H
++
++#include <stdint.h>
++#include <string.h>
++
++#define PANVK_TENSOR_DESCRIPTOR_SIZE 64
++
++enum {
++   PANVK_TENSOR_DESC_STRIDE_OFFSET = 12,
++   PANVK_TENSOR_DESC_STRIDE_WORDS = 3,
++   PANVK_TENSOR_DESC_ADDRESS_OFFSET = 24,
++   PANVK_TENSOR_DESC_ADDRESS_WORDS = 2,
++};
++
++static inline void
++panvk_tensor_desc_patch(void *dest, const void *bound)
++{
++   uint32_t strides[PANVK_TENSOR_DESC_STRIDE_WORDS];
++   uint32_t address[PANVK_TENSOR_DESC_ADDRESS_WORDS];
++
++   memcpy(strides, (const char *)bound + PANVK_TENSOR_DESC_STRIDE_OFFSET,
++          sizeof(strides));
++   memcpy(address, (const char *)bound + PANVK_TENSOR_DESC_ADDRESS_OFFSET,
++          sizeof(address));
++   memcpy((char *)dest + PANVK_TENSOR_DESC_ADDRESS_OFFSET, address,
++          sizeof(address));
++   memcpy((char *)dest + PANVK_TENSOR_DESC_STRIDE_OFFSET, strides,
++          sizeof(strides));
++}
++
++static inline void
++panvk_tensor_desc_relocate(void *dest, const void *template_desc,
++                           const void *bound)
++{
++   uint32_t desc[PANVK_TENSOR_DESCRIPTOR_SIZE / sizeof(uint32_t)];
++
++   memcpy(desc, template_desc, sizeof(desc));
++   panvk_tensor_desc_patch(desc, bound);
++   memcpy(dest, desc, sizeof(desc));
++}
++
++#endif
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_vX_tensor.c
+@@ -0,0 +1,115 @@
++/*
++ * Copyright 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "genxml/gen_macros.h"
++
++#include "panvk_cmd_buffer.h"
++#include "panvk_device.h"
++#include "panvk_entrypoints.h"
++#include "panvk_meta.h"
++#include "panvk_physical_device.h"
++#include "panvk_tensor.h"
++
++#include "nir_builder.h"
++#include "util/u_math.h"
++#include "vk_log.h"
++#include "vk_meta.h"
++
++static void
++init_tensor_view(struct panvk_tensor_view *view, struct panvk_tensor *tensor,
++                 VkFormat format)
++{
++   static_assert(sizeof(view->desc) == sizeof(struct mali_tensor_packed),
++                 "tensor descriptor size mismatch");
++
++   view->tensor = tensor;
++   view->format = format;
++   memset(view->desc, 0, sizeof(view->desc));
++   memcpy(view->desc, &tensor->dev_addr, sizeof(tensor->dev_addr));
++   for (unsigned d = 0; d < tensor->dim_count; ++d) {
++      view->desc[4 + d] = tensor->dims[d];
++      view->desc[8 + d] = tensor->strides[d];
++      view->desc[12 + d] = tensor->rolling ? tensor->wraps[d] : tensor->dims[d];
++   }
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_per_arch(CreateTensorViewARM)(VkDevice _device,
++                                    const VkTensorViewCreateInfoARM *pCreateInfo,
++                                    const VkAllocationCallbacks *pAllocator,
++                                    VkTensorViewARM *pView)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++   VK_FROM_HANDLE(panvk_tensor, tensor, pCreateInfo->tensor);
++
++   struct panvk_tensor_view *view =
++      vk_object_zalloc(&device->vk, pAllocator, sizeof(*view),
++                       VK_OBJECT_TYPE_TENSOR_VIEW_ARM);
++   if (!view)
++      return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   init_tensor_view(view, tensor, pCreateInfo->format);
++
++   *pView = panvk_tensor_view_to_handle(view);
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdCopyTensorARM)(VkCommandBuffer cmd, const VkCopyTensorInfoARM *info)
++{
++   VK_FROM_HANDLE(panvk_tensor, src, info->srcTensor);
++   VK_FROM_HANDLE(panvk_tensor, dst, info->dstTensor);
++   const unsigned bytes = panvk_tensor_format_size(src->format);
++   VkDeviceMemoryCopyKHR rows[32];
++   VkCopyDeviceMemoryInfoKHR batch = {
++      .sType = VK_STRUCTURE_TYPE_COPY_DEVICE_MEMORY_INFO_KHR,
++      .pRegions = rows,
++   };
++   for (unsigned i = 0; i < info->regionCount; ++i) {
++      const VkTensorCopyARM *r = &info->pRegions[i];
++      unsigned last = r->dimensionCount - 1;
++      uint64_t pos[4] = {0}, extent[4];
++      for (unsigned d = 0; d <= last; ++d)
++         extent[d] = r->pExtent ? r->pExtent[d] : src->dims[d];
++      for (;;) {
++         uint64_t a = src->dev_addr, b = dst->dev_addr;
++         uint64_t run = extent[last] - pos[last];
++         for (unsigned d = 0; d <= last; ++d) {
++            uint64_t x = pos[d] + (r->pSrcOffset ? r->pSrcOffset[d] : 0);
++            uint64_t y = pos[d] + (r->pDstOffset ? r->pDstOffset[d] : 0);
++            if (src->rolling && src->wraps[d]) {
++               x %= src->wraps[d];
++               if (d == last) run = MIN2(run, src->wraps[d] - x);
++            }
++            if (dst->rolling && dst->wraps[d]) {
++               y %= dst->wraps[d];
++               if (d == last) run = MIN2(run, dst->wraps[d] - y);
++            }
++            a += x * src->strides[d];
++            b += y * dst->strides[d];
++         }
++         if (src->strides[last] != bytes || dst->strides[last] != bytes)
++            run = 1;
++         rows[batch.regionCount++] = (VkDeviceMemoryCopyKHR){
++            .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_COPY_KHR,
++            .srcRange = {a, run * bytes},
++            .dstRange = {b, run * bytes},
++         };
++         if (batch.regionCount == ARRAY_SIZE(rows)) {
++            panvk_per_arch(CmdCopyMemoryKHR)(cmd, &batch);
++            batch.regionCount = 0;
++         }
++         pos[last] += run;
++         int d = last;
++         while (d >= 0 && pos[d] == extent[d]) {
++            pos[d--] = 0;
++            if (d >= 0) ++pos[d];
++         }
++         if (d < 0) break;
++      }
++   }
++   if (batch.regionCount)
++      panvk_per_arch(CmdCopyMemoryKHR)(cmd, &batch);
++}
+--- a/src/panfrost/genxml/v15.xml
++++ b/src/panfrost/genxml/v15.xml
+@@ -51,3 +51,51 @@
+     <value name="Plane" value="10"/>
+-  </enum>
++    <value name="Tensor" value="11"/>
++  </enum>
++
++  <enum name="Tensor Element Format">
++    <value name="U8" value="1"/>
++    <value name="U16" value="2"/>
++    <value name="U32" value="4"/>
++    <value name="U64" value="6"/>
++    <value name="S8" value="9"/>
++    <value name="S16" value="10"/>
++    <value name="S32" value="12"/>
++    <value name="S64" value="14"/>
++    <value name="F16" value="26"/>
++    <value name="F32" value="28"/>
++    <value name="Rescale Coefficients" value="31"/>
++  </enum>
++
++  <enum name="Tensor Tiling">
++    <value name="Linear" value="0"/>
++    <value name="Brick 16" value="1"/>
++    <value name="Brick 8" value="2"/>
++    <value name="Brick 4" value="3"/>
++    <value name="Block U Interleaved" value="4"/>
++    <value name="Block U Interleaved 64K" value="5"/>
++  </enum>
++
++  <struct name="Tensor" size="16" align="64">
++    <field name="Type" size="4" start="0:0" type="Descriptor Type" default="Tensor"/>
++    <field name="Rolling" size="1" start="0:4" type="bool"/>
++    <field name="Element format" size="5" start="0:5" type="Tensor Element Format"/>
++    <field name="Tiling" size="3" start="0:10" type="Tensor Tiling"/>
++    <field name="Wide dimension" size="2" start="0:14" type="uint"/>
++    <field name="Wide dimension high" size="16" start="0:16" type="uint"/>
++    <field name="Dimension 0" size="16" start="1:0" type="uint"/>
++    <field name="Dimension 1" size="16" start="1:16" type="uint"/>
++    <field name="Dimension 2" size="16" start="2:0" type="uint"/>
++    <field name="Dimension 3" size="16" start="2:16" type="uint"/>
++    <field name="Stride 0" size="32" start="3:0" type="uint"/>
++    <field name="Stride 1" size="32" start="4:0" type="uint"/>
++    <field name="Stride 2" size="32" start="5:0" type="uint"/>
++    <field name="Address" size="64" start="6:0" type="address"/>
++    <field name="Wrap 0" size="5" start="8:10" type="uint"/>
++    <field name="Wrap 1" size="5" start="8:15" type="uint"/>
++    <field name="Wrap 2" size="5" start="8:20" type="uint"/>
++    <field name="Wrap 3" size="5" start="8:25" type="uint"/>
++    <field name="Wrap divisor dimension" size="2" start="8:30" type="uint"/>
++    <field name="Wrap divisor" size="16" start="9:0" type="uint"/>
++    <field name="Wrap divisor reciprocal" size="32" start="10:0" type="uint"/>
++  </struct>
+ 
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -61,2 +61,3 @@
+   'panvk_host_copy.c',
++  'panvk_tensor.c',
+   'panvk_image.c',
+@@ -175,2 +176,5 @@
+   per_arch_files = common_per_arch_files
++  if arch == 15
++    per_arch_files += ['panvk_vX_tensor.c']
++  endif
+   inc_panvk_per_arch = []
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -259,2 +259,4 @@
+       .ARM_shader_core_properties = true,
++      .ARM_tensors = PAN_ARCH == 15,
++      .ARM_tensor_controls = PAN_ARCH == 15,
+       .ARM_scheduling_controls = true,
+@@ -806,2 +808,6 @@
+       .shaderCoreBuiltins = true,
++      .tensors = PAN_ARCH == 15,
++      .shaderStorageTensorArrayDynamicIndexing = PAN_ARCH == 15,
++      .shaderTensorAccess = PAN_ARCH == 15,
++      .tensorNonPacked = PAN_ARCH == 15,
+ 
+@@ -1384,2 +1390,13 @@
+       /* VK_ARM_shader_core_builtins */
++      .maxTensorDimensionCount = 4,
++      .maxTensorElements = UINT32_MAX,
++      .maxPerDimensionTensorElements = UINT32_MAX - 1,
++      .maxTensorStride = UINT32_MAX,
++      .maxTensorSize = UINT32_MAX - 1,
++      .maxTensorShaderAccessArrayLength = 16,
++      .maxTensorShaderAccessSize = 16,
++      .maxDescriptorSetStorageTensors = 500000,
++      .maxPerStageDescriptorSetStorageTensors = 500000,
++      .shaderTensorSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
++      .tensorDescriptorSize = 64,
+       .shaderCoreMask = device->kmod.dev->props.shader_present,
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+@@ -332,2 +332,14 @@
+ static void
++write_tensor_desc(struct panvk_descriptor_set *set, VkTensorViewARM tensorView,
++                  uint32_t binding, uint32_t elem)
++{
++   VK_FROM_HANDLE(panvk_tensor_view, view, tensorView);
++   static const uint32_t null_desc[PANVK_TENSOR_DESCRIPTOR_SIZE / 4];
++
++   write_desc_data(set, binding, elem, NO_SUBDESC, 0,
++                   view ? view->desc : null_desc,
++                   PANVK_TENSOR_DESCRIPTOR_SIZE);
++}
++
++static void
+ write_iub(struct panvk_descriptor_set *set, uint32_t binding,
+@@ -444,3 +456,3 @@
+ 
+-   uint32_t desc_count = 0;
++   uint32_t desc_count = 0, tensor_count = 0;
+    for (unsigned i = 0; i < pCreateInfo->poolSizeCount; ++i) {
+@@ -455,3 +467,9 @@
+       }
+-   }
++
++      if (pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_TENSOR_ARM)
++         tensor_count += pCreateInfo->pPoolSizes[i].descriptorCount;
++   }
++
++   if (tensor_count)
++      desc_count += tensor_count + pCreateInfo->maxSets;
+ 
+@@ -610,4 +628,6 @@
+    if (num_descs) {
+-      descs_dev_addr = util_vma_heap_alloc(&pool->desc_heap, descs_size,
+-                                           PANVK_DESCRIPTOR_SIZE);
++      descs_dev_addr = util_vma_heap_alloc(
++         &pool->desc_heap, descs_size,
++         layout->has_tensors ? PANVK_TENSOR_DESCRIPTOR_SIZE
++                             : PANVK_DESCRIPTOR_SIZE);
+       if (!descs_dev_addr)
+@@ -808,2 +828,11 @@
+ 
++   case VK_DESCRIPTOR_TYPE_TENSOR_ARM: {
++      const VkWriteDescriptorSetTensorARM *tensor_info =
++         vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_TENSOR_ARM);
++      for (uint32_t j = 0; j < write->descriptorCount; j++) {
++         write_tensor_desc(set, tensor_info->pTensorViews[j],
++                           write->dstBinding, write->dstArrayElement + j);
++      }
++      break;
++   }
+    default:
+@@ -861,7 +890,11 @@
+    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
++   case VK_DESCRIPTOR_TYPE_TENSOR_ARM:
+       for (uint32_t i = 0; i < copy->descriptorCount; i++) {
+-         const void *src = get_desc_slot_ptr(
+-            src_set, copy->srcBinding, copy->srcArrayElement + i, NO_SUBDESC);
++         const void *src = get_desc_slot_ptr(src_set, copy->srcBinding,
++                                             copy->srcArrayElement + i,
++                                             NO_SUBDESC);
++         const size_t copy_size =
++            PANVK_DESCRIPTOR_SIZE * panvk_get_desc_stride(src_binding_layout);
+          write_desc_data(dst_set, copy->dstBinding, copy->dstArrayElement + i,
+-                         NO_SUBDESC, 0, src, PANVK_DESCRIPTOR_SIZE);
++                         NO_SUBDESC, 0, src, copy_size);
+       }
+@@ -1013,2 +1046,11 @@
+ 
++      case VK_DESCRIPTOR_TYPE_TENSOR_ARM:
++         for (uint32_t j = 0; j < entry->array_count; j++) {
++            const VkTensorViewARM *view =
++               data + entry->offset + j * entry->stride;
++
++            write_tensor_desc(set, *view, entry->binding,
++                              entry->array_element + j);
++         }
++         break;
+       default:
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
+@@ -196,2 +196,7 @@
+       } else {
++         if (binding_layout->type == VK_DESCRIPTOR_TYPE_TENSOR_ARM) {
++            desc_idx = ALIGN_POT(desc_idx, panvk_get_desc_stride(binding_layout));
++            layout->has_tensors = true;
++         }
++
+          binding_layout->desc_idx = desc_idx;
+@@ -386,2 +391,4 @@
+ 
++      if (type == VK_DESCRIPTOR_TYPE_TENSOR_ARM)
++         count++; /* Allow for alignment independent of binding order. */
+       desc_count += count;
+--- a/src/panfrost/vulkan/panvk_descriptor_set_layout.h
++++ b/src/panfrost/vulkan/panvk_descriptor_set_layout.h
+@@ -19,2 +19,3 @@
+ 
++#include "panvk_tensor.h"
+ #include "genxml/gen_macros.h"
+@@ -25,2 +26,4 @@
+ #define MAX_PUSH_DESCS                32
++/* Combined image samplers can use three texture and two sampler slots. */
++#define PANVK_MAX_PUSH_DESC_SLOTS (MAX_PUSH_DESCS * 5)
+ #define MAX_INLINE_UNIFORM_BLOCK_SIZE (1 << 16)
+@@ -106,2 +109,4 @@
+ 
++   bool has_tensors;
++
+    /* Number of bindings in this descriptor set */
+@@ -127,4 +132,7 @@
+    /* One descriptor for each sampler plane, and one for each texture. */
+-   return layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+-      ? layout->textures_per_desc + layout->samplers_per_desc : 1;
++   if (layout->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
++      return layout->textures_per_desc + layout->samplers_per_desc;
++
++   return layout->type == VK_DESCRIPTOR_TYPE_TENSOR_ARM
++      ? PANVK_TENSOR_DESCRIPTOR_SIZE / PANVK_DESCRIPTOR_SIZE : 1;
+ }
+--- a/src/panfrost/vulkan/panvk_cmd_desc_state.h
++++ b/src/panfrost/vulkan/panvk_cmd_desc_state.h
+@@ -60,3 +60,3 @@
+    struct panvk_descriptor_set set;
+-   struct panvk_opaque_desc descs[MAX_PUSH_DESCS];
++   struct panvk_opaque_desc descs[PANVK_MAX_PUSH_DESC_SLOTS];
+ };
+--- a/src/panfrost/vulkan/panvk_cmd_meta.h
++++ b/src/panfrost/vulkan/panvk_cmd_meta.h
+@@ -26,3 +26,3 @@
+    struct {
+-      struct panvk_opaque_desc desc_storage[MAX_PUSH_DESCS];
++      struct panvk_opaque_desc desc_storage[PANVK_MAX_PUSH_DESC_SLOTS];
+       uint64_t descs_dev_addr;
+@@ -40,3 +40,3 @@
+    struct {
+-      struct panvk_opaque_desc desc_storage[MAX_PUSH_DESCS];
++      struct panvk_opaque_desc desc_storage[PANVK_MAX_PUSH_DESC_SLOTS];
+       uint64_t descs_dev_addr;
+--- a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
+@@ -69,2 +69,4 @@
+    switch (desc_type) {
++   case nir_descriptor_type_tensor_arm:
++      return nir_address_format_vec2_index_32bit_offset;
+    case nir_descriptor_type_uniform_buffer:
+@@ -228,2 +230,4 @@
+    switch (type) {
++   case VK_DESCRIPTOR_TYPE_TENSOR_ARM:
++      return nir_address_format_vec2_index_32bit_offset;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+@@ -1053,2 +1057,66 @@
+ 
++
++#if PAN_ARCH == 15
++/* G2 uses two adjacent descriptor slots. Keep dimensions in logical order. */
++static bool
++lower_tensor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   bool query = intr->intrinsic == nir_intrinsic_tensor_size_arm;
++   bool read = intr->intrinsic == nir_intrinsic_tensor_read_arm;
++   if (!query && !read && intr->intrinsic != nir_intrinsic_tensor_write_arm)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *desc = intr->src[0].ssa;
++   nir_def *slot = nir_iadd(b, nir_channel(b, desc, 0),
++                            nir_imul_imm(b, nir_channel(b, desc, 1), 2));
++   nir_def *dims = pan_nir_load_va_desc(b, 4, 32, slot, 16);
++   if (query) {
++      nir_def_replace(&intr->def, nir_channel(b, dims, nir_intrinsic_base(intr)));
++      return true;
++   }
++   nir_def *coords = intr->src[1].ssa;
++   nir_def *values = intr->src[2].ssa;
++   nir_def *out[NIR_MAX_VEC_COMPONENTS];
++   nir_def *addr = nir_pack_64_2x32(b, pan_nir_load_va_desc(b, 2, 32, slot, 0));
++   nir_def *next = nir_iadd_imm(b, slot, 1);
++   nir_def *strides = pan_nir_load_va_desc(b, 4, 32, next, 0);
++   nir_def *wraps = pan_nir_load_va_desc(b, 4, 32, next, 16);
++   const unsigned bits = values->bit_size;
++   for (unsigned i = 0; i < values->num_components; i++) {
++      nir_def *valid = nir_ine_imm(b, addr, 0);
++      nir_def *off = nir_imm_int(b, 0);
++      for (unsigned d = 0; d < coords->num_components; d++) {
++         nir_def *x = nir_channel(b, coords, d);
++         if (d + 1 == coords->num_components && i) {
++            nir_def *prev = x;
++            x = nir_iadd_imm(b, x, i);
++            valid = nir_iand(b, valid, nir_uge(b, x, prev));
++         }
++         valid = nir_iand(b, valid, nir_ult(b, x, nir_channel(b, dims, d)));
++         nir_def *wrap = nir_channel(b, wraps, d);
++         x = nir_umod(b, x, nir_umax(b, wrap, nir_imm_int(b, 1)));
++         off = nir_iadd(b, off, nir_imul(b, x, nir_channel(b, strides, d)));
++      }
++      nir_def *value = nir_channel(b, values, i);
++      nir_if *guard = nir_push_if(b, valid);
++      nir_def *ptr = nir_iadd(b, addr, nir_u2u64(b, off));
++      nir_def *loaded = NULL;
++      if (read)
++         loaded = nir_load_global(b, 1, bits, ptr, .align_mul = bits / 8,
++                                  .access = nir_intrinsic_access(intr));
++      else
++         nir_store_global(b, value, ptr, .align_mul = bits / 8,
++                          .access = nir_intrinsic_access(intr), .write_mask = 1);
++      nir_pop_if(b, guard);
++      if (read)
++         out[i] = nir_if_phi(b, loaded, value);
++   }
++   if (read)
++      nir_def_replace(&intr->def, nir_vec(b, out, values->num_components));
++   else
++      nir_instr_remove(&intr->instr);
++   return true;
++}
++#endif
++
+ static bool
+@@ -1491,2 +1559,5 @@
+             lower_descriptors_instr, nir_metadata_control_flow, &ctx);
++#if PAN_ARCH == 15
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_tensor, nir_metadata_none, NULL);
++#endif
+ 
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -43,2 +43,3 @@
+ #include "panvk_physical_device.h"
++#include "panvk_tensor.h"
+ #include "panvk_wsi.h"
+@@ -1206,2 +1207,34 @@
+    };
++
++   VkTensorFormatPropertiesARM *tensor_props =
++      vk_find_struct(pFormatProperties->pNext, TENSOR_FORMAT_PROPERTIES_ARM);
++   if (tensor_props) {
++      tensor_props->optimalTilingTensorFeatures =
++         panvk_get_tensor_format_features(physical_device, format,
++                                          VK_TENSOR_TILING_OPTIMAL_ARM);
++      tensor_props->linearTilingTensorFeatures =
++         panvk_get_tensor_format_features(physical_device, format,
++                                          VK_TENSOR_TILING_LINEAR_ARM);
++   }
++
++   VkTensorExplicitTilingFormatPropertiesARM *tiling_props = vk_find_struct(
++      pFormatProperties->pNext, TENSOR_EXPLICIT_TILING_FORMAT_PROPERTIES_ARM);
++   if (tiling_props) {
++      tiling_props->brick16TilingTensorFeatures =
++         panvk_get_tensor_format_features(physical_device, format,
++                                          VK_TENSOR_TILING_BRICK_16_WIDE_ARM);
++      tiling_props->brick8TilingTensorFeatures =
++         panvk_get_tensor_format_features(physical_device, format,
++                                          VK_TENSOR_TILING_BRICK_8_WIDE_ARM);
++      tiling_props->brick4TilingTensorFeatures =
++         panvk_get_tensor_format_features(physical_device, format,
++                                          VK_TENSOR_TILING_BRICK_4_WIDE_ARM);
++      tiling_props->blockUTilingTensorFeatures =
++         panvk_get_tensor_format_features(
++            physical_device, format, VK_TENSOR_TILING_BLOCK_U_INTERLEAVED_ARM);
++      tiling_props->blockU64kTilingTensorFeatures =
++         panvk_get_tensor_format_features(
++            physical_device, format,
++            VK_TENSOR_TILING_BLOCK_U_INTERLEAVED_64K_ARM);
++   }
+ 
+Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca, MIT, Copyright 2026 Pix Philosophy (HK) Limited and Mesa contributors.
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -205,4 +205,5 @@
+    nir_descriptor_type_storage_buffer = 1,
+    nir_descriptor_type_acceleration_structure = 2,
++   nir_descriptor_type_tensor_arm = 3,
+ } nir_descriptor_type;
+ 
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -252,4 +252,6 @@
+ index("nir_resource_type", "resource_type")
+ 
++index("unsigned", "tensor_rank")
++
+ # The nir_alu_type of input data to a store or conversion
+ index("nir_alu_type", "src_type")
+@@ -911,4 +913,10 @@
+ intrinsic("load_vulkan_descriptor", src_comp=[-1], dest_comp=0,
+           indices=[DESC_TYPE], flags=[CAN_ELIMINATE, CAN_REORDER])
++
++intrinsic("tensor_read_arm", src_comp=[-1, -1, 0], dest_comp=0,
++          indices=[ACCESS], flags=[CAN_ELIMINATE])
++intrinsic("tensor_write_arm", src_comp=[-1, -1, 0], indices=[ACCESS])
++intrinsic("tensor_size_arm", src_comp=[-1], dest_comp=1, bit_sizes=[32],
++          indices=[BASE, TENSOR_RANK], flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
+ # atomic intrinsics
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -749,4 +749,12 @@
+       break;
+ 
++   case nir_intrinsic_tensor_read_arm:
++      is_divergent = (src_divergent(instr->src[0], state) &&
++                      (nir_intrinsic_access(instr) & ACCESS_NON_UNIFORM)) ||
++                     src_divergent(instr->src[1], state) ||
++                     src_divergent(instr->src[2], state) ||
++                     load_may_tear(state, instr);
++      break;
++
+    case nir_intrinsic_optimization_barrier_vgpr_amd:
+       is_divergent = src_divergent(instr->src[0], state);
+@@ -810,4 +818,5 @@
+    case nir_intrinsic_bindless_image_size:
+    case nir_intrinsic_image_heap_size:
++   case nir_intrinsic_tensor_size_arm:
+    case nir_intrinsic_image_descriptor_amd:
+    case nir_intrinsic_image_deref_descriptor_amd:
+--- a/src/compiler/nir/nir_print.c
++++ b/src/compiler/nir/nir_print.c
+@@ -1225,4 +1225,6 @@
+    case nir_descriptor_type_acceleration_structure:
+       return "accel-struct";
++   case nir_descriptor_type_tensor_arm:
++      return "tensor";
+    default:
+       return "unknown";
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -192,4 +192,6 @@
+    .StoragePushConstant8 = true,
+    .StoragePushConstant16 = true,
++   .StorageTensorArrayDynamicIndexingARM = true,
++   .StorageTensorArrayNonUniformIndexingARM = true,
+    .StorageTexelBufferArrayDynamicIndexingEXT = true,
+    .StorageTexelBufferArrayNonUniformIndexingEXT = true,
+@@ -201,4 +203,5 @@
+    .SubgroupVoteKHR = true,
+    .TensorAddressingNV = true,
++   .TensorsARM = true,
+    .Tessellation = true,
+    .TessellationPointSize = true,
+@@ -467,4 +470,5 @@
+    CASE(tensor_view);
+    CASE(buffer);
++   CASE(tensor);
+    }
+ #undef CASE
+@@ -1357,4 +1361,9 @@
+       return true;
+ 
++   case vtn_base_type_tensor:
++      return t1->tensor_rank == t2->tensor_rank &&
++             vtn_types_compatible(b, t1->tensor_element_type,
++                                  t2->tensor_element_type);
++
+    case vtn_base_type_function:
+       /* This case shouldn't get hit since you can't copy around function
+@@ -1398,4 +1407,5 @@
+    case vtn_base_type_cooperative_matrix:
+    case vtn_base_type_buffer:
++   case vtn_base_type_tensor:
+       /* Nothing more to do */
+       break;
+@@ -2506,4 +2516,7 @@
+       break;
+ 
++   case SpvOpTypeTensorARM:
++      vtn_handle_tensor_type(b, val, w, count);
++      break;
+ 
+    case SpvOpTypeOpaque: {
+@@ -6483,4 +6496,5 @@
+    case SpvOpTypeTensorLayoutNV:
+    case SpvOpTypeTensorViewNV:
++   case SpvOpTypeTensorARM:
+       vtn_handle_type(b, opcode, w, count);
+       break;
+@@ -7581,4 +7595,10 @@
+       break;
+ 
++   case SpvOpTensorReadARM:
++   case SpvOpTensorWriteARM:
++   case SpvOpTensorQuerySizeARM:
++      vtn_handle_tensor_instruction(b, opcode, w, count);
++      break;
++
+    default:
+       vtn_fail_with_opcode("Unhandled opcode", opcode);
+--- a/src/compiler/spirv/vtn_private.h
++++ b/src/compiler/spirv/vtn_private.h
+@@ -284,4 +284,5 @@
+    vtn_base_type_tensor_view,
+    vtn_base_type_buffer,
++   vtn_base_type_tensor,
+ };
+ 
+@@ -407,4 +408,9 @@
+ 
+          nir_tensor_clamp_mode tensor_layout_clamp_mode;
++      };
++
++      struct {
++         struct vtn_type *tensor_element_type;
++         uint32_t tensor_rank;
+       };
+ 
+@@ -480,4 +486,5 @@
+    vtn_variable_mode_image,
+    vtn_variable_mode_accel_struct,
++   vtn_variable_mode_tensor,
+    vtn_variable_mode_call_data,
+    vtn_variable_mode_call_data_in,
+@@ -1125,4 +1132,8 @@
+ void vtn_handle_tensor_layout_instruction(struct vtn_builder *b, SpvOp opcode,
+                                           const uint32_t *w, unsigned count);
++void vtn_handle_tensor_type(struct vtn_builder *b, struct vtn_value *val,
++                            const uint32_t *w, unsigned count);
++void vtn_handle_tensor_instruction(struct vtn_builder *b, SpvOp opcode,
++                                   const uint32_t *w, unsigned count);
+ mesa_shader_stage vtn_stage_for_execution_model(SpvExecutionModel model);
+ 
+--- a/src/compiler/spirv/vtn_variables.c
++++ b/src/compiler/spirv/vtn_variables.c
+@@ -225,4 +225,6 @@
+    case vtn_variable_mode_accel_struct:
+       return nir_descriptor_type_acceleration_structure;
++   case vtn_variable_mode_tensor:
++      return nir_descriptor_type_tensor_arm;
+    default:
+       vtn_fail("Invalid mode for vulkan_resource_index");
+@@ -341,5 +343,6 @@
+    } else if (b->options->environment == NIR_SPIRV_VULKAN &&
+               (vtn_pointer_is_external_block(b, base) ||
+-               base->mode == vtn_variable_mode_accel_struct)) {
++               base->mode == vtn_variable_mode_accel_struct ||
++               base->mode == vtn_variable_mode_tensor)) {
+       nir_def *desc_index = base->desc_index;
+ 
+@@ -370,5 +373,6 @@
+       nir_def *desc_arr_idx = NULL;
+       if (!desc_index || vtn_type_contains_block(b, type) ||
+-          base->mode == vtn_variable_mode_accel_struct) {
++          base->mode == vtn_variable_mode_accel_struct ||
++          base->mode == vtn_variable_mode_tensor) {
+          /* If our type contains a block, then we're still outside the block
+           * and we need to process enough levels of dereferences to get inside
+@@ -416,4 +420,5 @@
+        */
+       if (base->mode == vtn_variable_mode_accel_struct ||
++          base->mode == vtn_variable_mode_tensor ||
+           vtn_type_is_block_array(b, type)) {
+          /* This has to be the end of the access chain */
+@@ -670,5 +675,6 @@
+ vtn_pointer_to_descriptor(struct vtn_builder *b, struct vtn_pointer *ptr)
+ {
+-   assert(ptr->mode == vtn_variable_mode_accel_struct);
++   assert(ptr->mode == vtn_variable_mode_accel_struct ||
++          ptr->mode == vtn_variable_mode_tensor);
+    if (!ptr->desc_index) {
+       struct vtn_access_chain chain = {
+@@ -706,5 +712,6 @@
+          return;
+       }
+-   } else if (ptr->mode == vtn_variable_mode_accel_struct) {
++   } else if (ptr->mode == vtn_variable_mode_accel_struct ||
++              ptr->mode == vtn_variable_mode_tensor) {
+       vtn_assert(load);
+       (*inout)->def = vtn_pointer_to_descriptor(b, ptr);
+@@ -1828,4 +1835,8 @@
+          mode = vtn_variable_mode_accel_struct;
+          nir_mode = nir_var_uniform;
++      } else if (interface_type &&
++                 interface_type->base_type == vtn_base_type_tensor) {
++         mode = vtn_variable_mode_tensor;
++         nir_mode = nir_var_uniform;
+       } else {
+          /* OpTypeUntypedPointerKHR with UniformConstant is allowed with
+@@ -1963,4 +1974,7 @@
+    case vtn_variable_mode_node_payload:
+       return nir_address_format_64bit_global;
++
++   case vtn_variable_mode_tensor:
++      return b->options->tensor_addr_format;
+ 
+    case vtn_variable_mode_task_payload:
+@@ -1994,5 +2008,6 @@
+ {
+    /* Acceleration structures are always desc_index */
+-   if (ptr->mode == vtn_variable_mode_accel_struct)
++   if (ptr->mode == vtn_variable_mode_accel_struct ||
++       ptr->mode == vtn_variable_mode_tensor)
+       return true;
+ 
+@@ -2254,4 +2269,5 @@
+    case vtn_variable_mode_push_constant:
+    case vtn_variable_mode_accel_struct:
++   case vtn_variable_mode_tensor:
+    case vtn_variable_mode_shader_record:
+       var->var = nir_variable_create_zeroed(b->shader);
+@@ -2549,4 +2565,5 @@
+       vtn_assert(vtn_pointer_is_external_block(b, val->pointer) ||
+                  var->mode == vtn_variable_mode_accel_struct ||
++                 var->mode == vtn_variable_mode_tensor ||
+                  var->mode == vtn_variable_mode_shader_record);
+    }
+--- /dev/null
++++ b/src/compiler/spirv/vtn_tensor.c
+@@ -0,0 +1,212 @@
++/*
++ * Copyright 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "nir_builder.h"
++#include "vtn_private.h"
++
++void
++vtn_handle_tensor_type(struct vtn_builder *b, struct vtn_value *val,
++                       const uint32_t *w, unsigned count)
++{
++   struct vtn_type *element = vtn_get_type(b, w[2]);
++   vtn_fail_if(element->base_type != vtn_base_type_scalar,
++               "OpTypeTensorARM Element Type must be a scalar type");
++
++   val->type->base_type = vtn_base_type_tensor;
++   val->type->tensor_element_type = element;
++   val->type->tensor_rank = count > 3 ? vtn_constant_uint(b, w[3]) : 0;
++   val->type->type = nir_address_format_to_glsl_type(
++      vtn_mode_to_address_format(b, vtn_variable_mode_tensor));
++}
++
++static unsigned
++tensor_element_bit_size(const struct vtn_type *tensor)
++{
++   const struct glsl_type *type = tensor->tensor_element_type->type;
++   return glsl_type_is_boolean(type) ? 8 : glsl_get_bit_size(type);
++}
++
++static nir_def *
++tensor_coords(struct vtn_builder *b, uint32_t id, unsigned rank)
++{
++   struct vtn_ssa_value *coords = vtn_ssa_value(b, id);
++   vtn_fail_if(!glsl_type_is_array(coords->type) ||
++               glsl_get_length(coords->type) != rank ||
++               !nir_num_components_valid(rank),
++               "Tensor Coordinates must be an array of Rank integers");
++
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned i = 0; i < rank; i++)
++      comps[i] = nir_u2u32(&b->nb, coords->elems[i]->def);
++
++   return nir_vec(&b->nb, comps, rank);
++}
++
++static nir_def *
++tensor_bool_to_byte(nir_builder *b, nir_def *def)
++{
++   return nir_bcsel(b, def, nir_imm_intN_t(b, 0xff, 8), nir_imm_intN_t(b, 0, 8));
++}
++
++static unsigned
++tensor_chunk_size(unsigned remaining)
++{
++   return remaining >= 16 ? 16 : remaining >= 8 ? 8
++                            : remaining >= 5 ? 5 : remaining;
++}
++
++static nir_def *
++tensor_offset_coords(struct vtn_builder *b, nir_def *coords, unsigned offset)
++{
++   if (!offset)
++      return coords;
++   unsigned last = coords->num_components - 1;
++   nir_def *inner = nir_iadd_imm(&b->nb, nir_channel(&b->nb, coords, last),
++                                offset);
++   return nir_vector_insert_imm(&b->nb, coords, inner, last);
++}
++
++static nir_def *
++tensor_value_to_nir(struct vtn_builder *b, struct vtn_ssa_value *val,
++                    unsigned offset, unsigned count)
++{
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned i = 0; i < count; i++) {
++      nir_def *def = glsl_type_is_array(val->type) ? val->elems[offset + i]->def
++                                                    : val->def;
++      comps[i] = def->bit_size == 1 ? tensor_bool_to_byte(&b->nb, def) : def;
++   }
++   return nir_vec(&b->nb, comps, count);
++}
++
++static enum gl_access_qualifier
++tensor_access(struct vtn_builder *b, uint32_t tensor_id, uint32_t operands)
++{
++   enum gl_access_qualifier access = 0;
++
++   if (vtn_value_is_non_uniform(b, vtn_untyped_value(b, tensor_id)))
++      access |= ACCESS_NON_UNIFORM;
++   if (operands & SpvTensorOperandsNontemporalARMMask)
++      access |= ACCESS_NON_TEMPORAL;
++
++   return access;
++}
++
++void
++vtn_handle_tensor_instruction(struct vtn_builder *b, SpvOp opcode,
++                              const uint32_t *w, unsigned count)
++{
++   switch (opcode) {
++   case SpvOpTensorReadARM: {
++      struct vtn_type *res_type = vtn_get_type(b, w[1]);
++      struct vtn_type *tensor = vtn_get_value_type(b, w[3]);
++      vtn_fail_if(tensor->base_type != vtn_base_type_tensor,
++                  "OpTensorReadARM Tensor must be an OpTypeTensorARM");
++
++      const bool is_array = glsl_type_is_array(res_type->type);
++      const unsigned num_components =
++         is_array ? glsl_get_length(res_type->type) : 1;
++      const unsigned bit_size = tensor_element_bit_size(tensor);
++
++      const uint32_t operands = count > 5 ? w[5] : 0;
++      unsigned arg = 6;
++
++      nir_def *oob = nir_imm_zero(&b->nb, 1, bit_size);
++      if (operands & SpvTensorOperandsOutOfBoundsValueARMMask) {
++         nir_def *value = vtn_get_nir_ssa(b, w[arg++]);
++         if (value->bit_size == 1)
++            value = tensor_bool_to_byte(&b->nb, value);
++         oob = value;
++      }
++
++      SpvScope scope = SpvScopeInvocation;
++      const bool make_visible =
++         operands & SpvTensorOperandsMakeElementVisibleARMMask;
++      if (make_visible) {
++         vtn_fail_if(!(operands & SpvTensorOperandsNonPrivateElementARMMask),
++                     "MakeElementVisibleARM requires NonPrivateElementARM");
++         scope = vtn_constant_uint(b, w[arg++]);
++      }
++
++      nir_def *handle = vtn_get_nir_ssa(b, w[3]);
++      nir_def *coords = tensor_coords(b, w[4], tensor->tensor_rank);
++      struct vtn_ssa_value *ssa = vtn_create_ssa_value(b, res_type->type);
++      for (unsigned offset = 0; offset < num_components;) {
++         unsigned chunk = tensor_chunk_size(num_components - offset);
++         nir_def *res = nir_tensor_read_arm(
++            &b->nb, bit_size, handle, tensor_offset_coords(b, coords, offset),
++            nir_replicate(&b->nb, oob, chunk),
++            .access = tensor_access(b, w[3], operands));
++         if (glsl_type_is_boolean(tensor->tensor_element_type->type))
++            res = nir_ine_imm(&b->nb, res, 0);
++         if (is_array) {
++            for (unsigned i = 0; i < chunk; i++)
++               ssa->elems[offset + i]->def = nir_channel(&b->nb, res, i);
++         } else {
++            ssa->def = res;
++         }
++         offset += chunk;
++      }
++      if (make_visible)
++         vtn_emit_memory_barrier(b, scope,
++                                 SpvMemorySemanticsMakeVisibleMask |
++                                 SpvMemorySemanticsImageMemoryMask);
++      vtn_push_ssa_value(b, w[2], ssa);
++      break;
++   }
++
++   case SpvOpTensorWriteARM: {
++      struct vtn_type *tensor = vtn_get_value_type(b, w[1]);
++      vtn_fail_if(tensor->base_type != vtn_base_type_tensor,
++                  "OpTensorWriteARM Tensor must be an OpTypeTensorARM");
++
++      const uint32_t operands = count > 4 ? w[4] : 0;
++      if (operands & SpvTensorOperandsMakeElementAvailableARMMask) {
++         vtn_fail_if(!(operands & SpvTensorOperandsNonPrivateElementARMMask),
++                     "MakeElementAvailableARM requires NonPrivateElementARM");
++         vtn_emit_memory_barrier(b, vtn_constant_uint(b, w[5]),
++                                 SpvMemorySemanticsMakeAvailableMask |
++                                 SpvMemorySemanticsImageMemoryMask);
++      }
++
++      struct vtn_ssa_value *object = vtn_ssa_value(b, w[3]);
++      unsigned elements = glsl_type_is_array(object->type)
++                             ? glsl_get_length(object->type) : 1;
++      nir_def *handle = vtn_get_nir_ssa(b, w[1]);
++      nir_def *coords = tensor_coords(b, w[2], tensor->tensor_rank);
++      for (unsigned offset = 0; offset < elements;) {
++         unsigned chunk = tensor_chunk_size(elements - offset);
++         nir_tensor_write_arm(&b->nb, handle,
++                              tensor_offset_coords(b, coords, offset),
++                              tensor_value_to_nir(b, object, offset, chunk),
++                              .access = tensor_access(b, w[1], operands));
++         offset += chunk;
++      }
++      break;
++   }
++
++   case SpvOpTensorQuerySizeARM: {
++      struct vtn_type *res_type = vtn_get_type(b, w[1]);
++      struct vtn_type *tensor = vtn_get_value_type(b, w[3]);
++      vtn_fail_if(tensor->base_type != vtn_base_type_tensor,
++                  "OpTensorQuerySizeARM Tensor must be an OpTypeTensorARM");
++
++      const uint32_t dim = vtn_constant_uint(b, w[4]);
++      vtn_fail_if(dim >= tensor->tensor_rank,
++                  "OpTensorQuerySizeARM Dimension must be less than Rank");
++
++      nir_def *size =
++         nir_tensor_size_arm(&b->nb, vtn_get_nir_ssa(b, w[3]), .base = dim,
++                             .tensor_rank = tensor->tensor_rank);
++      vtn_push_nir_ssa(b, w[2],
++                       nir_u2uN(&b->nb, size,
++                                glsl_get_bit_size(res_type->type)));
++      break;
++   }
++
++   default:
++      vtn_fail_with_opcode("Invalid tensor opcode", opcode);
++   }
++}
+--- a/src/compiler/spirv/nir_spirv.h
++++ b/src/compiler/spirv/nir_spirv.h
+@@ -87,4 +87,5 @@
+    nir_address_format temp_addr_format;
+    nir_address_format constant_addr_format;
++   nir_address_format tensor_addr_format;
+ 
+    /** Minimum UBO alignment.
+--- a/src/compiler/spirv/meson.build
++++ b/src/compiler/spirv/meson.build
+@@ -43,4 +43,5 @@
+   'vtn_structured_cfg.c',
+   'vtn_subgroup.c',
++  'vtn_tensor.c',
+   'vtn_variables.c',
+ )
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -484,2 +484,3 @@
+       .ssbo_addr_format = panvk_buffer_ssbo_addr_format(panvk_ssbo_robustness(rs)),
++      .tensor_addr_format = nir_address_format_vec2_index_32bit_offset,
+       .phys_ssbo_addr_format = nir_address_format_64bit_global,

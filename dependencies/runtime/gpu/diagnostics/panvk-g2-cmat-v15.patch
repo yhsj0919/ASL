@@ -1,0 +1,238 @@
+--- a/src/panfrost/vulkan/panvk_nir.h
++++ b/src/panfrost/vulkan/panvk_nir.h
+@@ -10,7 +10,7 @@
+ #include "nir.h"
+ 
+ bool panvk_nir_lower_cooperative_matrix(nir_shader *nir,
+-                                        unsigned subgroup_size);
++                                        unsigned subgroup_size, bool shuffle_tiles);
+ 
+ bool panvk_nir_lower_tile_image(nir_shader *nir, uint32_t *color_read_out,
+                                 bool *z_read_out, bool *s_read_out);
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1774,7 +1774,7 @@
+     * pass emits get lowered by them.
+     */
+    NIR_PASS(_, nir, panvk_nir_lower_cooperative_matrix,
+-            pan_subgroup_size(PAN_ARCH));
++            pan_subgroup_size(PAN_ARCH), PAN_ARCH == 15);
+ 
+    const nir_opt_access_options access_options = {
+       .is_vulkan = true,
+--- a/src/panfrost/vulkan/panvk_nir_lower_cooperative_matrix.c
++++ b/src/panfrost/vulkan/panvk_nir_lower_cooperative_matrix.c
+@@ -13,6 +13,8 @@
+  * fp16 (v2f16), or four int8 (v4s8/v4u8) along the K dimension.
+  */
+ #define PANVK_CMAT_HW_DIM 4
++
++static bool narrow_float(enum glsl_base_type t);
+ 
+ struct lower_cmat_ctx {
+    struct hash_table *type_mapping;
+@@ -26,6 +28,7 @@
+     * convert.
+     */
+    bool fp16_packed;
++   bool shuffle_tiles;
+ };
+ 
+ /* Number of matrix elements each lane holds (the SPIR-V cmat length). */
+@@ -288,6 +291,39 @@
+       nir_def *a = load_cmat_src(b, intr->src[1], ctx);
+       nir_def *b_mat = load_cmat_src(b, intr->src[2], ctx);
+       nir_def *acc = load_cmat_src(b, intr->src[3], ctx);
++
++      /* v15 cannot encode the legacy MMUL. A 4x4 tile maps to one
++       * subgroup, with one element per lane for each matrix. */
++      if (ctx->shuffle_tiles) {
++         bool integer = bits == 8;
++         if (integer) {
++            unsigned mask = nir_intrinsic_cmat_signed_mask(intr);
++            a = (mask & NIR_CMAT_A_SIGNED) ? nir_i2i32(b, a) : nir_u2u32(b, a);
++            b_mat = (mask & NIR_CMAT_B_SIGNED) ? nir_i2i32(b, b_mat) : nir_u2u32(b, b_mat);
++         } else if (bits == 16) {
++            a = nir_f2f32(b, a);
++            b_mat = nir_f2f32(b, b_mat);
++         }
++         nir_def *lane = nir_load_subgroup_invocation(b);
++         nir_def *row = nir_iand_imm(b, lane, 12);
++         nir_def *col = nir_iand_imm(b, lane, 3);
++         for (unsigned k = 0; k < 4; k++) {
++            /* Dynamic shuffles lower to a loop per operand on Valhall.
++             * Broadcast fixed lanes and select the row and column locally. */
++            nir_def *x = nir_read_invocation(b, a, nir_imm_int(b, k));
++            nir_def *y = nir_read_invocation(b, b_mat, nir_imm_int(b, 4 * k));
++            for (unsigned j = 1; j < 4; j++) {
++               nir_def *ax = nir_read_invocation(b, a, nir_imm_int(b, 4 * j + k));
++               nir_def *by = nir_read_invocation(b, b_mat, nir_imm_int(b, 4 * k + j));
++               x = nir_bcsel(b, nir_ieq_imm(b, row, 4 * j), ax, x);
++               y = nir_bcsel(b, nir_ieq_imm(b, col, j), by, y);
++            }
++            acc = integer ? nir_iadd(b, nir_imul(b, x, y), acc) : nir_ffma(b, x, y, acc);
++         }
++         store_cmat_src(b, intr->src[0], acc);
++         nir_instr_remove(instr);
++         return true;
++      }
+ 
+       /* The multiply signedness comes from the MulAdd operands, not the
+        * declared element type - matrixmuladd_cross declares the opposite.
+@@ -368,7 +404,20 @@
+       struct glsl_cmat_description src = cmat_src_desc(intr->src[1]);
+       nir_def *ret = load_cmat_src(b, intr->src[1], ctx);
+ 
+-      if (dst.element_type != src.element_type) {
++      if (narrow_float(src.element_type) || narrow_float(dst.element_type)) {
++         if (src.element_type == GLSL_TYPE_BFLOAT16)
++            ret = nir_bf2f(b, ret);
++         else if (src.element_type == GLSL_TYPE_FLOAT_E4M3FN)
++            ret = nir_e4m3fn2f(b, ret);
++         else if (src.element_type == GLSL_TYPE_FLOAT_E5M2)
++            ret = nir_e5m22f(b, ret);
++         if (dst.element_type == GLSL_TYPE_BFLOAT16)
++            ret = nir_f2bf(b, ret);
++         else if (dst.element_type == GLSL_TYPE_FLOAT_E4M3FN)
++            ret = nir_intrinsic_saturate(intr) ? nir_f2e4m3fn_sat(b, ret) : nir_f2e4m3fn(b, ret);
++         else if (dst.element_type == GLSL_TYPE_FLOAT_E5M2)
++            ret = nir_intrinsic_saturate(intr) ? nir_f2e5m2_sat(b, ret) : nir_f2e5m2(b, ret);
++      } else if (dst.element_type != src.element_type) {
+          b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
+          nir_op op = nir_type_conversion_op(
+             nir_get_nir_type_for_glsl_base_type(src.element_type),
+@@ -498,18 +547,59 @@
+    return PANVK_CMAT_HW_DIM;
+ }
+ 
++static bool
++narrow_float(enum glsl_base_type t)
++{
++   return t == GLSL_TYPE_BFLOAT16 || t == GLSL_TYPE_FLOAT_E4M3FN ||
++          t == GLSL_TYPE_FLOAT_E5M2;
++}
++
++/* Widen before splitting K so partial sums are not rounded back to the
++ * storage format between tiles. G2's FP32 MMUL uses one word per lane. */
++static bool
++widen_float_matrix(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_cmat_muladd ||
++       (!narrow_float(cmat_src_desc(intr->src[1]).element_type) &&
++        !narrow_float(cmat_src_desc(intr->src[3]).element_type) &&
++        cmat_src_desc(intr->src[3]).element_type != GLSL_TYPE_FLOAT16))
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *args[4];
++   for (unsigned i = 0; i < 4; i++) {
++      struct glsl_cmat_description desc = cmat_src_desc(intr->src[i]);
++      args[i] = intr->src[i].ssa;
++      if (desc.element_type == GLSL_TYPE_FLOAT)
++         continue;
++      desc.element_type = GLSL_TYPE_FLOAT;
++      nir_variable *tmp = nir_local_variable_create(b->impl, glsl_cmat_type(&desc), "cmat_fp32");
++      args[i] = &nir_build_deref_var(b, tmp)->def;
++      if (i)
++         nir_cmat_convert(b, args[i], intr->src[i].ssa);
++   }
++   nir_cmat_muladd(b, args[0], args[1], args[2], args[3]);
++   if (args[0] != intr->src[0].ssa)
++      nir_cmat_convert(b, intr->src[0].ssa, args[0]);
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
+ bool
+-panvk_nir_lower_cooperative_matrix(nir_shader *nir, unsigned subgroup_size)
++panvk_nir_lower_cooperative_matrix(nir_shader *nir, unsigned subgroup_size, bool shuffle_tiles)
+ {
+    if (nir->info.stage != MESA_SHADER_COMPUTE ||
+        !nir->info.cs.has_cooperative_matrix)
+       return false;
+ 
++   if (shuffle_tiles)
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_float_matrix,
++               nir_metadata_control_flow, NULL);
+    struct cmat_muladd_info muladd = gather_cmat_muladd_info(nir);
+    struct nir_lower_coopmat_args args = {
+       .m_gran = PANVK_CMAT_HW_DIM,
+       .n_gran = PANVK_CMAT_HW_DIM,
+-      .k_gran = panvk_cmat_k_gran(nir, muladd),
++      .k_gran = shuffle_tiles ? PANVK_CMAT_HW_DIM : panvk_cmat_k_gran(nir, muladd),
+    };
+    bool progress = nir_lower_cooperative_matrix_flexible_dimensions(nir, &args);
+ 
+@@ -522,7 +612,8 @@
+    struct lower_cmat_ctx ctx = {
+       .type_mapping = _mesa_pointer_hash_table_create(NULL),
+       .subgroup_size = subgroup_size,
+-      .fp16_packed = muladd.any_fp16,
++      .fp16_packed = !shuffle_tiles && muladd.any_fp16,
++      .shuffle_tiles = shuffle_tiles,
+    };
+ 
+    nir_foreach_variable_with_modes(var, nir, nir_var_shader_temp) {
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -808,6 +808,34 @@
+          .saturatingAccumulation = false,
+          .scope = VK_SCOPE_SUBGROUP_KHR,
+       };
++   }
++
++   if (arch == 15) {
++      static const struct {
++         VkComponentTypeKHR input, acc;
++         unsigned ratio;
++      } types[] = {
++         {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, 1},
++         {VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR, 1},
++         {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, 1},
++         {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR, 2},
++         {VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, 2},
++         {VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, VK_COMPONENT_TYPE_FLOAT8_E5M2_EXT, 2},
++      };
++      for (unsigned i = 0; i < ARRAY_SIZE(types); i++) {
++         for (unsigned m = 4; m <= 16; m *= 4) {
++            unsigned n = types[i].ratio * m;
++            vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
++               *p = (VkCooperativeMatrixPropertiesKHR){
++                  .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
++                  .MSize = m, .NSize = n, .KSize = n,
++                  .AType = types[i].input, .BType = types[i].input,
++                  .CType = types[i].acc, .ResultType = types[i].acc,
++                  .scope = VK_SCOPE_SUBGROUP_KHR,
++               };
++            }
++         }
++      }
+    }
+ 
+    return vk_outarray_status(&out);
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -434,6 +434,8 @@
+       .shaderFloat16 = PAN_ARCH >= 10,
+       .shaderBFloat16Type = PAN_ARCH == 15,
+       .shaderFloat8 = PAN_ARCH == 15,
++      .shaderFloat8CooperativeMatrix = PAN_ARCH == 15,
++      .shaderBFloat16CooperativeMatrix = PAN_ARCH == 15,
+       .shaderBFloat16DotProduct = PAN_ARCH == 15,
+       .shaderInt8 = true,
+       /* In theory, update-after-bind is supported on bifrost, but the
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1571,6 +1571,12 @@
+ 
+    const unsigned gpu_arch = inputs->arch;
+ 
++   /* Cooperative matrix lowering can introduce conversions after preprocessing. */
++   if (gpu_arch == 15 && nir->info.stage == MESA_SHADER_COMPUTE) {
++      NIR_PASS(_, nir, pan_nir_lower_bf16);
++      nir_shader_alu_pass(nir, pan_lower_fp8, nir_metadata_control_flow, NULL);
++   }
++
+    if (gpu_arch >= 9)
+       NIR_PASS(_, nir, pan_nir_lower_image_64bit);
+ 

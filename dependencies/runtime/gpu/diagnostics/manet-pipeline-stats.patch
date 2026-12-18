@@ -1,0 +1,1142 @@
+SPDX-License-Identifier: MIT
+Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca, Pix Philosophy and Mesa contributors.
+
+--- a/src/panfrost/libpan/draw_helper.cl
++++ b/src/panfrost/libpan/draw_helper.cl
+@@ -15,6 +15,225 @@
+ 
+ /* Subgroup size is always 16 on v10+ */
+ #define SUBGROUP_SIZE 16
++static inline float
++panlib_plane_distance(float4 v, uint32_t plane)
++{
++   switch (plane) {
++   case 0: return v.x + v.w;
++   case 1: return v.w - v.x;
++   case 2: return v.y + v.w;
++   case 3: return v.w - v.y;
++   case 4: return v.z;
++   default: return v.w - v.z;
++   }
++}
++
++/* Map sparse vertex IDs to first occurrence. The second word is one-based
++ * so every 32-bit vertex ID (including UINT32_MAX) is representable. */
++KERNEL(1)
++panlib_clip_index(uint32_t vectors, global uint32_t *table, uint64_t ib, uint64_t ib_size,
++                  uint32_t width, uint32_t first, uint32_t count, uint32_t restart,
++                  global const uint32_t *record, global const uint32_t *limit,
++                  global uint32_t *header, uint32_t slots, uint32_t draws, uint32_t stride)
++{
++   uint32_t used = 0;
++   uint32_t active = limit ? min(*limit, draws) : draws;
++   global uint32_t *tables = table;
++   for (uint32_t draw = 0; draw < draws; draw++) {
++      if (record) {
++         global uint32_t *h = header - 4ul * draw;
++         h[0] = h[1] = h[2] = h[3] = 0;
++         if (draw >= active) continue;
++         global const uint32_t *r = record + (uint64_t)draw * (stride / 4);
++         count = r[0];
++         /* One index lookup and ordering table per draw, shared by all
++          * instances. All offsets in the record are in 16-byte units. */
++         uint64_t vertices = (uint64_t)count * r[1];
++         if (vertices > (slots - used) / vectors) continue;
++         uint64_t positions = vertices * vectors;
++         uint64_t index_slots = width ? (5ul * count + 3) / 4 : 0;
++         if (!count || !r[1] || positions > slots - used ||
++             index_slots > slots - used - positions)
++            continue;
++         h[0] = count;
++         h[1] = r[1];
++         h[2] = used;
++         h[3] = used + positions;
++         used += positions + index_slots;
++         if (!width) continue;
++         table = tables + 4ul * h[3];
++         first = r[2];
++      }
++   uint32_t capacity = count * 2;
++   global uint32_t *order = table + capacity * 2;
++   for (uint32_t i = 0; i < capacity; i++)
++      table[2*i+1] = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      uint64_t offset = ((uint64_t)first + i) * width;
++      uint32_t key = 0;
++      if (ib && offset + width <= ib_size) {
++         uint64_t addr = ib + offset;
++         key = width == 1 ? *(global const uint8_t *)addr :
++               width == 2 ? *(global const uint16_t *)addr :
++                            *(global const uint32_t *)addr;
++      }
++      if (restart && key == (UINT32_MAX >> (32 - 8 * width))) {
++         order[i] = UINT32_MAX;
++         continue;
++      }
++      uint32_t k = key % capacity;
++      while (table[2*k+1] && table[2*k] != key)
++         k = (k + 1) % capacity;
++      if (!table[2*k+1]) {
++         table[2*k] = key;
++         table[2*k+1] = i + 1;
++      }
++      order[i] = table[2*k+1] - 1;
++   }
++   }
++}
++
++/* A triangle gains at most one vertex per clip plane. */
++KERNEL(1)
++panlib_clip_stats(uint32_t user_planes, uint32_t depth_clip, global float4 *positions, global float4 *scratch, global const uint32_t *order, global const uint32_t *header, uint32_t draws,
++                  global const uint64_t *gs_pos, global const uint64_t *gs_idx,
++                  global const uint32_t *gs_count,
++                  global uint64_t *before, global uint64_t *after,
++                  uint32_t count, uint32_t instances, uint32_t prim)
++{
++   if (gs_count) {
++      count = *gs_count;
++      if (!count) return;
++      positions = (global float4 *)*gs_pos;
++      order = (global const uint32_t *)*gs_idx;
++   }
++   uint32_t step = prim == MESA_PRIM_POINTS ? 1 :
++                   prim == MESA_PRIM_LINES || prim == MESA_PRIM_LINE_STRIP ? 2 : 3;
++   bool strip = prim == MESA_PRIM_LINE_STRIP || prim == MESA_PRIM_TRIANGLE_STRIP;
++   uint64_t input_count = 0, output_count = 0;
++   global float4 *all_positions = positions;
++   global const uint32_t *tables = order;
++   for (uint32_t draw = 0; draw < draws; draw++) {
++      if (header) {
++         global const uint32_t *h = header - 4ul * draw;
++         count = h[0];
++         if (!count) continue;
++         instances = h[1];
++         positions = all_positions + h[2];
++         if (tables) order = tables + 4ul * h[3] + count * 4;
++      }
++   for (uint32_t inst = 0; inst < instances; inst++) {
++      uint32_t run = 0;
++      for (uint32_t i = 0; i < count; i++) {
++         if (order && order[i] == UINT32_MAX) {
++            run = 0;
++            continue;
++         }
++         if (++run < step) continue;
++         if (!strip) run = 0;
++         /* At most three initial vertices and one new vertex per plane.
++          * Carry the distances through each interpolation, including XY/Z. */
++         const unsigned vectors = user_planes ? 3 : 1;
++         const unsigned capacity = user_planes ? 18 : 10;
++         global float4 *src = scratch, *dst = scratch + capacity * vectors;
++         uint32_t n = step;
++         input_count++;
++         for (uint32_t j = 0; j < n; j++) {
++            unsigned v = inst * count + (order ? order[i + 1 - step + j] : i + 1 - step + j);
++            for (unsigned k = 0; k < vectors; k++)
++               src[j*vectors+k] = positions[v*vectors+k];
++         }
++         unsigned fixed_planes = depth_clip ? 6 : 4;
++         for (unsigned plane = 0; plane < fixed_planes + user_planes && n; plane++) {
++            uint32_t m = 0;
++            unsigned prev = n - 1;
++            unsigned c = plane - fixed_planes;
++            float da = plane < fixed_planes ?
++               panlib_plane_distance(src[prev*vectors], plane) :
++               src[prev*vectors+1+c/4][c%4];
++            for (uint32_t j = 0; j < n; j++) {
++               float d = plane < fixed_planes ?
++                  panlib_plane_distance(src[j*vectors], plane) :
++                  src[j*vectors+1+c/4][c%4];
++               if ((step == 3 || j) && ((da < 0 && d > 0) || (da > 0 && d < 0)) && m < capacity) {
++                  float t = da / (da - d);
++                  for (unsigned k = 0; k < vectors; k++) {
++                     float4 a = src[prev*vectors+k];
++                     dst[m*vectors+k] = a + (src[j*vectors+k] - a) * t;
++                  }
++                  m++;
++               }
++               if (d >= 0 && m < capacity) {
++                  for (unsigned k = 0; k < vectors; k++)
++                     dst[m*vectors+k] = src[j*vectors+k];
++                  m++;
++               }
++               prev = j;
++               da = d;
++            }
++            global float4 *tmp = src;
++            src = dst;
++            dst = tmp;
++            n = m;
++         }
++         if (n >= step)
++            output_count += n - step + 1;
++      }
++   }
++   }
++   if (before) *before += input_count;
++   if (after) *after += output_count;
++}
++
++
++KERNEL(1)
++panlib_stats_ia(global uint64_t *vertices, global uint64_t *primitives,
++                global const uint32_t *records, global const uint32_t *count_ptr,
++                uint32_t limit, uint32_t stride, uint32_t prim, uint32_t patch_size,
++                uint32_t views, uint32_t count, uint32_t instances,
++                uint64_t ib, uint64_t ib_size, uint32_t width, uint32_t first)
++{
++   uint32_t n = !records ? 1 : count_ptr ? min(*count_ptr, limit) : limit;
++   uint64_t v = 0, p = 0;
++   for (uint32_t i = 0; i < n; i++) {
++      if (records) {
++         global const uint32_t *d = records + (uint64_t)i * (stride / 4);
++         if (width) first = d[2];
++         count = d[0];
++         instances = d[1];
++      }
++      uint64_t multiplier = (uint64_t)instances * views;
++      if (width) {
++         uint32_t segment = 0;
++         uint32_t marker = UINT32_MAX >> (32 - width * 8);
++         for (uint32_t j = 0; j < count; j++) {
++            uint64_t offset = ((uint64_t)first + j) * width;
++            uint32_t value = 0;
++            if (offset + width <= ib_size) {
++               uint64_t addr = ib + offset;
++               value = width == 1 ? *(global const uint8_t *)addr :
++                       width == 2 ? *(global const uint16_t *)addr :
++                                    *(global const uint32_t *)addr;
++            }
++            if (value != marker) {
++               segment++;
++               continue;
++            }
++            v += multiplier * segment;
++            p += multiplier * (prim == MESA_PRIM_PATCHES ? segment / patch_size :
++                               u_decomposed_prims_for_vertices((enum mesa_prim)prim, segment));
++            segment = 0;
++         }
++         count = segment;
++      }
++      v += multiplier * count;
++      p += multiplier * (prim == MESA_PRIM_PATCHES ? count / patch_size :
++                         u_decomposed_prims_for_vertices((enum mesa_prim)prim, count));
++   }
++   if (vertices) *vertices += v;
++   if (primitives) *primitives += p;
++}
++
+ 
+ KERNEL(SUBGROUP_SIZE * SUBGROUP_SIZE)
+ panlib_update_prims_generated_query_restart(
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -3234,10 +3234,10 @@
+    return VK_SUCCESS;
+ }
+ 
+-static VkResult
+-wrap_prev_oq(struct panvk_cmd_buffer *cmdbuf)
+-{
+-   uint64_t last_syncobj = cmdbuf->state.gfx.render.oq.last;
++VkResult
++panvk_per_arch(defer_fragment_query)(struct panvk_cmd_buffer *cmdbuf,
++                                     uint64_t last_syncobj)
++{
+ 
+    if (!last_syncobj)
+       return VK_SUCCESS;
+@@ -3274,6 +3274,12 @@
+    }
+ 
+    return VK_SUCCESS;
++}
++
++static VkResult
++wrap_prev_oq(struct panvk_cmd_buffer *cmdbuf)
++{
++   return panvk_per_arch(defer_fragment_query)(cmdbuf, cmdbuf->state.gfx.render.oq.last);
+ }
+ 
+ static VkResult
+@@ -4262,6 +4268,118 @@
+    return VK_SUCCESS;
+ }
+ 
++static bool
++prepare_clip_stats(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw,
++                   const struct panvk_shader_variant *vs)
++{
++   struct panvk_cmd_graphics_state *clip_gfx = &cmdbuf->state.gfx;
++   const bool clip_indirect = draw.indirect.buffer_dev_addr != 0;
++   const uint32_t clip_draws = clip_indirect ? draw.indirect.draw_count : 1;
++   const uint64_t clip_headers = clip_indirect ? clip_draws * 16ull : 0;
++   const uint64_t clip_heap_bytes = 128ull << 20;
++   clip_gfx->clip_planes = vs ? vs->info.vs.clip_distance_count : 0;
++   const unsigned vectors = clip_gfx->clip_planes ? 3 : 1;
++   const unsigned scratch_slots = clip_gfx->clip_planes ? 108 : 20;
++   const uint64_t reserved = clip_draws * 16ull + scratch_slots * 16ull;
++   const uint32_t clip_capacity = clip_indirect ?
++      (reserved < clip_heap_bytes ? (clip_heap_bytes - reserved) / 16 : 0)
++      : draw.vertex.count;
++   const uint64_t clip_extra = !clip_indirect && draw.index.index_size ? ALIGN_POT(20ull * draw.vertex.count, 16) : 0;
++   clip_gfx->clip_positions = 0;
++   clip_gfx->clip_slots = 0;
++   if ((clip_gfx->stat_addr[5] || clip_gfx->stat_addr[6]) &&
++       clip_draws && vs &&
++       vs->captures_clip_position &&
++       !cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable &&
++       (draw.prim == MESA_PRIM_TRIANGLES || draw.prim == MESA_PRIM_LINES ||
++        draw.prim == MESA_PRIM_POINTS || draw.prim == MESA_PRIM_TRIANGLE_STRIP ||
++        draw.prim == MESA_PRIM_LINE_STRIP)) {
++      uint64_t slots = clip_indirect ? clip_capacity : (uint64_t)clip_capacity * draw.instance.count * vectors;
++      uint64_t extra = clip_extra + clip_headers;
++      if (slots && slots <= UINT32_MAX / 16 && (slots + scratch_slots) * 16 + extra <= UINT32_MAX) {
++         struct pan_ptr mem = {0};
++         if (clip_indirect) {
++            /* Compute prepares the next header only after consuming the
++             * preceding draw. Reserve VA once and grow backing on demand. */
++            if (!cmdbuf->clip_heap) {
++               struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++               VkResult result = panvk_priv_bo_create(dev, clip_heap_bytes,
++                  panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP |
++                                                   PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT),
++                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, &cmdbuf->clip_heap);
++               if (result != VK_SUCCESS) {
++                  vk_command_buffer_set_error(&cmdbuf->vk, result);
++                  return false;
++               }
++            }
++            mem.gpu = cmdbuf->clip_heap->addr.dev + scratch_slots * 16;
++         } else {
++            mem = panvk_cmd_alloc_dev_mem(cmdbuf, desc, (slots + scratch_slots) * 16 + extra, 16);
++         }
++         if (!mem.gpu)
++            return false;
++         clip_gfx->clip_positions = mem.gpu + clip_headers;
++         clip_gfx->clip_slots = slots;
++         if (draw.index.index_size || clip_indirect) {
++            struct panvk_precomp_ctx pc = panvk_per_arch(precomp_cs)(cmdbuf);
++            /* INDEX_INPUT waits land on the vertex queue. Forward them
++             * before the compute helper reads the same index buffer. */
++            struct panvk_cs_deps ready = {0};
++            ready.src[PANVK_SUBQUEUE_VERTEX_TILER].wait_sb_mask = SB_MASK(LS);
++            ready.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask =
++               BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++            panvk_per_arch(emit_barrier)(cmdbuf, ready);
++            struct panlib_clip_index_args idx = {
++               .vectors = vectors,
++               .table = clip_gfx->clip_positions + (clip_indirect ? 0 : slots * 16), .ib = draw.index.buffer_dev_addr,
++               .record = draw.indirect.buffer_dev_addr,
++               .limit = draw.indirect.count_buffer_dev_addr,
++               .header = clip_indirect ? clip_gfx->clip_positions - 16 : 0, .slots = slots,
++               .draws = clip_draws, .stride = draw.indirect.stride,
++               .ib_size = draw.index.buffer_size, .width = draw.index.index_size,
++               .first = draw.index.offset, .count = draw.vertex.count,
++               .restart = draw.index.restart_enable,
++            };
++            panlib_clip_index_struct(&pc, panlib_1d(1), PANLIB_BARRIER_CSF_WAIT, idx);
++            struct panvk_cs_deps order = {0};
++            struct panvk_device *device = to_panvk_device(cmdbuf->vk.base.device);
++            order.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask = device->csf.sb.all_iters_mask;
++            order.dst[PANVK_SUBQUEUE_VERTEX_TILER].wait_subqueue_mask = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
++            panvk_per_arch(emit_barrier)(cmdbuf, order);
++         }
++      }
++   }
++   return true;
++}
++
++static void
++finish_clip_stats(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
++{
++   struct panvk_cmd_graphics_state *clip_gfx = &cmdbuf->state.gfx;
++   const bool clip_indirect = draw.indirect.buffer_dev_addr != 0;
++   const uint32_t clip_draws = clip_indirect ? draw.indirect.draw_count : 1;
++   const uint64_t clip_extra = !clip_indirect && draw.index.index_size ? ALIGN_POT(20ull * draw.vertex.count, 16) : 0;
++   if (clip_gfx->clip_positions) {
++      struct panvk_device *device = to_panvk_device(cmdbuf->vk.base.device);
++      struct panvk_cs_deps order = {0};
++      order.src[PANVK_SUBQUEUE_VERTEX_TILER].wait_sb_mask = device->csf.sb.all_iters_mask;
++      order.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask = BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++      panvk_per_arch(emit_barrier)(cmdbuf, order);
++      struct panvk_precomp_ctx pc = panvk_per_arch(precomp_cs)(cmdbuf);
++      struct panlib_clip_stats_args args = {
++         .depth_clip = vk_rasterization_state_depth_clip_enable(&cmdbuf->vk.dynamic_graphics_state.rs),
++         .user_planes = clip_gfx->clip_planes,
++         .positions = clip_gfx->clip_positions,
++         .scratch = clip_indirect ? cmdbuf->clip_heap->addr.dev : clip_gfx->clip_positions + 16ull * clip_gfx->clip_slots + clip_extra,
++         .header = clip_indirect ? clip_gfx->clip_positions - 16 : 0, .draws = clip_draws,
++         .order = draw.index.index_size ? clip_gfx->clip_positions + (clip_indirect ? 0 : 16ull * (clip_gfx->clip_slots + draw.vertex.count)) : 0,
++         .before = clip_gfx->stat_addr[5], .after = clip_gfx->stat_addr[6],
++         .count = draw.vertex.count, .instances = draw.instance.count, .prim = draw.prim,
++      };
++      panlib_clip_stats_struct(&pc, panlib_1d(1), PANLIB_BARRIER_CSF_WAIT, args);
++   }
++}
++
+ static VkResult
+ prepare_tess_draw(struct panvk_cmd_buffer *cmdbuf,
+                   struct panvk_draw_info *draw)
+@@ -4301,6 +4419,8 @@
+     */
+    assert(gfx_state_dirty(cmdbuf, TES_PUSH_UNIFORMS));
+ 
++   if (!prepare_clip_stats(cmdbuf, *draw, panvk_shader_only_variant(gfx->tess.tes.shader)))
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    return prepare_poly_draw(
+       cmdbuf, draw, panvk_shader_only_variant(gfx->tess.tes.shader),
+       &gfx->tess.tes.desc, tes_desc_dirty(cmdbuf), gfx_state_dirty(cmdbuf, TES),
+@@ -5009,7 +5129,7 @@
+    const uint64_t vs_out_size =
+       vertices * util_bitcount64(vs->tess.vs_outputs) * 16;
+    const uint64_t pos_size = vertex_count * 16;
+-   const uint64_t clip_size = gs->gs.xfb ? pos_size : 0;
++   const uint64_t clip_size = (gs->gs.xfb || gfx->stat_addr[5] || gfx->stat_addr[6]) ? pos_size : 0;
+    const uint64_t vary_size = vertex_count * gs->gs.varyings.generic_size_B;
+    const uint64_t idx_size = index_count * sizeof(uint32_t) * gs->gs.streams;
+    const uint64_t count_size =
+@@ -5281,7 +5401,7 @@
+       .vertex_stride = gs_shader->gs.vertex_stride,
+       .varying_size_B = gs_shader->gs.varyings.generic_size_B,
+       .dynamic_vertices = gs_shader->gs.dynamic_vertices,
+-      .clip = gs_shader->gs.xfb,
++      .clip = gs_shader->gs.xfb || gfx->stat_addr[5] || gfx->stat_addr[6],
+       .vs_wg_size_x = pre_gs->cs.local_size.x,
+       .vs_wg_size_y = pre_gs->cs.local_size.y,
+       .gs_wg_size_x = gs->cs.local_size.x,
+@@ -5387,6 +5507,35 @@
+ }
+ 
+ static void
++count_gs_clipping(struct panvk_cmd_buffer *cmdbuf)
++{
++   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
++   if ((!gfx->stat_addr[5] && !gfx->stat_addr[6]) ||
++       cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
++      return;
++
++   const uint64_t rp = gfx->gs.params + PANVK_GS_RASTER_PARAMS_OFFSET;
++   struct pan_ptr scratch = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 320, 16);
++   if (!scratch.gpu) return;
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   struct panvk_cs_deps deps = {0};
++   deps.src[PANVK_SUBQUEUE_VERTEX_TILER].wait_sb_mask = dev->csf.sb.all_iters_mask;
++   deps.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask = BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++   panvk_per_arch(emit_barrier)(cmdbuf, deps);
++   struct panvk_precomp_ctx pc = panvk_per_arch(precomp_cs)(cmdbuf);
++   const struct panlib_clip_stats_args args = {
++      .depth_clip = vk_rasterization_state_depth_clip_enable(&cmdbuf->vk.dynamic_graphics_state.rs),
++      .gs_pos = rp + offsetof(struct panvk_gs_raster_params, clip_position_buffer),
++      .gs_idx = rp + offsetof(struct panvk_gs_raster_params, index_buffer),
++      .gs_count = rp + offsetof(struct panvk_gs_raster_params, index_count),
++      .scratch = scratch.gpu, .instances = 1, .draws = 1,
++      .before = gfx->stat_addr[5], .after = gfx->stat_addr[6],
++      .prim = gfx->gs.shader->gs.mode,
++   };
++   panlib_clip_stats_struct(&pc, panlib_1d(1), PANLIB_BARRIER_CSF_WAIT, args);
++}
++
++static void
+ launch_gs_raster(struct panvk_cmd_buffer *cmdbuf,
+                  const struct panvk_draw_info *draw)
+ {
+@@ -5403,6 +5552,7 @@
+    struct cs_index params = cs_scratch_reg64(b, 8);
+    struct cs_index tiler_ctx_addr = cs_sr_reg64(b, IDVS, TILER_CTX);
+ 
++   count_gs_clipping(cmdbuf);
+    cs_move64_to(b, params, gfx->gs.params + PANVK_GS_RASTER_PARAMS_OFFSET);
+ 
+    cs_update_vt_ctx(b) {
+@@ -6178,6 +6328,12 @@
+ static void
+ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
+ {
++   struct panvk_cmd_graphics_state *clip_gfx = &cmdbuf->state.gfx;
++   clip_gfx->clip_positions = 0;
++   clip_gfx->clip_slots = 0;
++   if (!clip_gfx->gs.shader && !clip_gfx->tess.tes.shader && clip_gfx->vs.shader &&
++       !prepare_clip_stats(cmdbuf, draw, panvk_shader_hw_variant(clip_gfx->vs.shader)))
++      return;
+    if (dyn_gfx_state_dirty(cmdbuf, RS_POLYGON_MODE) ||
+        dyn_gfx_state_dirty(cmdbuf, IA_PRIMITIVE_TOPOLOGY))
+       panvk_per_arch(cmd_update_polygon_mode)(cmdbuf);
+@@ -6217,6 +6373,36 @@
+       return;
+    }
+ 
++   if (cmdbuf->state.gfx.stat_addr[0] || cmdbuf->state.gfx.stat_addr[1]) {
++      if (draw.index.index_size && draw.index.restart_enable &&
++          !clip_gfx->clip_positions) {
++         /* The IA helper reads indices even without a clipping query. */
++         struct panvk_cs_deps ready = {0};
++         ready.src[PANVK_SUBQUEUE_VERTEX_TILER].wait_sb_mask = SB_MASK(LS);
++         ready.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask =
++            BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++         panvk_per_arch(emit_barrier)(cmdbuf, ready);
++      }
++      struct panvk_precomp_ctx pc = panvk_per_arch(precomp_cs)(cmdbuf);
++      struct panlib_stats_ia_args args = {
++         .ib = draw.index.buffer_dev_addr,
++         .ib_size = draw.index.buffer_size,
++         .width = draw.index.restart_enable ? draw.index.index_size : 0,
++         .first = draw.index.offset,
++         .vertices = cmdbuf->state.gfx.stat_addr[0],
++         .primitives = cmdbuf->state.gfx.stat_addr[1],
++         .records = draw.indirect.buffer_dev_addr,
++         .count_ptr = draw.indirect.count_buffer_dev_addr,
++         .limit = draw.indirect.draw_count,
++         .stride = draw.indirect.stride,
++         .prim = draw.prim,
++         .patch_size = MAX2(cmdbuf->vk.dynamic_graphics_state.ts.patch_control_points, 1),
++         .views = MAX2(util_bitcount(cmdbuf->state.gfx.render.view_mask), 1),
++         .count = draw.vertex.count,
++         .instances = draw.instance.count,
++      };
++      panlib_stats_ia_struct(&pc, panlib_1d(1), PANLIB_BARRIER_CSF_WAIT, args);
++   }
+    if (draw.indirect.buffer_dev_addr)
+       account_tiler_work(cmdbuf, (uint64_t)draw.indirect.draw_count * 256);
+    else
+@@ -6329,6 +6515,7 @@
+             cmdbuf, &tess_draw, tes,
+             &cmdbuf->state.gfx.tess.tes.desc,
+             cmdbuf->state.gfx.tess.tes.push_uniforms, 0);
++      finish_clip_stats(cmdbuf, tess_draw);
+ 
+       return;
+    }
+@@ -6351,6 +6538,7 @@
+       launch_indirect_draw(cmdbuf, &draw);
+    else
+       launch_draw(cmdbuf, &draw);
++   finish_clip_stats(cmdbuf, draw);
+ }
+ 
+ VkResult
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+@@ -41,6 +41,7 @@
+    switch (type) {
+    case VK_QUERY_TYPE_OCCLUSION:
+       return PANVK_SUBQUEUE_FRAGMENT;
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+@@ -121,11 +122,29 @@
+    }
+ }
+ 
++/* Queries ending in a render pass publish availability from the fragment
++ * queue after RUN_FRAGMENT and its deferred cache clean. A compute queue
++ * scoreboard wait alone cannot order a copy/reset against that signal. */
++static void
++wait_fragment_reports(struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool)
++{
++   if (pool->vk.query_type != VK_QUERY_TYPE_PIPELINE_STATISTICS ||
++       !(pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT))
++      return;
++
++   struct panvk_cs_deps deps = {0};
++   deps.src[PANVK_SUBQUEUE_FRAGMENT].wait_sb_mask =
++      SB_MASK(DEFERRED_SYNC) | SB_MASK(DEFERRED_FLUSH);
++   deps.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask = BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT);
++   panvk_per_arch(emit_barrier)(cmd, deps);
++}
++
+ static void
+ panvk_cmd_reset_queries(struct panvk_cmd_buffer *cmd,
+                         struct panvk_query_pool *pool, uint32_t first_query,
+                         uint32_t query_count)
+ {
++   wait_fragment_reports(cmd, pool);
+    enum panvk_subqueue_id subqueue =
+       panvk_subqueue_for_query_type(pool->vk.query_type);
+    struct cs_builder *b = panvk_get_cs_builder(cmd, subqueue);
+@@ -206,6 +225,59 @@
+ }
+ 
+ static void
++panvk_copy_stats_query_results(struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool,
++                               uint32_t first_query, uint32_t query_count,
++                               uint64_t dst_buffer_addr, VkDeviceSize stride,
++                               VkQueryResultFlags flags)
++{
++   struct cs_builder *b = panvk_get_cs_builder(cmd, PANVK_SUBQUEUE_COMPUTE);
++
++   if (flags & VK_QUERY_RESULT_WAIT_BIT)
++   {
++      wait_fragment_reports(cmd, pool);
++      cs_wait_slot(b, SB_ID(DEFERRED_SYNC));
++   }
++
++   const bool is64 = flags & VK_QUERY_RESULT_64_BIT;
++   const uint32_t elem = is64 ? 8 : 4;
++   const uint32_t n = util_bitcount(pool->vk.pipeline_statistics);
++   struct cs_index dst = cs_scratch_reg64(b, 16);
++   struct cs_index src = cs_scratch_reg64(b, 14);
++   struct cs_index val = cs_scratch_reg64(b, 0);
++   struct cs_index hi = cs_scratch_reg32(b, 1);
++
++   for (uint32_t i = 0; i < query_count; i++) {
++      cs_move64_to(b, dst, dst_buffer_addr + i * stride);
++      cs_move64_to(b, src, panvk_query_report_dev_addr(pool, first_query + i));
++      if (flags & VK_QUERY_RESULT_PARTIAL_BIT) {
++         for (uint32_t r = 0; r < n; r++) {
++            cs_load64_to(b, val, src, r * sizeof(struct panvk_query_report));
++            cs_store(b, val, dst, is64 ? 0x3 : 0x1, r * elem);
++         }
++      } else {
++         /* Results are written only once available: the reports are complete then. */
++         cs_move64_to(b, src, panvk_query_available_dev_addr(pool, first_query + i));
++         cs_load32_to(b, cs_scratch_reg32(b, 2), src, 0);
++         cs_move64_to(b, src, panvk_query_report_dev_addr(pool, first_query + i));
++         cs_if(b, MALI_CS_CONDITION_NEQUAL, cs_scratch_reg32(b, 2)) {
++            for (uint32_t r = 0; r < n; r++) {
++               cs_load64_to(b, val, src, r * sizeof(struct panvk_query_report));
++               cs_store(b, val, dst, is64 ? 0x3 : 0x1, r * elem);
++            }
++         }
++      }
++      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
++         cs_move64_to(b, src, panvk_query_available_dev_addr(pool, first_query + i));
++         cs_load32_to(b, cs_scratch_reg32(b, 0), src, 0);
++         cs_move32_to(b, hi, 0);
++         cs_store(b, val, dst, is64 ? 0x3 : 0x1, n * elem);
++      }
++   }
++
++   cs_flush_stores(b);
++}
++
++static void
+ panvk_copy_query_results(struct panvk_cmd_buffer *cmd,
+                          struct panvk_query_pool *pool,
+                          uint32_t first_query, uint32_t query_count,
+@@ -213,6 +285,8 @@
+                          VkDeviceSize stride,
+                          VkQueryResultFlags flags)
+ {
++   if (flags & VK_QUERY_RESULT_WAIT_BIT)
++      wait_fragment_reports(cmd, pool);
+    enum panvk_subqueue_id subqueue =
+       panvk_subqueue_for_query_type(pool->vk.query_type);
+    struct cs_builder *b = panvk_get_cs_builder(cmd, subqueue);
+@@ -746,6 +820,7 @@
+ 
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION:
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+@@ -782,6 +857,21 @@
+       panvk_cmd_begin_occlusion_query(cmd, pool, query, flags);
+       break;
+    }
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
++      panvk_cmd_begin_compute_query(cmd, pool, query, &cmd->state.gfx.fragment_stats);
++      uint32_t slot = 0;
++      u_foreach_bit(bit, pool->vk.pipeline_statistics) {
++         if (bit < ARRAY_SIZE(cmd->state.gfx.stat_addr))
++            cmd->state.gfx.stat_addr[bit] = panvk_query_report_dev_addr(pool, query) + 8 * slot;
++         slot++;
++      }
++      struct panvk_cs_deps deps = {0};
++      deps.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask = SB_MASK(LS);
++      deps.dst[PANVK_SUBQUEUE_FRAGMENT].wait_subqueue_mask = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
++      deps.dst[PANVK_SUBQUEUE_VERTEX_TILER].wait_subqueue_mask = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
++      panvk_per_arch(emit_barrier)(cmd, deps);
++      break;
++   }
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+       panvk_cmd_begin_compute_query(cmd, pool, query,
+                                     &cmd->state.gfx.prims_generated_query);
+@@ -809,6 +899,34 @@
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION: {
+       panvk_cmd_end_occlusion_query(cmd, pool, query);
++      break;
++   }
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
++      memset(cmd->state.gfx.stat_addr, 0, sizeof(cmd->state.gfx.stat_addr));
++      struct panvk_cs_deps finish = {0};
++      struct panvk_device *device = to_panvk_device(cmd->vk.base.device);
++      finish.src[PANVK_SUBQUEUE_VERTEX_TILER].wait_sb_mask = device->csf.sb.all_iters_mask;
++      finish.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask = device->csf.sb.all_iters_mask;
++      finish.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask = BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++      panvk_per_arch(emit_barrier)(cmd, finish);
++      if (cmd->state.gfx.render.tiler || inherits_render_ctx(cmd)) {
++         struct panvk_cs_deps order = {0};
++         order.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask = SB_MASK(LS);
++         order.dst[PANVK_SUBQUEUE_FRAGMENT].wait_subqueue_mask = BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
++         panvk_per_arch(emit_barrier)(cmd, order);
++         VkResult result = panvk_per_arch(defer_fragment_query)(
++            cmd, cmd->state.gfx.fragment_stats.syncobj);
++         if (result != VK_SUCCESS)
++            vk_command_buffer_set_error(&cmd->vk, result);
++         cmd->state.gfx.fragment_stats = (struct panvk_prims_generated_query_state){0};
++         break;
++      }
++      struct panvk_device *dev = to_panvk_device(cmd->vk.base.device);
++      struct panvk_cs_deps deps = {0};
++      deps.src[PANVK_SUBQUEUE_FRAGMENT].wait_sb_mask = dev->csf.sb.all_iters_mask;
++      deps.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask = BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT);
++      panvk_per_arch(emit_barrier)(cmd, deps);
++      panvk_cmd_end_compute_query(cmd, pool, query, &cmd->state.gfx.fragment_stats);
+       break;
+    }
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+@@ -879,6 +997,10 @@
+          &precomp_ctx, panlib_1d(queryCount), PANLIB_BARRIER_CSF_WAIT, args);
+       break;
+    }
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      panvk_copy_stats_query_results(cmd, pool, firstQuery, queryCount,
++                                     dst_buffer_addr, stride, flags);
++      break;
+    case VK_QUERY_TYPE_OCCLUSION:
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -194,6 +194,9 @@
+ };
+ 
+ struct panvk_cmd_graphics_state {
++   uint64_t clip_positions;
++   uint32_t clip_slots;
++   uint32_t clip_planes;
+    struct panvk_descriptor_state desc_state;
+ 
+    struct {
+@@ -203,6 +206,8 @@
+ 
+    struct panvk_occlusion_query_state occlusion_query;
+ #if PAN_ARCH >= 10
++   struct panvk_prims_generated_query_state fragment_stats;
++   uint64_t stat_addr[11];
+    struct panvk_prims_generated_query_state prims_generated_query;
+    struct panvk_prims_generated_query_state xfb_query[4];
+ #endif
+@@ -585,6 +590,8 @@
+ panvk_per_arch(device_draw_context_cleanup)(struct panvk_device *dev);
+ #endif
+ 
++VkResult panvk_per_arch(defer_fragment_query)(struct panvk_cmd_buffer *, uint64_t);
++
+ void
+ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
+                                       const VkRenderingInfo *pRenderingInfo);
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -221,6 +221,12 @@
+    } xfb;
+ 
+    struct {
++      aligned_u64 fragment_stats;
++      aligned_u64 clip_positions;
++      uint32_t clip_slots, clip_stride;
++      aligned_u64 vertex_stats;
++      aligned_u64 gs_calls, gs_prims;
++      aligned_u64 tcs_patches, tes_calls;
+       aligned_u64 blend_descs[MAX_RTS];
+       uint32_t clip_cull;
+       uint32_t _pad;
+@@ -286,6 +292,7 @@
+       uint32_t x, y, z;
+    } local_group_size;
+ 
++   aligned_u64 compute_stats;
+    aligned_u64 rt_dispatch;
+ 
+ #if PAN_ARCH >= 15
+@@ -497,6 +504,7 @@
+ 
+ struct panvk_shader_variant {
+    struct pan_shader_info info;
++   bool captures_clip_position;
+    struct panvk_shader_variant *preamble;
+    uint8_t xfb_stream[MAX_XFB_BUFFERS];
+    uint16_t xfb_stride[MAX_XFB_BUFFERS];
+--- a/src/panfrost/vulkan/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_dispatch.c
+@@ -16,6 +16,9 @@
+       panvk_shader_only_variant(cmdbuf->state.compute.shader);
+ 
+    BITSET_DECLARE(dirty_sysvals, MAX_SYSVAL_FAUS) = {0};
++#if PAN_ARCH == 15
++   set_compute_sysval(cmdbuf, dirty_sysvals, compute_stats, cmdbuf->state.gfx.stat_addr[10]);
++#endif
+ 
+    /* In indirect case, some sysvals are read from the indirect dispatch
+     * buffer.
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -957,6 +957,18 @@
+    struct vk_color_blend_state *cb = &cmdbuf->vk.dynamic_graphics_state.cb;
+    uint32_t noperspective_varyings = fs ? fs->info.varyings.noperspective : 0;
+    BITSET_DECLARE(dirty_sysvals, MAX_SYSVAL_FAUS) = {0};
++#if PAN_ARCH == 15
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.clip_positions, cmdbuf->state.gfx.clip_positions);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.clip_slots, cmdbuf->state.gfx.clip_slots);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.clip_stride, info->vertex.count | (info->index.index_size ? 0x80000000u : 0));
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.fragment_stats,
++                  cmdbuf->state.gfx.stat_addr[7]);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.tcs_patches, cmdbuf->state.gfx.stat_addr[8]);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.tes_calls, cmdbuf->state.gfx.stat_addr[9]);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.gs_calls, cmdbuf->state.gfx.stat_addr[3]);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.gs_prims, cmdbuf->state.gfx.stat_addr[4]);
++   set_gfx_sysval(cmdbuf, dirty_sysvals, fs.vertex_stats, cmdbuf->state.gfx.stat_addr[2]);
++#endif
+ 
+    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.noperspective_varyings,
+                   noperspective_varyings);
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -411,7 +411,7 @@
+       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
+       .textureCompressionBC = has_texture_compression_bc(device),
+       .occlusionQueryPrecise = true,
+-      .pipelineStatisticsQuery = false,
++      .pipelineStatisticsQuery = PAN_ARCH == 15,
+       /* On v13+, the hardware isn't speculatively referencing to invalid
+          indices anymore. */
+       .vertexPipelineStoresAndAtomics =
+--- a/src/panfrost/vulkan/panvk_vX_query_pool.c
++++ b/src/panfrost/vulkan/panvk_vX_query_pool.c
+@@ -66,6 +66,9 @@
+       reports_per_query = PANVK_SUBQUEUE_COUNT + 1;
+       break;
+    }
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      reports_per_query = MAX2(1, util_bitcount(pool->vk.pipeline_statistics));
++      break;
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+       reports_per_query = 1;
+       break;
+@@ -291,6 +294,11 @@
+                                                 pool->reports_per_query);
+             break;
+          }
++         case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++            if (write_results)
++               for (unsigned r = 0; r < util_bitcount(pool->vk.pipeline_statistics); r++)
++                  cpu_write_query_result(dst, r, flags, src[r].value);
++            break;
+          case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+             if (write_results)
+                cpu_write_query_result(dst, 0, flags, src[0].value);
+@@ -325,6 +333,7 @@
+       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+          cpu_write_query_result(
+             dst,
++            pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? util_bitcount(pool->vk.pipeline_statistics) :
+             pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
+                ? 2 : 1,
+             flags, available);
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -634,6 +634,37 @@
+                                    .align_mul = 4);
+ }
+ 
++static void
++add_gs_stat(nir_builder *b, nir_def *addr, nir_def *count)
++{
++   nir_push_if(b, nir_ine_imm(b, addr, 0));
++   nir_global_atomic(b, 64, addr, nir_u2u64(b, count),
++                     .atomic_op = nir_atomic_op_iadd);
++   nir_pop_if(b, NULL);
++}
++
++static bool
++count_gs_outputs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_set_vertex_and_primitive_count)
++      return false;
++
++   b->cursor = nir_before_instr(&intr->instr);
++   if (!nir_intrinsic_stream_id(intr))
++      add_gs_stat(b, load_sysval(b, graphics, 64, fs.gs_calls),
++                  nir_imm_int(b, b->shader->info.gs.invocations));
++   /* Poly's third source excludes restart markers and incomplete strips. */
++   add_gs_stat(b, load_sysval(b, graphics, 64, fs.gs_prims), intr->src[2].ssa);
++   return true;
++}
++
++static void
++instrument_geometry(nir_shader *nir)
++{
++   NIR_PASS(_, nir, nir_shader_intrinsics_pass, count_gs_outputs,
++            nir_metadata_none, NULL);
++}
++
+ static bool
+ lower_gs_vertex_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+@@ -2144,6 +2175,77 @@
+    }
+ }
+ 
++static bool
++capture_clip_position(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_store_output)
++      return false;
++   const unsigned loc = nir_intrinsic_io_semantics(intr).location;
++   const unsigned planes = b->shader->info.clip_distance_array_size;
++   unsigned vec = 0;
++   if (loc == VARYING_SLOT_POS) {
++      *(bool *)data = true;
++   } else if (planes && (loc == VARYING_SLOT_CLIP_DIST0 ||
++                         loc == VARYING_SLOT_CLIP_DIST1)) {
++      nir_src *offset = nir_get_io_offset_src(intr);
++      if (!nir_src_is_const(*offset))
++         return false;
++      vec = 1 + loc - VARYING_SLOT_CLIP_DIST0 + nir_src_as_uint(*offset);
++      if (vec > 2)
++         return false;
++   } else {
++      return false;
++   }
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *base = load_sysval(b, graphics, 64, fs.clip_positions);
++   nir_push_if(b, nir_ine_imm(b, base, 0));
++   nir_def *id = nir_isub(b, nir_load_vertex_id(b), load_sysval(b, graphics, 32, vs.first_vertex));
++   nir_def *stride = load_sysval(b, graphics, 32, fs.clip_stride);
++   nir_def *indexed = nir_ilt_imm(b, stride, 0);
++   stride = nir_iand_imm(b, stride, 0x7fffffff);
++   nir_def *slots = load_sysval(b, graphics, 32, fs.clip_slots);
++   nir_def *zero = nir_imm_int(b, 0);
++   nir_push_if(b, nir_ieq_imm(b, stride, 0));
++   nir_def *draw = nir_u2u64(b, nir_load_draw_id(b));
++   nir_def *header = nir_isub(b, nir_iadd_imm(b, base, -16), nir_imul_imm(b, draw, 16));
++   nir_def *record = nir_load_global(b, 4, 32, header, 16, 0);
++   nir_def *dynamic_count = nir_channel(b, record, 0);
++   nir_def *dynamic_start = nir_channel(b, record, 2);
++   nir_def *packed = nir_channel(b, record, 3);
++   nir_pop_if(b, NULL);
++   stride = nir_if_phi(b, dynamic_count, stride);
++   nir_def *start = nir_if_phi(b, dynamic_start, zero);
++   nir_def *table_offset = nir_if_phi(b, packed, slots);
++   nir_push_if(b, nir_iand(b, indexed, nir_ine_imm(b, stride, 0)));
++   nir_def *table = nir_iadd(b, base, nir_imul_imm(b, nir_u2u64(b, table_offset), 16));
++   nir_def *capacity = nir_imul_imm(b, stride, 2);
++   nir_variable *cursor = nir_local_variable_create(b->impl, glsl_uint_type(), "clip_cursor");
++   nir_store_var(b, cursor, nir_umod(b, id, capacity), 1);
++   nir_push_loop(b);
++   nir_def *k = nir_load_var(b, cursor);
++   nir_def *entry = nir_load_global(b, 2, 32,
++      nir_iadd(b, table, nir_imul_imm(b, nir_u2u64(b, k), 8)), .align_mul = 8);
++   nir_def *value = nir_channel(b, entry, 1);
++   nir_push_if(b, nir_ior(b, nir_ieq_imm(b, value, 0), nir_ieq(b, nir_channel(b, entry, 0), id)));
++   nir_jump(b, nir_jump_break);
++   nir_pop_if(b, NULL);
++   nir_store_var(b, cursor, nir_umod(b, nir_iadd_imm(b, k, 1), capacity), 1);
++   nir_pop_loop(b, NULL);
++   nir_def *mapped = nir_iadd_imm(b, value, -1);
++   nir_pop_if(b, NULL);
++   id = nir_if_phi(b, mapped, id);
++   nir_def *vertex = nir_iadd(b, id, nir_imul(b, stride, nir_load_instance_id(b)));
++   nir_def *slot = nir_iadd(b, start, nir_iadd_imm(b, nir_imul_imm(b, vertex, planes ? 3 : 1), vec));
++   nir_push_if(b, nir_iand(b, nir_ult(b, id, stride), nir_ult(b, slot, slots)));
++   nir_def *addr = nir_iadd(b, base, nir_imul_imm(b, nir_u2u64(b, slot), 16));
++   addr = nir_iadd_imm(b, addr, 4 * nir_intrinsic_component(intr));
++   nir_store_global(b, intr->src[0].ssa, addr, .align_mul = 4,
++                    .write_mask = nir_intrinsic_write_mask(intr));
++   nir_pop_if(b, NULL);
++   nir_pop_if(b, NULL);
++   return true;
++}
++
+ static VkResult
+ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+                   VkShaderCreateFlagsEXT shader_flags,
+@@ -2183,6 +2285,29 @@
+    }
+ #endif
+ 
++#if PAN_ARCH == 15
++   if (nir->info.stage == MESA_SHADER_FRAGMENT ||
++       nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_COMPUTE) {
++      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++      nir_builder b = nir_builder_at(nir_before_impl(impl));
++      nir_def *addr = nir->info.stage == MESA_SHADER_FRAGMENT ?
++         load_sysval(&b, graphics, 64, fs.fragment_stats) :
++         nir->info.stage == MESA_SHADER_VERTEX ?
++         load_sysval(&b, graphics, 64, fs.vertex_stats) :
++         load_sysval(&b, compute, 64, compute_stats);
++      nir_push_if(&b, nir_ine_imm(&b, addr, 0));
++      nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 1),
++                        .atomic_op = nir_atomic_op_iadd);
++      nir_pop_if(&b, NULL);
++      nir_progress(true, impl, nir_metadata_none);
++   }
++#endif
++#if PAN_ARCH == 15
++   if (nir->info.stage == MESA_SHADER_VERTEX && !input.screen_space_position)
++      if (!nir->xfb_info && !input.no_idvs)
++         NIR_PASS(_, nir, nir_shader_intrinsics_pass, capture_clip_position,
++                  nir_metadata_none, &shader->captures_clip_position);
++#endif
+    pan_postprocess_nir(nir, &input, &shader->info);
+ 
+    if (noperspective_varyings && nir->info.stage == MESA_SHADER_VERTEX) {
+@@ -3053,6 +3178,15 @@
+ 
+       nir_shader *nir = info->nir;
+ 
++#if PAN_ARCH == 15
++      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++      nir_builder stats = nir_builder_at(nir_before_impl(impl));
++      nir_push_if(&stats, nir_ieq_imm(&stats, nir_load_invocation_id(&stats), 0));
++      add_gs_stat(&stats, load_sysval(&stats, graphics, 64, fs.tcs_patches),
++                  nir_imm_int(&stats, 1));
++      nir_pop_if(&stats, NULL);
++      nir_progress(true, impl, nir_metadata_none);
++#endif
+       /*
+        * libpoly expects regular NIR IO intrinsics, including the
+        * per-vertex TCS forms.  Do this while the shader is still
+@@ -3197,7 +3331,7 @@
+       nir_shader *count = NULL, *pre_gs = NULL;
+       struct poly_gs_info gs_info;
+       NIR_PASS(_, nir, poly_nir_lower_gs_vertex_output, &count, &pre_gs,
+-               &gs_info);
++               &gs_info, PAN_ARCH == 15 ? instrument_geometry : NULL);
+       ralloc_free(pre_gs);
+ 
+       const unsigned streams = util_last_bit(nir->info.gs.active_stream_mask);
+@@ -3353,6 +3487,13 @@
+ 
+       nir_shader *nir = info->nir;
+ 
++#if PAN_ARCH == 15
++      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++      nir_builder stats = nir_builder_at(nir_before_impl(impl));
++      add_gs_stat(&stats, load_sysval(&stats, graphics, 64, fs.tes_calls),
++                  nir_imm_int(&stats, 1));
++      nir_progress(true, impl, nir_metadata_none);
++#endif
+       /*
+        * Retain the original TES topology before libpoly changes the
+        * physical execution stage to MESA_SHADER_VERTEX.
+@@ -4462,6 +4603,7 @@
+       return panvk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+ 
+    shader->info = info;
++   shader->captures_clip_position = blob_read_uint32(blob) != 0;
+    blob_copy_bytes(blob, &shader->fau, sizeof(shader->fau));
+    blob_copy_bytes(blob, shader->xfb_stream, sizeof(shader->xfb_stream));
+    blob_copy_bytes(blob, shader->xfb_stride, sizeof(shader->xfb_stride));
+@@ -4749,6 +4891,7 @@
+                                struct blob *blob)
+ {
+    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
++   blob_write_uint32(blob, shader->captures_clip_position);
+    blob_write_bytes(blob, &shader->fau, sizeof(shader->fau));
+    blob_write_bytes(blob, shader->xfb_stream, sizeof(shader->xfb_stream));
+    blob_write_bytes(blob, shader->xfb_stride, sizeof(shader->xfb_stride));
+--- a/src/poly/nir/poly_nir.h
++++ b/src/poly/nir/poly_nir.h
+@@ -57,7 +57,8 @@
+ bool poly_nir_lower_gs_vertex_output(struct nir_shader *gs,
+                                      struct nir_shader **gs_count,
+                                      struct nir_shader **pre_gs,
+-                                     struct poly_gs_info *info);
++                                     struct poly_gs_info *info,
++                                     void (*instrument)(struct nir_shader *));
+ 
+ bool poly_nir_lower_tcs(struct nir_shader *tcs,
+                         bool can_ignore_shader_out_barriers);
+--- a/src/poly/nir/poly_nir_lower_gs.c
++++ b/src/poly/nir/poly_nir_lower_gs.c
+@@ -1332,7 +1332,8 @@
+ 
+ static bool
+ lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+-         nir_shader **pre_gs, struct poly_gs_info *info, bool vertex_output)
++         nir_shader **pre_gs, struct poly_gs_info *info, bool vertex_output,
++         void (*instrument)(nir_shader *))
+ {
+    /* Lower I/O as assumed by the rest of GS lowering */
+    if (gs->xfb_info != NULL) {
+@@ -1461,6 +1462,10 @@
+       *gs_count = create_geometry_count_shader(gs, &gs_state);
+    else
+       *gs_count = NULL;
++
++   /* Instrument only the final pass, after cloning the count shader. */
++   if (instrument)
++      instrument(gs);
+ 
+    if (vertex_output) {
+       lower_main_vertex_output(gs, &gs_state);
+@@ -1569,14 +1574,15 @@
+ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
+                   nir_shader **pre_gs, struct poly_gs_info *info)
+ {
+-   return lower_gs(gs, gs_count, gs_copy, pre_gs, info, false);
++   return lower_gs(gs, gs_count, gs_copy, pre_gs, info, false, NULL);
+ }
+ 
+ bool
+ poly_nir_lower_gs_vertex_output(nir_shader *gs, nir_shader **gs_count,
+-                                nir_shader **pre_gs, struct poly_gs_info *info)
+-{
+-   return lower_gs(gs, gs_count, NULL, pre_gs, info, true);
++                                nir_shader **pre_gs, struct poly_gs_info *info,
++                                void (*instrument)(nir_shader *))
++{
++   return lower_gs(gs, gs_count, NULL, pre_gs, info, true, instrument);
+ }
+ 
+ /*
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -467,6 +467,8 @@
+    uint32_t shader_info_size = sizeof(struct pan_shader_info);
+    _mesa_blake3_update(&blake3_ctx, &shader_info_size, sizeof(shader_info_size));
+ 
++   static const char clip_abi[] = "asl-clip-variant-1";
++   _mesa_blake3_update(&blake3_ctx, clip_abi, sizeof(clip_abi));
+    unsigned char blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_final(&blake3_ctx, blake3);
+ 
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -635,6 +635,7 @@
+    struct vk_command_buffer vk;
+    VkCommandBufferUsageFlags flags;
+    enum mali_cs_sync_scope sync_scope;
++   struct panvk_priv_bo *clip_heap;
+    struct panvk_pool cs_pool;
+    struct panvk_pool desc_pool;
+    struct panvk_pool tls_pool;
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_buffer.c
+@@ -1163,6 +1163,10 @@
+    panvk_priv_bo_unref(cmdbuf->poly_heap.bo);
+    memset(&cmdbuf->poly_heap, 0, sizeof(cmdbuf->poly_heap));
+ 
++   if (cmdbuf->clip_heap) {
++      panvk_priv_bo_unref(cmdbuf->clip_heap);
++      cmdbuf->clip_heap = NULL;
++   }
+    panvk_pool_reset(&cmdbuf->cs_pool);
+    panvk_pool_reset(&cmdbuf->desc_pool);
+    panvk_pool_reset(&cmdbuf->tls_pool);
+@@ -1207,6 +1211,10 @@
+    panvk_per_arch(cmd_pilots_fini)(cmdbuf);
+    panvk_per_arch(cmd_cache_reset)(cmdbuf);
+ 
++   if (cmdbuf->clip_heap) {
++      panvk_priv_bo_unref(cmdbuf->clip_heap);
++      cmdbuf->clip_heap = NULL;
++   }
+    panvk_pool_cleanup(&cmdbuf->cs_pool);
+    panvk_per_arch(dgc_records_reset)(cmdbuf);
+    panvk_pool_cleanup(&cmdbuf->desc_pool);

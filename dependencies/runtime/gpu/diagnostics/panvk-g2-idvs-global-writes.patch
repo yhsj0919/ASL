@@ -1,0 +1,34 @@
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -453,4 +453,9 @@
+ 
+-#define PANVK_IDVS_SHADING_MODE                                                 \
+-   (PAN_ARCH >= 15 ? MALI_IDVS_SHADING_MODE_DEFERRED : MALI_IDVS_SHADING_MODE_EARLY)
++/* Deferred IDVS can execute the same vertex stores more than once. Use
++ * the actual hardware variant, including geometry emulation's raster pass.
++ */
++#define PANVK_IDVS_SHADING_MODE(cmdbuf)                                        \
++   (PAN_ARCH >= 15 && !get_vs(cmdbuf)->info.writes_global                      \
++       ? MALI_IDVS_SHADING_MODE_DEFERRED                                       \
++       : MALI_IDVS_SHADING_MODE_EARLY)
+ 
+@@ -4887,3 +4892,3 @@
+                                flags_override.opaque[0], true, cs_undef(),
+-                               PANVK_IDVS_SHADING_MODE);
++                               PANVK_IDVS_SHADING_MODE(cmdbuf));
+ #else
+@@ -4913,3 +4918,3 @@
+                             flags_override.opaque[0], true, cs_undef(),
+-                            PANVK_IDVS_SHADING_MODE);
++                            PANVK_IDVS_SHADING_MODE(cmdbuf));
+ #else
+@@ -5133,3 +5138,3 @@
+                                flags_override.opaque[0], true, draw_id,
+-                               PANVK_IDVS_SHADING_MODE);
++                               PANVK_IDVS_SHADING_MODE(cmdbuf));
+ #else
+@@ -5159,3 +5164,3 @@
+                             flags_override.opaque[0], true, draw_id,
+-                            PANVK_IDVS_SHADING_MODE);
++                            PANVK_IDVS_SHADING_MODE(cmdbuf));
+ #else

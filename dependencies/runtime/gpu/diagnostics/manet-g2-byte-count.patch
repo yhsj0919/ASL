@@ -1,0 +1,97 @@
+--- a/src/panfrost/libpan/xfb.cl
++++ b/src/panfrost/libpan/xfb.cl
+@@ -64,6 +64,20 @@
+    return index + p->first_vertex;
+ }
+ 
++#if PAN_ARCH == 15
++KERNEL(1)
++panlib_xfb_make_draw(global const uint32_t *counter, global uint32_t *cmd,
++                     uint32_t skip, uint32_t stride, uint32_t instances,
++                     uint32_t first_instance)
++{
++   uint32_t bytes = *counter;
++   cmd[0] = bytes > skip ? (bytes - skip) / stride : 0;
++   cmd[1] = instances;
++   cmd[2] = 0;
++   cmd[3] = first_instance;
++}
++#endif
++
+ KERNEL(1)
+ panlib_xfb_setup(global struct panlib_xfb_params *p,
+                  global const uint32_t *commands,
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -6407,6 +6407,60 @@
+    panvk_cmd_draw(cmdbuf, draw);
+ }
+ 
++#if PAN_ARCH == 15
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDrawIndirectByteCountEXT)(
++   VkCommandBuffer commandBuffer, uint32_t instanceCount, uint32_t firstInstance,
++   VkBuffer counterBuffer, VkDeviceSize counterBufferOffset,
++   uint32_t counterOffset, uint32_t vertexStride)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   VK_FROM_HANDLE(panvk_buffer, counter, counterBuffer);
++   if (!instanceCount || !vertexStride)
++      return;
++
++   panvk_per_arch(cmd_instrument_draw)(cmdbuf);
++   struct pan_ptr cmd =
++      panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(VkDrawIndirectCommand), 4);
++   if (!cmd.gpu)
++      return;
++
++   /* The application's DRAW_INDIRECT dependency targets VT. Forward it
++    * to compute before reading the counter, then publish the whole record
++    * to VT. Generate it again on each command buffer submission. */
++   struct panvk_cs_deps before = {0};
++   before.src[PANVK_SUBQUEUE_VERTEX_TILER].wait_sb_mask = SB_MASK(LS);
++   before.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask =
++      BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++   panvk_per_arch(emit_barrier)(cmdbuf, before);
++
++   struct panvk_precomp_ctx pc = panvk_per_arch(precomp_cs)(cmdbuf);
++   const struct panlib_xfb_make_draw_args args = {
++      .counter = panvk_buffer_gpu_ptr(counter, counterBufferOffset),
++      .cmd = cmd.gpu,
++      .skip = counterOffset,
++      .stride = vertexStride,
++      .instances = instanceCount,
++      .first_instance = firstInstance,
++   };
++   panlib_xfb_make_draw_struct(&pc, panlib_1d(1), PANLIB_BARRIER_CSF_WAIT, args);
++
++   struct panvk_cs_deps after = {0};
++   after.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask = SB_MASK(LS);
++   after.dst[PANVK_SUBQUEUE_VERTEX_TILER].wait_subqueue_mask =
++      BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
++   panvk_per_arch(emit_barrier)(cmdbuf, after);
++
++   struct panvk_draw_info draw = {
++      .indirect.buffer_dev_addr = cmd.gpu,
++      .indirect.draw_count = 1,
++      .indirect.stride = sizeof(VkDrawIndirectCommand),
++      .prim = panvk_get_client_prim(cmdbuf),
++   };
++   panvk_cmd_draw(cmdbuf, draw);
++}
++#endif
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                                 VkDeviceSize offset, uint32_t drawCount,
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -1532,7 +1532,7 @@
+       .transformFeedbackQueries = PAN_ARCH == 15,
+       .transformFeedbackStreamsLinesTriangles = false,
+       .transformFeedbackRasterizationStreamSelect = false,
+-      .transformFeedbackDraw = false,
++      .transformFeedbackDraw = PAN_ARCH == 15,
+ 
+       /* VK_EXT_device_generated_commands */
+       .maxIndirectPipelineCount = 4096,

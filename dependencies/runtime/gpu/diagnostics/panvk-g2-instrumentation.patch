@@ -1,0 +1,726 @@
+Adapted from Manet c6ffbdc5ea4685203e89d648e71cc6c7ecfc44ca, MIT, Copyright 2026 Pix Philosophy (HK) Limited.
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_shader_instrumentation.h
+@@ -0,0 +1,52 @@
++/*
++ * Copyright © 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef PANVK_SHADER_INSTRUMENTATION_H
++#define PANVK_SHADER_INSTRUMENTATION_H
++
++#include <stdint.h>
++
++#include "util/u_dynarray.h"
++#include "vk_object.h"
++
++#include "pan_compiler.h"
++
++struct panvk_device;
++struct panvk_priv_bo;
++
++#define PAN_INSTRUMENTATION_METRICS 7
++#define PAN_INSTRUMENTATION_SLOT_SIZE (PAN_INSTRUMENTATION_METRICS * 8)
++#define PANVK_SHADER_INSTRUMENTATION_SLOTS 2
++
++struct panvk_shader_instrumentation_record {
++   uint32_t result_index;
++   VkShaderStageFlags stages[PANVK_SHADER_INSTRUMENTATION_SLOTS];
++   uint64_t *counters;
++};
++
++struct panvk_shader_instrumentation {
++   struct vk_object_base base;
++   struct util_dynarray chunks;
++   struct util_dynarray records;
++   uint32_t chunk_used;
++   uint32_t next_result_index;
++};
++
++VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_shader_instrumentation, base,
++                               VkShaderInstrumentationARM,
++                               VK_OBJECT_TYPE_SHADER_INSTRUMENTATION_ARM)
++
++uint64_t panvk_shader_instrumentation_record(
++   struct panvk_device *dev, struct panvk_shader_instrumentation *instr,
++   const VkShaderStageFlags stages[PANVK_SHADER_INSTRUMENTATION_SLOTS]);
++
++#ifdef PAN_ARCH
++struct panvk_cmd_buffer;
++
++void panvk_per_arch(cmd_instrument_draw)(struct panvk_cmd_buffer *cmdbuf);
++void panvk_per_arch(cmd_instrument_dispatch)(struct panvk_cmd_buffer *cmdbuf);
++#endif
++
++#endif
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_shader_instrumentation.c
+@@ -0,0 +1,201 @@
++/*
++ * Copyright © 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <stdio.h>
++#include <string.h>
++
++#include "panvk_device.h"
++#include "panvk_entrypoints.h"
++#include "panvk_priv_bo.h"
++#include "panvk_shader_instrumentation.h"
++
++#include "vk_log.h"
++#include "vk_util.h"
++
++#define PANVK_SHADER_INSTRUMENTATION_CHUNK_SIZE 0x8000
++
++static const struct {
++   const char *name;
++   const char *description;
++} panvk_shader_instrumentation_metrics[PAN_INSTRUMENTATION_METRICS] = {
++   {"invocations", "Number of shader entries excluding helper fragments."},
++   {"fma", "Number of FMA instructions"},
++   {"cvt", "Number of CVT instructions."},
++   {"sfu", "Number of SFU instructions."},
++   {"memaccesses", "Number of memory accesses."},
++   {"texturing", "Number of Texturing instructions."},
++   {"varying", "Number of Varying instructions."},
++};
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_EnumeratePhysicalDeviceShaderInstrumentationMetricsARM(
++   VkPhysicalDevice physicalDevice, uint32_t *pDescriptionCount,
++   VkShaderInstrumentationMetricDescriptionARM *pDescriptions)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkShaderInstrumentationMetricDescriptionARM, out,
++                          pDescriptions, pDescriptionCount);
++
++   for (unsigned i = 0; i < PAN_INSTRUMENTATION_METRICS; i++) {
++      vk_outarray_append_typed(VkShaderInstrumentationMetricDescriptionARM,
++                               &out, desc) {
++         snprintf(desc->name, sizeof(desc->name), "%s",
++                  panvk_shader_instrumentation_metrics[i].name);
++         snprintf(desc->description, sizeof(desc->description), "%s",
++                  panvk_shader_instrumentation_metrics[i].description);
++      }
++   }
++
++   return vk_outarray_status(&out);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_CreateShaderInstrumentationARM(
++   VkDevice _device, const VkShaderInstrumentationCreateInfoARM *pCreateInfo,
++   const VkAllocationCallbacks *pAllocator,
++   VkShaderInstrumentationARM *pInstrumentation)
++{
++   VK_FROM_HANDLE(panvk_device, dev, _device);
++   struct panvk_shader_instrumentation *instr =
++      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*instr),
++                       VK_OBJECT_TYPE_SHADER_INSTRUMENTATION_ARM);
++   if (!instr)
++      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   util_dynarray_init(&instr->chunks, NULL);
++   util_dynarray_init(&instr->records, NULL);
++
++   *pInstrumentation = panvk_shader_instrumentation_to_handle(instr);
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_DestroyShaderInstrumentationARM(VkDevice _device,
++                                      VkShaderInstrumentationARM instrumentation,
++                                      const VkAllocationCallbacks *pAllocator)
++{
++   VK_FROM_HANDLE(panvk_device, dev, _device);
++   VK_FROM_HANDLE(panvk_shader_instrumentation, instr, instrumentation);
++
++   if (!instr)
++      return;
++
++   util_dynarray_foreach(&instr->chunks, struct panvk_priv_bo *, bo)
++      panvk_priv_bo_unref(*bo);
++
++   util_dynarray_fini(&instr->chunks);
++   util_dynarray_fini(&instr->records);
++   vk_object_free(&dev->vk, pAllocator, instr);
++}
++
++uint64_t
++panvk_shader_instrumentation_record(
++   struct panvk_device *dev, struct panvk_shader_instrumentation *instr,
++   const VkShaderStageFlags stages[PANVK_SHADER_INSTRUMENTATION_SLOTS])
++{
++   const uint32_t result_index = instr->next_result_index++;
++
++   unsigned slots = 0;
++   for (unsigned s = 0; s < PANVK_SHADER_INSTRUMENTATION_SLOTS; s++) {
++      if (stages[s])
++         slots = s + 1;
++   }
++
++   if (!slots)
++      return PAN_SHADER_OOB_ADDRESS;
++
++   const uint32_t size = slots * PAN_INSTRUMENTATION_SLOT_SIZE;
++   if (!util_dynarray_num_elements(&instr->chunks, struct panvk_priv_bo *) ||
++       instr->chunk_used + size > PANVK_SHADER_INSTRUMENTATION_CHUNK_SIZE) {
++      struct panvk_priv_bo *bo;
++      if (panvk_priv_bo_create(dev, PANVK_SHADER_INSTRUMENTATION_CHUNK_SIZE, 0,
++                               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
++                               &bo) != VK_SUCCESS)
++         return PAN_SHADER_OOB_ADDRESS;
++
++      memset(bo->addr.host, 0, PANVK_SHADER_INSTRUMENTATION_CHUNK_SIZE);
++      panvk_priv_bo_flush(bo, 0, PANVK_SHADER_INSTRUMENTATION_CHUNK_SIZE);
++      util_dynarray_append(&instr->chunks, bo);
++      instr->chunk_used = 0;
++   }
++
++   struct panvk_priv_bo *bo =
++      util_dynarray_top(&instr->chunks, struct panvk_priv_bo *);
++   struct panvk_shader_instrumentation_record rec = {
++      .result_index = result_index,
++      .counters = (uint64_t *)((uint8_t *)bo->addr.host + instr->chunk_used),
++   };
++   memcpy(rec.stages, stages, sizeof(rec.stages));
++   util_dynarray_append(&instr->records, rec);
++
++   const uint64_t addr = bo->addr.dev + instr->chunk_used;
++   instr->chunk_used += size;
++   return addr;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetShaderInstrumentationValuesARM(
++   VkDevice _device, VkShaderInstrumentationARM instrumentation,
++   uint32_t *pMetricBlockCount, void *pMetricValues,
++   VkShaderInstrumentationValuesFlagsARM flags)
++{
++   VK_FROM_HANDLE(panvk_shader_instrumentation, instr, instrumentation);
++
++   uint32_t count = 0;
++   util_dynarray_foreach(&instr->records,
++                         struct panvk_shader_instrumentation_record, rec) {
++      for (unsigned s = 0; s < PANVK_SHADER_INSTRUMENTATION_SLOTS; s++)
++         count += rec->stages[s] != 0;
++   }
++
++   if (!pMetricValues) {
++      *pMetricBlockCount = count;
++      return VK_SUCCESS;
++   }
++
++   util_dynarray_foreach(&instr->chunks, struct panvk_priv_bo *, bo)
++      panvk_priv_bo_invalidate(*bo, 0, PANVK_SHADER_INSTRUMENTATION_CHUNK_SIZE);
++
++   const size_t stride = sizeof(VkShaderInstrumentationMetricDataHeaderARM) +
++                         PAN_INSTRUMENTATION_SLOT_SIZE;
++   uint8_t *out = pMetricValues;
++   uint32_t written = 0;
++
++   util_dynarray_foreach(&instr->records,
++                         struct panvk_shader_instrumentation_record, rec) {
++      for (unsigned s = 0; s < PANVK_SHADER_INSTRUMENTATION_SLOTS; s++) {
++         if (!rec->stages[s])
++            continue;
++
++         if (written == *pMetricBlockCount)
++            return VK_INCOMPLETE;
++
++         const VkShaderInstrumentationMetricDataHeaderARM header = {
++            .resultIndex = rec->result_index,
++            .stages = rec->stages[s],
++         };
++         memcpy(out, &header, sizeof(header));
++         memcpy(out + sizeof(header),
++                rec->counters + s * PAN_INSTRUMENTATION_METRICS,
++                PAN_INSTRUMENTATION_SLOT_SIZE);
++         out += stride;
++         written++;
++      }
++   }
++
++   *pMetricBlockCount = written;
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_ClearShaderInstrumentationMetricsARM(
++   VkDevice _device, VkShaderInstrumentationARM instrumentation)
++{
++   VK_FROM_HANDLE(panvk_shader_instrumentation, instr, instrumentation);
++
++   util_dynarray_foreach(&instr->chunks, struct panvk_priv_bo *, bo) {
++      memset((*bo)->addr.host, 0, PANVK_SHADER_INSTRUMENTATION_CHUNK_SIZE);
++      panvk_priv_bo_flush(*bo, 0, PANVK_SHADER_INSTRUMENTATION_CHUNK_SIZE);
++   }
++}
+--- /dev/null
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_shader_instrumentation.c
+@@ -0,0 +1,84 @@
++/*
++ * Copyright © 2026 Pix Philosophy (HK) Limited
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "panvk_cmd_buffer.h"
++#include "panvk_device.h"
++#include "panvk_entrypoints.h"
++#include "panvk_shader.h"
++#include "panvk_shader_instrumentation.h"
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdBeginShaderInstrumentationARM)(
++   VkCommandBuffer commandBuffer, VkShaderInstrumentationARM instrumentation)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   VK_FROM_HANDLE(panvk_shader_instrumentation, instr, instrumentation);
++
++   cmdbuf->state.shader_instr = instr;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdEndShaderInstrumentationARM)(VkCommandBuffer commandBuffer)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++
++   cmdbuf->state.shader_instr = NULL;
++}
++
++static VkShaderStageFlags
++instrumented_stage(const struct panvk_shader *shader, VkShaderStageFlags stage)
++{
++   return shader && shader->variants[0].instrumented ? stage : 0;
++}
++
++static uint64_t
++record(struct panvk_cmd_buffer *cmdbuf,
++       const VkShaderStageFlags stages[PANVK_SHADER_INSTRUMENTATION_SLOTS])
++{
++   if (!cmdbuf->state.shader_instr)
++      return PAN_SHADER_OOB_ADDRESS;
++
++   return panvk_shader_instrumentation_record(
++      to_panvk_device(cmdbuf->vk.base.device), cmdbuf->state.shader_instr,
++      stages);
++}
++
++void
++panvk_per_arch(cmd_instrument_draw)(struct panvk_cmd_buffer *cmdbuf)
++{
++   const VkShaderStageFlags stages[PANVK_SHADER_INSTRUMENTATION_SLOTS] = {
++      instrumented_stage(cmdbuf->state.gfx.vs.shader,
++                         VK_SHADER_STAGE_VERTEX_BIT),
++      instrumented_stage(cmdbuf->state.gfx.fs.shader,
++                         VK_SHADER_STAGE_FRAGMENT_BIT),
++   };
++   const uint64_t counters = record(cmdbuf, stages);
++
++   if (cmdbuf->state.gfx.sysvals.common.instr_counters == counters)
++      return;
++
++   cmdbuf->state.gfx.sysvals.common.instr_counters = counters;
++   if (stages[0])
++      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++   if (stages[1])
++      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
++}
++
++void
++panvk_per_arch(cmd_instrument_dispatch)(struct panvk_cmd_buffer *cmdbuf)
++{
++   const VkShaderStageFlags stages[PANVK_SHADER_INSTRUMENTATION_SLOTS] = {
++      instrumented_stage(cmdbuf->state.compute.shader,
++                         VK_SHADER_STAGE_COMPUTE_BIT),
++   };
++   const uint64_t counters = record(cmdbuf, stages);
++
++   if (cmdbuf->state.compute.sysvals.common.instr_counters == counters)
++      return;
++
++   cmdbuf->state.compute.sysvals.common.instr_counters = counters;
++   if (stages[0])
++      compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
++}
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -68,4 +68,5 @@
+   'panvk_physical_device.c',
+   'panvk_perf_counters_by_region.c',
++  'panvk_shader_instrumentation.c',
+   'panvk_priv_bo.c',
+   'panvk_utrace.c',
+@@ -135,4 +136,5 @@
+   'csf/panvk_vX_cmd_buffer.c',
+   'csf/panvk_vX_cmd_cond_render.c',
++  'csf/panvk_vX_cmd_shader_instrumentation.c',
+   'csf/panvk_vX_cmd_dispatch.c',
+   'csf/panvk_vX_cmd_draw.c',
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1295,4 +1295,7 @@
+ 
+    /* Binding model information */
++   if (pipeline_flags & VK_PIPELINE_CREATE_2_INSTRUMENT_SHADERS_BIT_ARM)
++      shader_flags |= VK_SHADER_CREATE_INSTRUMENT_SHADER_BIT_ARM;
++
+    if (pipeline_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
+       shader_flags |= VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -596,4 +596,5 @@
+       struct panvk_cmd_graphics_state gfx;
+       struct panvk_cmd_compute_state compute;
++      struct panvk_shader_instrumentation *shader_instr;
+       struct panvk_push_constant_state push_constants;
+       struct panvk_cs_state cs[PANVK_SUBQUEUE_COUNT];
+--- a/src/panfrost/vulkan/panvk_cmd_meta.h
++++ b/src/panfrost/vulkan/panvk_cmd_meta.h
+@@ -30,4 +30,5 @@
+       bool dirty;
+    } push_set0;
++   struct panvk_shader_instrumentation *shader_instr;
+    struct panvk_push_constant_state push_constants;
+    bool cond_render_enabled;
+@@ -44,4 +45,5 @@
+       bool dirty;
+    } push_set0;
++   struct panvk_shader_instrumentation *shader_instr;
+    struct panvk_push_constant_state push_constants;
+    struct panvk_attrib_buf vb0;
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -143,4 +143,8 @@
+    }
+ 
++#if PAN_ARCH >= 10
++   save_ctx->shader_instr = cmdbuf->state.shader_instr;
++   cmdbuf->state.shader_instr = NULL;
++#endif
+    save_ctx->push_constants = cmdbuf->state.push_constants;
+    save_ctx->cs.shader = cmdbuf->state.compute.shader;
+@@ -192,4 +196,7 @@
+    }
+ 
++#if PAN_ARCH >= 10
++   cmdbuf->state.shader_instr = save_ctx->shader_instr;
++#endif
+    cmdbuf->state.push_constants = save_ctx->push_constants;
+    compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+@@ -224,4 +231,8 @@
+    }
+ 
++#if PAN_ARCH >= 10
++   save_ctx->shader_instr = cmdbuf->state.shader_instr;
++   cmdbuf->state.shader_instr = NULL;
++#endif
+    save_ctx->push_constants = cmdbuf->state.push_constants;
+    save_ctx->fs.shader = cmdbuf->state.gfx.fs.shader;
+@@ -287,4 +298,7 @@
+    }
+ 
++#if PAN_ARCH >= 10
++   cmdbuf->state.shader_instr = save_ctx->shader_instr;
++#endif
+    cmdbuf->state.push_constants = save_ctx->push_constants;
+    gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -23,4 +23,5 @@
+ #include "panvk_perf_counters_by_region.h"
+ #include "panvk_cmd_buffer.h"
++#include "panvk_shader_instrumentation.h"
+ #include "panvk_cmd_desc_state.h"
+ #include "panvk_cmd_draw.h"
+@@ -5399,4 +5400,5 @@
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   panvk_per_arch(cmd_instrument_draw)(cmdbuf);
+ 
+    if (instanceCount == 0 || vertexCount == 0)
+@@ -5429,4 +5431,5 @@
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   panvk_per_arch(cmd_instrument_draw)(cmdbuf);
+ 
+    if (instanceCount == 0 || indexCount == 0)
+@@ -5455,4 +5458,5 @@
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   panvk_per_arch(cmd_instrument_draw)(cmdbuf);
+    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+ 
+@@ -5476,4 +5480,5 @@
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   panvk_per_arch(cmd_instrument_draw)(cmdbuf);
+    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+ 
+@@ -5502,4 +5507,5 @@
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   panvk_per_arch(cmd_instrument_draw)(cmdbuf);
+    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+    VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
+@@ -5530,4 +5536,5 @@
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   panvk_per_arch(cmd_instrument_draw)(cmdbuf);
+    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+    VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -18,4 +18,5 @@
+ #include "panvk_cmd_alloc.h"
+ #include "panvk_cmd_buffer.h"
++#include "panvk_shader_instrumentation.h"
+ #include "panvk_cmd_desc_state.h"
+ #include "panvk_cmd_meta.h"
+@@ -539,4 +540,5 @@
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   panvk_per_arch(cmd_instrument_dispatch)(cmdbuf);
+    const struct panvk_shader_variant *shader =
+       panvk_shader_only_variant(cmdbuf->state.compute.shader);
+@@ -586,4 +588,5 @@
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   panvk_per_arch(cmd_instrument_dispatch)(cmdbuf);
+    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+    uint64_t buffer_gpu = panvk_buffer_gpu_ptr(buffer, offset);
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -111,4 +111,5 @@
+    /* Address of sysval/push constant buffer used for indirect loads */
+    aligned_u64 push_uniforms;
++   aligned_u64 instr_counters;
+ 
+    /* Address of the printf buffer */
+@@ -462,4 +463,5 @@
+ struct panvk_shader_variant {
+    struct pan_shader_info info;
++   bool instrumented;
+ 
+    union {
+--- a/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_push_constant.c
+@@ -30,4 +30,5 @@
+ 
+    struct panvk_common_sysvals_inner common_inner = {
++      .instr_counters = ((const struct panvk_common_sysvals *)sysvals)->common.instr_counters,
+       .printf_buffer_address = dev->printf.bo->addr.dev,
+ #if PAN_ARCH < 9
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2106,5 +2106,64 @@
+    struct pan_compile_inputs input = *compile_input;
+ 
++   shader->instrumented =
++      (shader_flags & VK_SHADER_CREATE_INSTRUMENT_SHADER_BIT_ARM) &&
++      (nir->info.stage == MESA_SHADER_VERTEX ||
++       nir->info.stage == MESA_SHADER_FRAGMENT ||
++       nir->info.stage == MESA_SHADER_COMPUTE);
++   if (shader->instrumented)
++      nir->info.writes_memory = true;
+    pan_postprocess_nir(nir, &input, &shader->info);
++   if (shader->instrumented) {
++      /* IDVS clones a block for position, attributes and varyings. Each copy
++       * needs its own counts, but position alone counts logical invocations. */
++      bool split = nir->info.stage == MESA_SHADER_VERTEX && shader->info.vs.idvs;
++      unsigned stride = 32 * (split ? 3 : 1);
++      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++      unsigned count = 0;
++      nir_foreach_block(block, impl)
++         count++;
++      nir_block **blocks = ralloc_array(nir, nir_block *, count);
++      unsigned index = 0;
++      nir_foreach_block(block, impl)
++         blocks[index++] = block;
++      unsigned base = ALIGN_POT(nir->constant_data_size, 32);
++      unsigned size = base + count * stride;
++      nir->constant_data = rerzalloc_size(nir, nir->constant_data,
++                                        nir->constant_data_size, size);
++      nir->constant_data_size = size;
++      for (unsigned i = 0; i < count; i++) {
++         nir_builder b = nir_builder_at(nir_after_phis(blocks[i]));
++         nir_def *addr = load_sysval(&b, common, 64, instr_counters);
++         nir_push_if(&b, nir_ine_imm(&b, addr, PAN_SHADER_OOB_ADDRESS));
++         if (nir->info.stage == MESA_SHADER_FRAGMENT)
++            addr = nir_iadd_imm(&b, addr, 7 * sizeof(uint64_t));
++         nir_def *output = split ? nir_load_shader_output_pan(&b) : NULL;
++         if (!i && split)
++            nir_push_if(&b, nir_i2b(&b, nir_iand_imm(&b, output, 1)));
++         if (!i)
++            nir_global_atomic(&b, 64, addr, nir_imm_int64(&b, 1),
++                              .atomic_op = nir_atomic_op_iadd);
++         if (!i && split)
++            nir_pop_if(&b, NULL);
++         unsigned entry = base + i * stride;
++         nir_def *table = nir_iadd_imm(&b, nir_load_constant_base_ptr(&b, 1, 64), entry);
++         if (split) {
++            /* The specialized output is a one-hot mask (1, 2 or 4). */
++            nir_def *phase = nir_bit_count(&b, nir_iadd_imm(&b, output, -1));
++            table = nir_iadd(&b, table, nir_u2u64(&b, nir_ishl_imm(&b, phase, 5)));
++         }
++         for (unsigned j = 0; j < 6; j++) {
++            nir_def *v = nir_load_global_constant(&b, 1, 32,
++               nir_iadd_imm(&b, table, j * 4), .align_mul = 4,
++               .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
++            nir_global_atomic(&b, 64, nir_iadd_imm(&b, addr, (j + 1) * 8),
++                              nir_u2u64(&b, v), .atomic_op = nir_atomic_op_iadd, .access = split ? ACCESS_INSTRUMENT_PAN : 0);
++         }
++         nir_pop_if(&b, NULL);
++         nir_instrument_block_pan(&b, .base = entry);
++      }
++      ralloc_free(blocks);
++      nir_progress(true, impl, nir_metadata_none);
++   }
+ 
+    if (noperspective_varyings && nir->info.stage == MESA_SHADER_VERTEX) {
+@@ -3642,4 +3701,5 @@
+ 
+    shader->info = info;
++   shader->instrumented = blob_read_uint32(blob);
+    blob_copy_bytes(blob, &shader->fau, sizeof(shader->fau));
+    /* A lowered geometry shader is a COMPUTE variant; what the draw path needs to run it lives
+@@ -3810,4 +3870,5 @@
+ {
+    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
++   blob_write_uint32(blob, shader->instrumented);
+    blob_write_bytes(blob, &shader->fau, sizeof(shader->fau));
+    blob_write_bytes(blob, &shader->gs, sizeof(shader->gs));
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -225,2 +225,3 @@
+       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
++      .ARM_shader_instrumentation = PAN_ARCH == 15,
+       .ARM_performance_counters_by_region = PAN_ARCH >= 15,
+@@ -733,2 +734,3 @@
+       /* VK_ARM_performance_counters_by_region */
++      .shaderInstrumentation = PAN_ARCH == 15,
+       .performanceCountersByRegion = PAN_ARCH >= 15,
+@@ -1317,2 +1319,4 @@
+       /* VK_ARM_performance_counters_by_region */
++      .numMetrics = 7,
++      .perBasicBlockGranularity = false,
+       .maxPerRegionPerformanceCounters = PANVK_PERF_COUNTERS_BY_REGION_MAX,
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -1960,4 +1960,5 @@
+      [CAN_ELIMINATE, CAN_REORDER])
+ # src[] = { coverage, alpha }
++intrinsic("instrument_block_pan", [], indices=[BASE])
+ intrinsic("atest_pan", [1, 1], dest_comp=1, bit_sizes=[32])
+ # src[] = { coverage, depth, stencil }
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -2024,4 +2024,10 @@
+ 
+             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_instrument_block_pan) {
++               static_assert(VA_SHADER_OUTPUT_COUNT == 3 &&
++                             VA_SHADER_OUTPUT_POSITION_BIT == 1,
++                             "IDVS instrumentation table layout");
++               nir_intrinsic_set_base(intr, nir_intrinsic_base(intr) + out * 32);
++            }
+             if (intr->intrinsic != nir_intrinsic_load_shader_output_pan)
+                continue;
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -988,4 +988,5 @@
+    /* Index of the block in source order */
+    unsigned index;
++   unsigned instrumentation_entry_plus_one;
+ 
+    /* Control flow graph */
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -2158,4 +2158,8 @@
+       break;
+ 
++   case nir_intrinsic_instrument_block_pan:
++      b->shader->current_block->instrumentation_entry_plus_one =
++         nir_intrinsic_base(instr) + 1;
++      break;
+    case nir_intrinsic_load_constant_base_ptr: {
+       assert(b->shader->arch >= 9);
+--- a/src/panfrost/compiler/bifrost/valhall/va_compiler.h
++++ b/src/panfrost/compiler/bifrost/valhall/va_compiler.h
+@@ -87,4 +87,5 @@
+ };
+ 
++void va_instrument_block(bi_block *block, unsigned arch, uint32_t *out);
+ void va_count_instr_stats(bi_instr *I, struct va_stats *stats, unsigned arch);
+ 
+--- a/src/panfrost/compiler/bifrost/valhall/va_perf.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_perf.c
+@@ -50,4 +50,23 @@
+    default:
+       return valhall_opcodes[I->op].unit;
++   }
++}
++
++void
++va_instrument_block(bi_block *block, unsigned arch, uint32_t *out)
++{
++   bi_foreach_instr_in_block(block, I) {
++      if (I->is_blend_prologue)
++         continue;
++      switch (va_arch_adjusted_unit(I, arch)) {
++      case VA_UNIT_FMA: out[0]++; break;
++      case VA_UNIT_CVT: out[1]++; break;
++      case VA_UNIT_SFU: out[2]++; break;
++      case VA_UNIT_LS: out[3]++; break;
++      case VA_UNIT_T: out[4]++; break;
++      case VA_UNIT_V: out[5]++; break;
++      case VA_UNIT_VT: out[4]++; out[5]++; break;
++      default: break;
++      }
+    }
+ }
+--- a/src/panfrost/compiler/bifrost/valhall/va_pack.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_pack.c
+@@ -1425,4 +1425,14 @@
+          util_dynarray_grow(emission, uint8_t, ctx->nir->constant_data_size),
+          ctx->nir->constant_data, ctx->nir->constant_data_size);
++      bi_foreach_block(ctx, block) {
++         if (!block->instrumentation_entry_plus_one)
++            continue;
++         unsigned entry = block->instrumentation_entry_plus_one - 1;
++         assert(entry + 24 <= ctx->nir->constant_data_size);
++         uint32_t values[6] = {0};
++         va_instrument_block(block, ctx->arch, values);
++         memcpy((uint8_t *)emission->data + orig_size + pool_offset + entry,
++                values, sizeof(values));
++      }
+       ctx->constant_pool_size_B = ctx->nir->constant_data_size;
+       ctx->constant_pool_offset_B = pool_offset;
+--- a/src/compiler/shader_enums.h
++++ b/src/compiler/shader_enums.h
+@@ -1289,7 +1289,10 @@
+     * This hints the hardware to not cache the data, it could be useful for
+     * one-time accesses or if the data is larger than what the memory can store.
+     */
+-   ACCESS_ESTREAM_PAN = (1 << 22),
++   ACCESS_ESTREAM_PAN = (1 << 22),
++
++   /* IDVS instrumentation counts each specialized copy independently. */
++   ACCESS_INSTRUMENT_PAN = (1 << 23),
+ };
+ 
+ enum gl_tess_spacing
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1998,6 +1998,9 @@
+    case nir_intrinsic_image_deref_store:
+       return true;
+    case nir_intrinsic_global_atomic:
++      /* Phase counters index a different row in each IDVS copy. */
++      return !(nir_intrinsic_access(intr) & ACCESS_INSTRUMENT_PAN) &&
++             nir_def_is_unused(&intr->def);
+    case nir_intrinsic_global_atomic_swap:
+    case nir_intrinsic_ssbo_atomic:
+    case nir_intrinsic_ssbo_atomic_swap:

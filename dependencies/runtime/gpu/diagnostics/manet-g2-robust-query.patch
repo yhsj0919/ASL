@@ -1,0 +1,57 @@
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -754,7 +754,7 @@
+ 
+       /* VK_KHR_robustness2 */
+       .robustBufferAccess2 = PAN_ARCH >= 11,
+-      .robustImageAccess2 = false,
++      .robustImageAccess2 = PAN_ARCH == 15,
+       .nullDescriptor = PAN_ARCH >= 10,
+ 
+       .tensorNonPacked = has_tensors(),
+@@ -1529,7 +1529,7 @@
+       .maxTransformFeedbackStreamDataSize = 2048,
+       .maxTransformFeedbackBufferDataSize = 512,
+       .maxTransformFeedbackBufferDataStride = 2048,
+-      .transformFeedbackQueries = false,
++      .transformFeedbackQueries = PAN_ARCH == 15,
+       .transformFeedbackStreamsLinesTriangles = false,
+       .transformFeedbackRasterizationStreamSelect = false,
+       .transformFeedbackDraw = false,
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1614,6 +1614,22 @@
+ }
+ #endif
+ 
++/* robustImageAccess2 for storage images: out-of-bounds loads return zero (with 1 in the
++ * components the format lacks), stores and atomics are dropped. */
++static bool
++is_robust_image_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_image_deref_store:
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ static bool
+ is_robust_ssbo_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
+ {
+@@ -1904,8 +1920,10 @@
+       NIR_PASS(_, nir, pan_nir_lower_image_ms);
+ 
+    if (PAN_ARCH >= 15 && rs->images ==
+-       VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT)
++       VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT) {
++      NIR_PASS(_, nir, nir_lower_robust_access, is_robust_image_intr, NULL);
+       NIR_PASS(_, nir, pan_nir_lower_robust_image_access2);
++   }
+ 
+    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
+                                          set_layouts, state, desc_info);

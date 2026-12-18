@@ -1,0 +1,135 @@
+--- a/src/panfrost/libpan/xfb.cl
++++ b/src/panfrost/libpan/xfb.cl
+@@ -3,6 +3,7 @@
+ #include "poly/prim.h"
+ #include "genxml/gen_macros.h"
+ #include "xfb.h"
++#include "gs.h"
+ 
+ static uint32_t
+ xfb_index(global const struct panlib_xfb_params *p, uint32_t element)
+@@ -68,9 +69,14 @@
+ panlib_xfb_setup(global struct panlib_xfb_params *p,
+                  global const uint32_t *commands,
+                  global const uint32_t *draw_count_buffer,
+-                 uint32_t draw_id, uint32_t max_draw_count)
++                 uint32_t draw_id, uint32_t max_draw_count,
++                 global const struct panvk_gs_raster_params *gs)
+ {
+-   if (commands) {
++   if (gs) {
++      p->index_buffer = gs->index_buffer;
++      p->index_range = gs->index_count;
++      p->vertex_count = gs->index_count;
++   } else if (commands) {
+       uint32_t draws = draw_count_buffer
+                          ? min(*draw_count_buffer, max_draw_count)
+                          : max_draw_count;
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4492,6 +4492,8 @@
+    panvk_cond_render(cmdbuf, b) {
+       for (uint32_t i = 0; i < draws; ++i) {
+          struct panlib_xfb_setup_args args = {
++            .gs = shader == gfx->gs.shader && !draw->index.buffer_dev_addr
++                     ? gfx->gs.params + PANVK_GS_RASTER_PARAMS_OFFSET : 0,
+             .p = params.gpu,
+             .commands = draw->indirect.buffer_dev_addr
+                            ? draw->indirect.buffer_dev_addr +
+@@ -5321,6 +5323,27 @@
+ }
+ 
+ static VkResult
++capture_gs_output(struct panvk_cmd_buffer *cmdbuf)
++{
++   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
++   /* For indirect draws the GPU fills in the index address and count in
++    * the raster parameter block. Resolve both in panlib_xfb_setup. */
++   struct panvk_draw_info capture_draw = {
++      .index = {
++         .buffer_dev_addr = gfx->gs.output_index_buffer,
++         .buffer_size = (uint64_t)gfx->gs.output_index_count * sizeof(uint32_t),
++         .index_size = sizeof(uint32_t),
++         .restart_enable = true,
++      },
++      .vertex.count = gfx->gs.output_index_count,
++      .instance.count = 1,
++      .prim = gfx->gs.shader->gs.mode,
++   };
++   return launch_xfb_shader(cmdbuf, &capture_draw, gfx->gs.shader,
++                            &gfx->gs.desc);
++}
++
++static VkResult
+ prepare_gs_raster_draw(struct panvk_cmd_buffer *cmdbuf,
+                        struct panvk_draw_info *draw)
+ {
+@@ -5475,12 +5498,6 @@
+       panvk_shader_only_variant(get_fs(cmdbuf));
+    VkResult result;
+ 
+-   if (gfx->xfb.enabled && panvk_shader_xfb_variant(gfx->gs.shader) &&
+-       panvk_priv_mem_check_alloc(
+-          panvk_shader_xfb_variant(gfx->gs.shader)->code_mem))
+-      mesa_logw_once("panvk: transform feedback of indirect geometry shader "
+-                     "draws is not implemented");
+-
+    panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, draw, fs);
+ 
+    result = prepare_poly_heap(cmdbuf);
+@@ -5519,6 +5536,10 @@
+    if (result != VK_SUCCESS)
+       return;
+ 
++   result = capture_gs_output(cmdbuf);
++   if (result != VK_SUCCESS)
++      return;
++
+    struct panvk_draw_info raster_draw;
+    result = prepare_gs_raster_draw(cmdbuf, &raster_draw);
+    if (result != VK_SUCCESS)
+@@ -5550,12 +5571,6 @@
+        (!patch_size || draw->vertex.count < patch_size ||
+         !draw->instance.count))
+       return;
+-
+-   if (gfx->xfb.enabled && panvk_shader_xfb_variant(gfx->gs.shader) &&
+-       panvk_priv_mem_check_alloc(
+-          panvk_shader_xfb_variant(gfx->gs.shader)->code_mem))
+-      mesa_logw_once("panvk: transform feedback of tessellated geometry "
+-                     "shader draws is not implemented");
+ 
+    result = prepare_poly_heap(cmdbuf);
+    if (result != VK_SUCCESS)
+@@ -5605,6 +5620,10 @@
+    if (result != VK_SUCCESS)
+       return;
+ 
++   result = capture_gs_output(cmdbuf);
++   if (result != VK_SUCCESS)
++      return;
++
+    struct panvk_draw_info raster_draw;
+    result = prepare_gs_raster_draw(cmdbuf, &raster_draw);
+    if (result != VK_SUCCESS)
+@@ -5653,19 +5672,7 @@
+    if (result != VK_SUCCESS)
+       return;
+ 
+-   struct panvk_draw_info capture_draw = {
+-      .index = {
+-         .buffer_dev_addr = gfx->gs.output_index_buffer,
+-         .buffer_size = (uint64_t)gfx->gs.output_index_count * sizeof(uint32_t),
+-         .index_size = sizeof(uint32_t),
+-         .restart_enable = true,
+-      },
+-      .vertex.count = gfx->gs.output_index_count,
+-      .instance.count = 1,
+-      .prim = gfx->gs.shader->gs.mode,
+-   };
+-   result = launch_xfb_shader(cmdbuf, &capture_draw, gfx->gs.shader,
+-                              &gfx->gs.desc);
++   result = capture_gs_output(cmdbuf);
+    if (result != VK_SUCCESS)
+       return;
+ 

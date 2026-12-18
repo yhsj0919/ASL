@@ -1,0 +1,245 @@
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2026,6 +2026,36 @@
+                   struct panvk_shader_desc_info *desc_info,
+                   struct panvk_shader_variant *shader);
+ 
++static nir_def *
++panvk_viewport_position(nir_builder *b, nir_def *clip, nir_def *idx)
++{
++   nir_def *rects = load_sysval(b, graphics, 64, fs.viewport_rects);
++   nir_push_if(b, nir_ine_imm(b, rects, 0));
++   nir_def *moved;
++   {
++      nir_def *xf0 = nir_iadd_imm(b, rects, -(int64_t)(PANVK_GS_MAX_VIEWPORTS * 24));
++      nir_def *i = nir_umin(b, idx, nir_imm_int(b, PANVK_GS_MAX_VIEWPORTS - 1));
++      nir_def *xfi = nir_iadd(b, xf0, nir_u2u64(b, nir_imul_imm(b, i, 24)));
++      nir_def *w = nir_channel(b, clip, 3);
++      nir_def *c[4];
++      for (unsigned k = 0; k < 3; k++) {
++         nir_def *s0 = nir_load_global(b, 1, 32, nir_iadd_imm(b, xf0, k * 4), .align_mul = 4);
++         nir_def *o0 =
++            nir_load_global(b, 1, 32, nir_iadd_imm(b, xf0, 12 + k * 4), .align_mul = 4);
++         nir_def *si = nir_load_global(b, 1, 32, nir_iadd_imm(b, xfi, k * 4), .align_mul = 4);
++         nir_def *oi =
++            nir_load_global(b, 1, 32, nir_iadd_imm(b, xfi, 12 + k * 4), .align_mul = 4);
++         nir_def *v = nir_channel(b, clip, k);
++         nir_def *m = nir_fdiv(b, nir_ffma(b, si, v, nir_fmul(b, nir_fsub(b, oi, o0), w)), s0);
++         c[k] = nir_bcsel(b, nir_feq_imm(b, s0, 0.0), v, m);
++      }
++      c[3] = w;
++      moved = nir_vec(b, c, 4);
++   }
++   nir_pop_if(b, NULL);
++   return nir_if_phi(b, moved, clip);
++}
++
+ #if PAN_ARCH >= 9
+ /*
+  * Geometry shader emulation on v9. Valhall's tiler takes vertices from a MALLOC_VERTEX job's
+@@ -2253,31 +2283,7 @@
+       vpi->data.interpolation = INTERP_MODE_FLAT;
+       nir_store_var(&b, vpi, idx, 0x1);
+ 
+-      nir_def *rects = load_sysval(&b, graphics, 64, fs.viewport_rects);
+-      nir_push_if(&b, nir_ine_imm(&b, rects, 0));
+-      nir_def *moved;
+-      {
+-         nir_def *xf0 = nir_iadd_imm(&b, rects, -(int64_t)(PANVK_GS_MAX_VIEWPORTS * 24));
+-         nir_def *i = nir_umin(&b, idx, nir_imm_int(&b, PANVK_GS_MAX_VIEWPORTS - 1));
+-         nir_def *xfi = nir_iadd(&b, xf0, nir_u2u64(&b, nir_imul_imm(&b, i, 24)));
+-         nir_def *w = nir_channel(&b, clip, 3);
+-         nir_def *c[4];
+-         for (unsigned k = 0; k < 3; k++) {
+-            nir_def *s0 = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xf0, k * 4), .align_mul = 4);
+-            nir_def *o0 =
+-               nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xf0, 12 + k * 4), .align_mul = 4);
+-            nir_def *si = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xfi, k * 4), .align_mul = 4);
+-            nir_def *oi =
+-               nir_load_global(&b, 1, 32, nir_iadd_imm(&b, xfi, 12 + k * 4), .align_mul = 4);
+-            nir_def *v = nir_channel(&b, clip, k);
+-            nir_def *m = nir_fdiv(&b, nir_ffma(&b, si, v, nir_fmul(&b, nir_fsub(&b, oi, o0), w)), s0);
+-            c[k] = nir_bcsel(&b, nir_feq_imm(&b, s0, 0.0), v, m);
+-         }
+-         c[3] = w;
+-         moved = nir_vec(&b, c, 4);
+-      }
+-      nir_pop_if(&b, NULL);
+-      clip = nir_if_phi(&b, moved, clip);
++      clip = panvk_viewport_position(&b, clip, idx);
+    }
+    nir_store_var(&b, pos, clip, 0xf);
+ 
+@@ -3136,6 +3142,29 @@
+    return progress;
+ }
+ 
++static bool
++panvk_indexed_viewport_vs(nir_shader *nir)
++{
++   nir_variable *idx_out = nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_VIEWPORT);
++   nir_variable *pos = nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_POS);
++   if (!idx_out || !pos)
++      return false;
++   idx_out->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
++   idx_out->data.interpolation = INTERP_MODE_FLAT;
++   nir->info.outputs_written &= ~VARYING_BIT_VIEWPORT;
++   nir->info.outputs_written |= BITFIELD64_BIT(PANVK_GS_VIEWPORT_INDEX_SLOT);
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_at(nir_after_impl(impl));
++   nir_def *clip = nir_load_var(&b, pos);
++   nir_def *idx = nir_load_var(&b, idx_out);
++   nir_store_var(&b, pos, panvk_viewport_position(&b, clip, idx), 0xf);
++   /* Hardware VS cannot load outputs. Keep the final position and index in temporaries. */
++   nir_progress(true, impl, nir_metadata_none);
++   nir_lower_io_vars_to_temporaries(nir, impl, nir_var_shader_out);
++   nir_lower_var_copies(nir);
++   return true;
++}
++
+ /*
+  * Several viewports, from a geometry shader writing gl_ViewportIndex. The tiler has one scissor,
+  * set to the union of all of them (panvk_emit_viewport), and the emulation already moved every
+@@ -3147,8 +3176,11 @@
+ static bool
+ panvk_nir_lower_viewport_scissor_fs(nir_shader *nir)
+ {
+-   nir_variable *in =
+-      nir_variable_create(nir, nir_var_shader_in, glsl_uint_type(), "panvk_viewport_index");
++   nir_variable *in = nir_find_variable_with_location(nir, nir_var_shader_in, VARYING_SLOT_VIEWPORT);
++   if (!in)
++      in = nir_variable_create(nir, nir_var_shader_in, glsl_uint_type(), "panvk_viewport_index");
++   nir->info.inputs_read &= ~VARYING_BIT_VIEWPORT;
++   nir->info.inputs_read |= BITFIELD64_BIT(PANVK_GS_VIEWPORT_INDEX_SLOT);
+    in->data.location = PANVK_GS_VIEWPORT_INDEX_SLOT;
+    in->data.interpolation = INTERP_MODE_FLAT;
+ 
+@@ -3156,6 +3188,7 @@
+    nir_builder b = nir_builder_at(nir_before_impl(impl));
+ 
+    nir_def *rects = load_sysval(&b, graphics, 64, fs.viewport_rects);
++   nir_push_if(&b, nir_ine_imm(&b, rects, 0));
+    nir_def *idx = nir_umin(&b, nir_load_var(&b, in), nir_imm_int(&b, PANVK_GS_MAX_VIEWPORTS - 1));
+    nir_def *addr = nir_iadd(&b, rects, nir_u2u64(&b, nir_imul_imm(&b, idx, 16)));
+    nir_def *r[4];
+@@ -3166,7 +3199,8 @@
+    nir_def *x = nir_channel(&b, fc, 0), *y = nir_channel(&b, fc, 1);
+    nir_def *out = nir_ior(&b, nir_ior(&b, nir_flt(&b, x, r[0]), nir_flt(&b, y, r[1])),
+                           nir_ior(&b, nir_fge(&b, x, r[2]), nir_fge(&b, y, r[3])));
+-   nir_discard_if(&b, nir_iand(&b, out, nir_ine_imm(&b, rects, 0)));
++   nir_discard_if(&b, out);
++   nir_pop_if(&b, NULL);
+ 
+    nir_progress(true, impl, nir_metadata_none);
+    return true;
+@@ -3354,6 +3388,8 @@
+          const bool clone_nir = (v != last_variant);
+          nir_shader *nir =
+             clone_nir ? nir_shader_clone(NULL, info->nir) : info->nir;
++         if (PAN_ARCH == 15 && !feeds_emulation && v == PANVK_VS_VARIANT_HW)
++            variant->gs.writes_viewport = panvk_indexed_viewport_vs(nir);
+ 
+          panvk_lower_nir(dev, nir, info->set_layout_count,
+                          info->set_layouts, info->robustness,
+@@ -3482,6 +3518,10 @@
+       /* Clip and cull distances, see panvk_nir_lower_clip_cull_fs. Unknown counts (a fragment
+        * shader compiled on its own) test all 8 as clip distances, when the application may
+        * use them at all. */
++      if (PAN_ARCH == 15 && prev_clip_count < 0 &&
++          (dev->vk.enabled_features.multiViewport ||
++           nir_find_variable_with_location(nir, nir_var_shader_in, VARYING_SLOT_VIEWPORT)))
++         prev_gs_viewport = true;
+       if (prev_clip_count < 0) {
+          const bool may_clip = dev->vk.enabled_features.shaderClipDistance ||
+                                dev->vk.enabled_features.shaderCullDistance;
+@@ -3985,6 +4025,7 @@
+             if (variant->info.stage == MESA_SHADER_VERTEX) {
+                vs_varying_layout = &variant->info.varyings.formats;
+                pan_varying_layout_require_layout(vs_varying_layout);
++               prev_gs_viewport |= variant->gs.writes_viewport;
+                prev_clip_count = variant->gs.vs_clip_count;
+                prev_cull_count = variant->gs.vs_cull_count;
+                break;
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -217,6 +217,7 @@
+       .EXT_sampler_filter_minmax = PAN_ARCH >= 10,
+       .EXT_scalar_block_layout = true,
+       .EXT_separate_stencil_usage = true,
++      .EXT_shader_viewport_index_layer = PAN_ARCH == 15,
+       .EXT_shader_atomic_float = true,
+       .EXT_shader_demote_to_helper_invocation = true,
+       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
+@@ -471,7 +472,7 @@
+       .vulkanMemoryModel = true,
+       .vulkanMemoryModelDeviceScope = true,
+       .vulkanMemoryModelAvailabilityVisibilityChains = true,
+-      .shaderOutputViewportIndex = false,
++      .shaderOutputViewportIndex = PAN_ARCH == 15,
+       .shaderOutputLayer = PAN_ARCH >= 10,
+       .subgroupBroadcastDynamicId = true,
+ 
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -429,8 +429,15 @@
+ panvk_multi_viewport(const struct panvk_cmd_graphics_state *state,
+                      const struct vk_viewport_state *vp)
+ {
+-   return vp->viewport_count > 1 && state->gs.app_shader &&
+-          panvk_shader_only_variant(state->gs.app_shader)->gs.writes_viewport;
++   if (vp->viewport_count <= 1)
++      return false;
++   if (state->gs.app_shader)
++      return panvk_shader_only_variant(state->gs.app_shader)->gs.writes_viewport;
++#if PAN_ARCH >= 10
++   if (state->tess.tes)
++      return panvk_shader_only_variant(state->tess.tes)->gs.writes_viewport;
++#endif
++   return state->vs.shader && panvk_shader_hw_variant(state->vs.shader)->gs.writes_viewport;
+ }
+ 
+ /* The box of viewport 0, clipped by its scissor when `scissored`, or the union of every
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -870,11 +870,20 @@
+    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
+ #else
+    const struct panvk_shader *gs = cmdbuf->state.gfx.gs.app_shader;
++#if PAN_ARCH >= 10
++   if (!gs)
++      gs = cmdbuf->state.gfx.tess.tes;
++#endif
+ #endif
+    uint64_t rects = 0;
+ 
+    cmdbuf->state.gfx.gs.viewports = 0;
+-   if (gs && panvk_shader_only_variant(gs)->gs.writes_viewport) {
++   bool indexed = gs && panvk_shader_only_variant(gs)->gs.writes_viewport;
++#if PAN_ARCH >= 9
++   if (!gs && cmdbuf->state.gfx.vs.shader)
++      indexed = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader)->gs.writes_viewport;
++#endif
++   if (indexed) {
+       const struct vk_rasterization_state *rs = &cmdbuf->vk.dynamic_graphics_state.rs;
+       const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
+       struct pan_ptr mem =
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -1518,7 +1518,7 @@
+    const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
+    /* A geometry shader writing gl_ViewportIndex widens both boxes to every viewport
+     * (panvk_multi_viewport). */
+-   const bool multi_dirty = gfx_state_dirty(cmdbuf, GS) ||
++   const bool multi_dirty = gfx_state_dirty(cmdbuf, VS) || gfx_state_dirty(cmdbuf, GS) ||
+                             dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) ||
+                             dyn_gfx_state_dirty(cmdbuf, VP_SCISSOR_COUNT);
+ 
+@@ -1589,7 +1589,7 @@
+    const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
+    /* A geometry shader writing gl_ViewportIndex widens the box to every viewport
+     * (panvk_multi_viewport). */
+-   const bool multi_dirty = gfx_state_dirty(cmdbuf, GS) ||
++   const bool multi_dirty = gfx_state_dirty(cmdbuf, VS) || gfx_state_dirty(cmdbuf, GS) ||
+                             dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORT_COUNT) ||
+                             dyn_gfx_state_dirty(cmdbuf, VP_SCISSOR_COUNT);
+ 

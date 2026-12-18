@@ -1,0 +1,101 @@
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1162,12 +1162,80 @@
+                               nir_metadata_control_flow, NULL);
+ }
+ 
++/* FP8 is stored as bytes in NIR. Handle subnormals in units of the
++ * smallest FP8 step, which is exactly representable in FP32. */
++static nir_def *
++pan_expand_fp8(nir_builder *b, nir_def *x, bool e4)
++{
++   unsigned m = e4 ? 3 : 2;
++   unsigned shift = 23 - m;
++   nir_def *u = nir_u2u32(b, x);
++   nir_def *mag = nir_iand_imm(b, u, 127);
++   nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, u, 128), 24);
++   nir_def *normal = nir_iadd_imm(b, nir_ishl_imm(b, mag, shift),
++                                  (e4 ? 120 : 112) << 23);
++   nir_def *tiny = nir_fmul_imm(b, nir_u2f32(b, mag), e4 ? 0x1p-9f : 0x1p-16f);
++   nir_def *v = nir_bcsel(b, nir_ult_imm(b, mag, 1u << m), tiny, normal);
++   if (!e4)
++      v = nir_bcsel(b, nir_ieq_imm(b, mag, 124), nir_imm_int(b, 0x7f800000), v);
++   v = nir_bcsel(b, nir_uge_imm(b, mag, e4 ? 127 : 125), nir_imm_int(b, 0x7fc00000), v);
++   return nir_ior(b, sign, v);
++}
++
++static nir_def *
++pan_pack_fp8(nir_builder *b, nir_def *x, bool e4, bool sat, bool finite_only)
++{
++   unsigned shift = e4 ? 20 : 21;
++   unsigned bias = (e4 ? 120 : 112) << 23;
++   nir_def *mag = nir_iand_imm(b, x, 0x7fffffff);
++   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, x, 24), 128);
++   nir_def *odd = nir_iand_imm(b, nir_ushr_imm(b, mag, shift), 1);
++   nir_def *rounded = nir_iadd_imm(b, nir_iadd(b, mag, odd), (1u << (shift - 1)) - 1);
++   nir_def *normal = nir_ushr_imm(b, nir_iadd_imm(b, rounded, -(int)bias), shift);
++   nir_def *scaled = nir_fmul_imm(b, mag, e4 ? 512.0f : 65536.0f);
++   nir_def *tiny = nir_f2u32(b, nir_fround_even(b, scaled));
++   nir_def *v = nir_bcsel(b, nir_ult_imm(b, mag, bias + (1u << 23)), tiny, normal);
++   v = nir_umin_imm(b, v, (e4 ? 127 : 124) - sat);
++   nir_def *nan = nir_uge_imm(b, mag, finite_only ? 0x7f800000 : 0x7f800001);
++   v = nir_bcsel(b, nan, nir_imm_int(b, 127), v);
++   return nir_u2u8(b, nir_ior(b, sign, v));
++}
++
++static bool
++pan_lower_fp8(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *res;
++   switch (alu->op) {
++   case nir_op_e4m3fn2f:
++   case nir_op_e5m22f:
++      res = pan_expand_fp8(b, nir_ssa_for_alu_src(b, alu, 0), alu->op == nir_op_e4m3fn2f);
++      break;
++   case nir_op_f2e4m3fn:
++   case nir_op_f2e4m3fn_sat:
++   case nir_op_f2e4m3fn_satfn:
++   case nir_op_f2e5m2:
++   case nir_op_f2e5m2_sat:
++      res = pan_pack_fp8(b, nir_ssa_for_alu_src(b, alu, 0),
++                         alu->op != nir_op_f2e5m2 && alu->op != nir_op_f2e5m2_sat,
++                         alu->op != nir_op_f2e4m3fn && alu->op != nir_op_f2e5m2,
++                         alu->op == nir_op_f2e4m3fn_satfn);
++      break;
++   default:
++      return false;
++   }
++   nir_def_replace(&alu->def, res);
++   return true;
++}
++
+ void
+ bifrost_preprocess_nir(nir_shader *nir, unsigned arch)
+ {
+    MESA_TRACE_FUNC();
+    if (arch == 15)
+       NIR_PASS(_, nir, pan_nir_lower_bf16);
++   if (arch == 15)
++      nir_shader_alu_pass(nir, pan_lower_fp8, nir_metadata_control_flow, NULL);
+ 
+    NIR_PASS(_, nir, nir_split_var_copies);
+ 
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -115,6 +115,7 @@
+       .KHR_shader_float_controls2 = true,
+       .KHR_shader_float16_int8 = true,
+       .KHR_shader_bfloat16 = PAN_ARCH == 15,
++      .EXT_shader_float8 = PAN_ARCH == 15,
+       .KHR_shader_fma = true,
+       .KHR_shader_integer_dot_product = true,
+       .KHR_shader_maximal_reconvergence = PAN_ARCH >= 9,
+@@ -432,6 +433,7 @@
+       .shaderSharedInt64Atomics = PAN_ARCH >= 9,
+       .shaderFloat16 = PAN_ARCH >= 10,
+       .shaderBFloat16Type = PAN_ARCH == 15,
++      .shaderFloat8 = PAN_ARCH == 15,
+       .shaderBFloat16DotProduct = PAN_ARCH == 15,
+       .shaderInt8 = true,
+       /* In theory, update-after-bind is supported on bifrost, but the

@@ -1,0 +1,340 @@
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -710,7 +710,7 @@
+ 
+       /* VK_EXT_transform_feedback */
+       .transformFeedback = PAN_ARCH >= 10,
+-      .geometryStreams = false,
++      .geometryStreams = PAN_ARCH == 15,
+ 
+       /* VK_EXT_custom_border_color */
+       .customBorderColors = true,
+@@ -1524,7 +1524,7 @@
+       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
+ 
+       /* VK_EXT_transform_feedback */
+-      .maxTransformFeedbackStreams = 1,
++      .maxTransformFeedbackStreams = PAN_ARCH == 15 ? 4 : 1,
+       .maxTransformFeedbackBuffers = PANVK_MAX_XFB_BUFFERS,
+       .maxTransformFeedbackBufferSize = UINT32_MAX,
+       .maxTransformFeedbackStreamDataSize = 2048,
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -204,7 +204,7 @@
+    struct panvk_occlusion_query_state occlusion_query;
+ #if PAN_ARCH >= 10
+    struct panvk_prims_generated_query_state prims_generated_query;
+-   struct panvk_prims_generated_query_state xfb_query;
++   struct panvk_prims_generated_query_state xfb_query[4];
+ #endif
+    struct panvk_graphics_sysvals sysvals;
+ 
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+@@ -775,7 +775,7 @@
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
+-   assert(index == 0);
++   assert(index == 0 || (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT && index < 4));
+ 
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION: {
+@@ -789,7 +789,7 @@
+    }
+    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+       panvk_cmd_begin_compute_query(cmd, pool, query,
+-                                    &cmd->state.gfx.xfb_query);
++                                    &cmd->state.gfx.xfb_query[index]);
+       break;
+    default:
+       UNREACHABLE("Unsupported query type");
+@@ -804,7 +804,7 @@
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
+-   assert(index == 0);
++   assert(index == 0 || (pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT && index < 4));
+ 
+    switch (pool->vk.query_type) {
+    case VK_QUERY_TYPE_OCCLUSION: {
+@@ -818,7 +818,7 @@
+    }
+    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
+       panvk_cmd_end_compute_query(cmd, pool, query,
+-                                  &cmd->state.gfx.xfb_query);
++                                  &cmd->state.gfx.xfb_query[index]);
+       break;
+    default:
+       UNREACHABLE("Unsupported query type");
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -489,6 +489,7 @@
+ struct panvk_shader_variant {
+    struct pan_shader_info info;
+    struct panvk_shader_variant *preamble;
++   uint8_t xfb_stream[MAX_XFB_BUFFERS];
+    uint16_t xfb_stride[MAX_XFB_BUFFERS];
+    uint16_t xfb_output_end[MAX_XFB_BUFFERS];
+    uint32_t ray_query_slots;
+@@ -575,6 +576,8 @@
+    uint16_t max_indices;
+    uint16_t vertex_stride;
+    uint8_t dynamic_vertices;
++   uint8_t streams;
++   uint8_t stream_mask;
+    struct pan_varying_layout varyings;
+    struct panvk_shader_desc_info count_desc;
+ };
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -397,7 +397,9 @@
+             b, nir_iadd(b, base, offset), xfb.out[i].offset * 4);
+          unsigned mask = nir_component_mask(xfb.out[i].num_components);
+          mask = (mask << i) >> nir_intrinsic_component(intr);
++         nir_push_if(b, nir_ine_imm(b, stride, 0));
+          nir_store_global(b, nir_channels(b, intr->src[0].ssa, mask), address);
++         nir_pop_if(b, NULL);
+       }
+       nir_instr_remove(&intr->instr);
+       return true;
+@@ -417,6 +419,7 @@
+    for (unsigned i = 0; i < MAX_XFB_BUFFERS; ++i) {
+       if (!(xfb->buffers_written & BITFIELD_BIT(i)))
+          continue;
++      variant->xfb_stream[i] = xfb->buffer_to_stream[i];
+       variant->xfb_stride[i] = xfb->buffers[i].stride;
+       variant->xfb_output_end[i] = 1;
+    }
+@@ -3154,6 +3157,8 @@
+          .vertex_stride =
+             vertices * util_next_power_of_two(MAX2(streams, 1)),
+          .dynamic_vertices = count != NULL,
++         .streams = MAX2(streams, 1),
++         .stream_mask = nir->info.gs.active_stream_mask,
+       };
+ 
+       panvk_gs_build_varying_layout(nir, &shader->gs.varyings);
+@@ -4388,6 +4393,7 @@
+ 
+    shader->info = info;
+    blob_copy_bytes(blob, &shader->fau, sizeof(shader->fau));
++   blob_copy_bytes(blob, shader->xfb_stream, sizeof(shader->xfb_stream));
+    blob_copy_bytes(blob, shader->xfb_stride, sizeof(shader->xfb_stride));
+    blob_copy_bytes(blob, shader->xfb_output_end, sizeof(shader->xfb_output_end));
+    shader->ray_query_slots = blob_read_uint32(blob);
+@@ -4666,6 +4672,7 @@
+ {
+    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
+    blob_write_bytes(blob, &shader->fau, sizeof(shader->fau));
++   blob_write_bytes(blob, shader->xfb_stream, sizeof(shader->xfb_stream));
+    blob_write_bytes(blob, shader->xfb_stride, sizeof(shader->xfb_stride));
+    blob_write_bytes(blob, shader->xfb_output_end, sizeof(shader->xfb_output_end));
+    blob_write_uint32(blob, shader->ray_query_slots);
+--- a/src/poly/nir/poly_nir_lower_gs.c
++++ b/src/poly/nir/poly_nir_lower_gs.c
+@@ -928,8 +928,13 @@
+       if (state->info->shape != POLY_GS_SHAPE_DYNAMIC_INDEXED)
+          break;
+ 
+-      /* All streams are merged, just pick a single instruction */
+-      if (nir_intrinsic_stream_id(intr) == 0) {
++      if (state->vertex_output && state->info->multistream) {
++         unsigned s = nir_intrinsic_stream_id(intr);
++         if (!s || (b->shader->info.gs.active_stream_mask & BITFIELD_BIT(s)))
++            poly_pad_index_gs(b, load_geometry_param(b, xfb_base[s]),
++               nir_imul_imm(b, calc_unrolled_id(b), state->info->max_indices),
++               intr->src[0].ssa, nir_imm_int(b, state->info->max_indices));
++      } else if (nir_intrinsic_stream_id(intr) == 0) {
+          poly_pad_index_gs(
+             b, load_geometry_param(b, output_index_buffer),
+             nir_imul_imm(b, calc_unrolled_id(b), state->info->max_indices),
+@@ -943,10 +948,13 @@
+       if (state->info->shape != POLY_GS_SHAPE_DYNAMIC_INDEXED)
+          break;
+ 
++      const unsigned s = nir_intrinsic_stream_id(intr);
++      const bool split = state->vertex_output && state->info->multistream;
+       poly_write_strip(
+-         b, load_geometry_param(b, output_index_buffer),
++         b, split ? load_geometry_param(b, xfb_base[s]) :
++                    load_geometry_param(b, output_index_buffer),
+          nir_imul_imm(b, calc_unrolled_id(b), state->info->max_indices),
+-         intr->src[0].ssa,
++         split ? intr->src[1].ssa : intr->src[0].ssa,
+          nir_iadd(b, calc_vertex_base(b, state), intr->src[1].ssa),
+          intr->src[2].ssa,
+          nir_imm_ivec3(b, nir_intrinsic_stream_id(intr),
+@@ -1277,12 +1285,11 @@
+       return false;
+ 
+    b->cursor = nir_instr_remove(&intr->instr);
+-   if (nir_intrinsic_stream_id(intr) != 0)
+-      return true;
+-
++   unsigned stream = nir_intrinsic_stream_id(intr);
+    nir_def *id = nir_imul_imm(
+       b, nir_iadd(b, calc_vertex_base(b, state->gs), intr->src[0].ssa),
+       state->stream_multiplier);
++   id = nir_iadd_imm(b, id, stream);
+ 
+    u_foreach_bit64(slot, b->shader->info.outputs_written) {
+       struct lower_output_to_var_slot *output = &state->outputs[slot];
+@@ -1412,6 +1419,9 @@
+    int static_indices[4] = {0};
+    nir_gs_count_vertices_and_primitives(gs, static_vertices, static_indices,
+                                         gs_state.static_count, 4);
++   /* Reserve fixed interleaved slots even when stream zero emits nothing. */
++   if (vertex_output && info->multistream)
++      static_vertices[0] = gs->info.gs.vertices_out;
+    gs_state.static_vertices = static_vertices[0];
+    info->static_vertices = static_vertices[0];
+ 
+--- a/src/panfrost/libpan/gs.cl
++++ b/src/panfrost/libpan/gs.cl
+@@ -22,7 +22,7 @@
+                          uint32_t in_index_size_B,
+                          uint32_t prim,
+                          uint32_t shape,
+-                         uint32_t max_indices,
++                         uint32_t streams, uint32_t max_indices,
+                          uint32_t vertex_stride,
+                          uint32_t varying_size_B,
+                          uint32_t dynamic_vertices,
+@@ -39,6 +39,14 @@
+    const uint instance_count = active ? indirect[1] : 0;
+    const uint first = active ? indirect[2] : 0;
+    const uint prims = u_decomposed_prims_for_vertices(prim, count);
++   /* Do not truncate the index plane allocation to the heap's 32-bit size. */
++   if (instance_count && max_indices &&
++       (uint64_t)prims * instance_count > (0xffffffffu - 63u) / 4 / streams / max_indices) {
++      for (uint i = 0; i < 6; ++i)
++         grids[i] = 0;
++      rp->index_count = 0;
++      return;
++   }
+    const uint input_prims = prims * instance_count;
+    const uint vertex_count = (input_prims * vertex_stride + 3) & ~3u;
+    const uint index_count = input_prims * max_indices;
+@@ -65,7 +73,9 @@
+    global uchar *clip_pos =
+       clip ? poly_heap_alloc(heap, vertex_count * 16) : 0;
+    global uchar *vary = poly_heap_alloc(heap, vertex_count * varying_size_B);
+-   global uchar *idx = poly_heap_alloc(heap, index_count * 4);
++   global uchar *idx = poly_heap_alloc(heap, (uint64_t)index_count * 4 * streams);
++   for (uint s = 0; s < streams; ++s)
++      p->xfb_base[s] = idx + (uint64_t)s * index_count * 4;
+ 
+    vp->output_buffer = (uintptr_t)vs_out;
+    p->count_buffer = dynamic_vertices ? (global uint *)counts : 0;
+--- a/src/panfrost/libpan/xfb.cl
++++ b/src/panfrost/libpan/xfb.cl
+@@ -84,10 +84,10 @@
+                  global const uint32_t *commands,
+                  global const uint32_t *draw_count_buffer,
+                  uint32_t draw_id, uint32_t max_draw_count,
+-                 global const struct panvk_gs_raster_params *gs)
++                 global const struct panvk_gs_raster_params *gs, uint32_t stream)
+ {
+    if (gs) {
+-      p->index_buffer = gs->index_buffer;
++      p->index_buffer = gs->index_buffer + (uint64_t)stream * gs->index_count * 4;
+       p->index_range = gs->index_count;
+       p->vertex_count = gs->index_count;
+    } else if (commands) {
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4423,7 +4423,7 @@
+ }
+ 
+ static VkResult
+-launch_xfb_shader(struct panvk_cmd_buffer *cmdbuf,
++launch_xfb_stream(struct panvk_cmd_buffer *cmdbuf, unsigned stream,
+                    const struct panvk_draw_info *draw,
+                    const struct panvk_shader *shader,
+                    struct panvk_shader_desc_state *desc)
+@@ -4444,8 +4444,8 @@
+    struct panlib_xfb_params *p = params.cpu;
+    *p = (struct panlib_xfb_params){
+       .offsets = gfx->xfb.offsets.gpu,
+-      .query = gfx->xfb_query.ptr,
+-      .index_buffer = draw->index.buffer_dev_addr,
++      .query = gfx->xfb_query[stream].ptr,
++      .index_buffer = draw->index.buffer_dev_addr + stream * draw->index.buffer_size,
+       .index_range = draw->index.index_size
+                         ? draw->index.buffer_size / draw->index.index_size : 0,
+       .topology = draw->prim,
+@@ -4462,7 +4462,7 @@
+    for (unsigned i = 0; i < PANVK_MAX_XFB_BUFFERS; ++i) {
+       p->base[i] = gfx->xfb.buffers[i].address;
+       p->size[i] = gfx->xfb.buffers[i].size;
+-      p->stride[i] = xfb->xfb_stride[i];
++      p->stride[i] = xfb->xfb_stream[i] == stream ? xfb->xfb_stride[i] : 0;
+       p->output_end[i] = xfb->xfb_output_end[i];
+    }
+    gfx->sysvals.xfb.params = params.gpu;
+@@ -4492,6 +4492,7 @@
+    panvk_cond_render(cmdbuf, b) {
+       for (uint32_t i = 0; i < draws; ++i) {
+          struct panlib_xfb_setup_args args = {
++            .stream = stream,
+             .gs = shader == gfx->gs.shader && !draw->index.buffer_dev_addr
+                      ? gfx->gs.params + PANVK_GS_RASTER_PARAMS_OFFSET : 0,
+             .p = params.gpu,
+@@ -4523,6 +4524,21 @@
+    compute_state_set_dirty(cmdbuf, CS);
+    compute_state_set_dirty(cmdbuf, DESC_STATE);
+    compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
++   return VK_SUCCESS;
++}
++
++static VkResult
++launch_xfb_shader(struct panvk_cmd_buffer *cmdbuf,
++                  const struct panvk_draw_info *draw,
++                  const struct panvk_shader *shader,
++                  struct panvk_shader_desc_state *desc)
++{
++   unsigned mask = shader == cmdbuf->state.gfx.gs.shader ? shader->gs.stream_mask : 1;
++   u_foreach_bit(s, mask) {
++      VkResult result = launch_xfb_stream(cmdbuf, s, draw, shader, desc);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+    return VK_SUCCESS;
+ }
+ 
+@@ -4987,7 +5003,7 @@
+       return VK_SUCCESS;
+ 
+    if (vertices > UINT32_MAX || vertex_count > UINT32_MAX ||
+-       index_count > UINT32_MAX)
++       index_count > UINT32_MAX / sizeof(uint32_t) / gs->gs.streams)
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+    const uint64_t vs_out_size =
+@@ -4995,7 +5011,7 @@
+    const uint64_t pos_size = vertex_count * 16;
+    const uint64_t clip_size = gs->gs.xfb ? pos_size : 0;
+    const uint64_t vary_size = vertex_count * gs->gs.varyings.generic_size_B;
+-   const uint64_t idx_size = index_count * sizeof(uint32_t);
++   const uint64_t idx_size = index_count * sizeof(uint32_t) * gs->gs.streams;
+    const uint64_t count_size =
+       gs->gs.dynamic_vertices
+          ? ALIGN_POT((uint64_t)prims * draw->instance.count * sizeof(uint32_t),
+@@ -5046,6 +5062,8 @@
+                                  gs->gs.max_indices, draw->vertex.count,
+                                  draw->instance.count);
+    gp->output_index_buffer = idx;
++   for (unsigned s = 0; s < gs->gs.streams; ++s)
++      gp->xfb_base[s] = idx + s * index_count * sizeof(uint32_t);
+    gp->count_buffer = gs->gs.dynamic_vertices ? counts : 0;
+ 
+    struct panvk_gs_raster_params *rp =
+@@ -5258,6 +5276,7 @@
+       .in_index_size_B = index_size,
+       .prim = prim,
+       .shape = gs_shader->gs.shape,
++      .streams = gs_shader->gs.streams,
+       .max_indices = gs_shader->gs.max_indices,
+       .vertex_stride = gs_shader->gs.vertex_stride,
+       .varying_size_B = gs_shader->gs.varyings.generic_size_B,

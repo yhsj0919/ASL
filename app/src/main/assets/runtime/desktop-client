@@ -2,5 +2,9 @@
 if [[ -n "${ASL_DESKTOP_CLIENT_ICD:-}" ]]; then
     export VK_DRIVER_FILES="$ASL_DESKTOP_CLIENT_ICD"
     unset ASL_MALIBRIDGE_WSI_SYNC
+    if [[ "$VK_DRIVER_FILES" == "${ASL_MANET_ICD:-}" ]]; then
+        export pan_enable_vertex_pipeline_stores_atomics="${pan_enable_vertex_pipeline_stores_atomics:-true}"
+        export ZINK_DEBUG="${ZINK_DEBUG:-norp}"
+    fi
 fi
 exec "$@"

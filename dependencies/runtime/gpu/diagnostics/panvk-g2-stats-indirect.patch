@@ -1,0 +1,186 @@
+--- a/src/panfrost/libpan/draw_helper.cl
++++ b/src/panfrost/libpan/draw_helper.cl
+@@ -1005,6 +1005,57 @@
+ 
+ /* vkCmdDrawIndirectByteCountEXT: the vertex count from the bytes the counter says were
+  * captured. */
++/* Read GPU-written draw records at execution time, including on resubmit. */
++KERNEL(1)
++panlib_stats_draw(global uint64_t *sums, global const uint32_t *records,
++                  global const uint32_t *count_ptr, uint32_t limit,
++                  uint32_t stride, uint32_t prim, uint32_t patch_size,
++                  uint32_t views, uint32_t reset)
++{
++   uint32_t n = count_ptr ? min(*count_ptr, limit) : limit;
++   uint64_t vertices = 0, primitives = 0;
++   for (uint32_t i = 0; i < n; i++) {
++      global const uint32_t *d = records + (uint64_t)i * (stride / 4);
++      uint64_t instances = (uint64_t)d[1] * views;
++      vertices += instances * d[0];
++      primitives += instances * (prim == MESA_PRIM_PATCHES ? d[0] / patch_size :
++         u_decomposed_prims_for_vertices((enum mesa_prim)prim, d[0]));
++   }
++   if (reset)
++      sums[2] = 0;
++   sums[0] = (reset ? 0 : sums[0]) + vertices;
++   sums[1] = (reset ? 0 : sums[1]) + primitives;
++}
++
++KERNEL(1)
++panlib_stats_dispatch(global uint64_t *sums, global const uint32_t *groups,
++                      uint32_t local_size, uint32_t reset)
++{
++   if (reset)
++      sums[0] = sums[1] = 0;
++   sums[2] = (reset ? 0 : sums[2]) +
++             (uint64_t)groups[0] * groups[1] * groups[2] * local_size;
++}
++
++KERNEL(1)
++panlib_stats_finish(global const uint64_t *sums, global const uint64_t *direct,
++                    global uint64_t *report, uint32_t mask)
++{
++   uint32_t dst = 0;
++   for (uint32_t i = 0; i < 11; i++) {
++      if (!(mask & (1u << i)))
++         continue;
++      uint64_t value = direct[i];
++      if (i == 0 || i == 2)
++         value += sums[0];
++      if (i == 1)
++         value += sums[1];
++      if (i == 10)
++         value += sums[2];
++      report[dst++] = value;
++   }
++}
++
+ KERNEL(1)
+ panlib_xfb_byte_count(global uint32_t *counter, global uint32_t *cmd, uint32_t counter_offset,
+                       uint32_t vertex_stride)
+--- a/src/panfrost/vulkan/panvk_cmd_query.h
++++ b/src/panfrost/vulkan/panvk_cmd_query.h
+@@ -28,6 +28,7 @@
+ #define PANVK_PIPELINE_STAT_COUNT 11
+ 
+ struct panvk_pipeline_stats_state {
++   uint64_t indirect;
+    bool active;
+    uint64_t counts[PANVK_PIPELINE_STAT_COUNT];
+ };
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -6347,6 +6347,40 @@
+       return;
+ 
+ 
++   if (draw.indirect.buffer_dev_addr && cmdbuf->state.gfx.stats.active) {
++      struct panvk_pipeline_stats_state *stats = &cmdbuf->state.gfx.stats;
++      bool first = !stats->indirect;
++      if (first) {
++         struct pan_ptr mem = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 24, 8);
++         if (!mem.gpu)
++            return;
++         stats->indirect = mem.gpu;
++      }
++
++      struct panvk_cs_deps before = {0};
++      before.src[PANVK_SUBQUEUE_VERTEX_TILER].wait_sb_mask = SB_MASK(LS);
++      before.dst[PANVK_SUBQUEUE_COMPUTE].wait_subqueue_mask =
++         BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER);
++      panvk_per_arch(emit_barrier)(cmdbuf, before);
++      struct panvk_precomp_ctx pc = panvk_per_arch(precomp_cs)(cmdbuf);
++      struct panlib_stats_draw_args args = {
++         .sums = stats->indirect,
++         .records = draw.indirect.buffer_dev_addr,
++         .count_ptr = draw.indirect.count_buffer_dev_addr,
++         .limit = draw.indirect.draw_count,
++         .stride = draw.indirect.stride,
++         .prim = draw.prim,
++         .patch_size = MAX2(cmdbuf->vk.dynamic_graphics_state.ts.patch_control_points, 1),
++         .views = MAX2(util_bitcount(cmdbuf->state.gfx.render.view_mask), 1),
++         .reset = first,
++      };
++      panlib_stats_draw_struct(&pc, panlib_1d(1), PANLIB_BARRIER_CSF_WAIT, args);
++      struct panvk_cs_deps after = {0};
++      after.src[PANVK_SUBQUEUE_COMPUTE].wait_sb_mask = SB_MASK(LS);
++      after.dst[PANVK_SUBQUEUE_VERTEX_TILER].wait_subqueue_mask =
++         BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
++      panvk_per_arch(emit_barrier)(cmdbuf, after);
++   }
+    if (!draw.indirect.buffer_dev_addr)
+       panvk_stats_add_draw(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state, &draw);
+ 
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -19,6 +19,7 @@
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_cmd_desc_state.h"
+ #include "panvk_cmd_meta.h"
++#include "panvk_cmd_precomp.h"
+ #include "panvk_cmd_push_constant.h"
+ #include "panvk_device.h"
+ #include "panvk_entrypoints.h"
+@@ -465,6 +466,25 @@
+    cmdbuf->state.g2_vt_synced &= ~BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+ #endif
+ 
++   if (info->indirect.buffer_dev_addr && cmdbuf->state.gfx.stats.active) {
++      struct panvk_pipeline_stats_state *stats = &cmdbuf->state.gfx.stats;
++      bool first = !stats->indirect;
++      if (first) {
++         struct pan_ptr mem = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 24, 8);
++         if (!mem.gpu)
++            return;
++         stats->indirect = mem.gpu;
++      }
++
++      struct panvk_precomp_ctx pc = panvk_per_arch(precomp_cs)(cmdbuf);
++      struct panlib_stats_dispatch_args args = {
++         .sums = stats->indirect,
++         .groups = info->indirect.buffer_dev_addr,
++         .local_size = cs->cs.local_size.x * cs->cs.local_size.y * cs->cs.local_size.z,
++         .reset = first,
++      };
++      panlib_stats_dispatch_struct(&pc, panlib_1d(1), PANLIB_BARRIER_CSF_WAIT, args);
++   }
+    panvk_stats_add_dispatch(cmdbuf, cs, info);
+ 
+    const struct panvk_shader_desc_info *cs_desc_info =
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_query.c
+@@ -773,12 +773,28 @@
+    struct cs_index val32 = cs_scratch_reg32(b, 2);
+    uint32_t r = 0;
+ 
+-   cs_move64_to(b, addr, panvk_query_report_dev_addr(pool, query));
+-   u_foreach_bit(s, pool->vk.pipeline_statistics) {
+-      cs_move64_to(b, val, s < PANVK_PIPELINE_STAT_COUNT ? cmd->state.gfx.stats.counts[s] : 0);
+-      cs_store64(b, val, addr, r++ * sizeof(struct panvk_query_report));
+-   }
+-   cs_flush_stores(b);
++   if (cmd->state.gfx.stats.indirect) {
++      size_t size = sizeof(cmd->state.gfx.stats.counts);
++      struct pan_ptr direct = panvk_cmd_alloc_dev_mem(cmd, desc, size, 8);
++      if (!direct.gpu)
++         return;
++      memcpy(direct.cpu, cmd->state.gfx.stats.counts, size);
++      struct panvk_precomp_ctx pc = panvk_per_arch(precomp_cs)(cmd);
++      struct panlib_stats_finish_args args = {
++         .sums = cmd->state.gfx.stats.indirect,
++         .direct = direct.gpu,
++         .report = panvk_query_report_dev_addr(pool, query),
++         .mask = pool->vk.pipeline_statistics,
++      };
++      panlib_stats_finish_struct(&pc, panlib_1d(1), PANLIB_BARRIER_CSF_WAIT, args);
++   } else {
++      cs_move64_to(b, addr, panvk_query_report_dev_addr(pool, query));
++      u_foreach_bit(s, pool->vk.pipeline_statistics) {
++         cs_move64_to(b, val, s < PANVK_PIPELINE_STAT_COUNT ? cmd->state.gfx.stats.counts[s] : 0);
++         cs_store64(b, val, addr, r++ * sizeof(struct panvk_query_report));
++      }
++      cs_flush_stores(b);
++   }
+    cmd->state.gfx.stats.active = false;
+ 
+    cs_move32_to(b, val32, 1);

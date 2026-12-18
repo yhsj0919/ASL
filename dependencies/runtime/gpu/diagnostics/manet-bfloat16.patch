@@ -1,0 +1,16 @@
+--- a/src/panfrost/compiler/pan_nir_lower_bf16.c
++++ b/src/panfrost/compiler/pan_nir_lower_bf16.c
+@@ -15,7 +15,12 @@
+ static nir_def *
+ f2bf(nir_builder *b, nir_def *x)
+ {
+-   return nir_unpack_32_2x16_split_y(b, x);
++   /* Round ties to even, matching NIR constant folding. Keep NaNs quiet. */
++   nir_def *hi = nir_ushr_imm(b, x, 16);
++   nir_def *bias = nir_iadd_imm(b, nir_iand_imm(b, hi, 1), 0x7fff);
++   nir_def *rounded = nir_ushr_imm(b, nir_iadd(b, x, bias), 16);
++   nir_def *nan = nir_ult(b, nir_imm_int(b, 0x7f800000), nir_iand_imm(b, x, 0x7fffffff));
++   return nir_u2u16(b, nir_bcsel(b, nan, nir_ior_imm(b, hi, 0x40), rounded));
+ }
+ 
+ static nir_def *

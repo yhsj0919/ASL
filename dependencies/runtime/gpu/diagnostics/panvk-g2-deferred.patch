@@ -1,0 +1,10 @@
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -91,6 +91,7 @@
+       .KHR_maintenance8 = true,
+       .KHR_maintenance9 = true,
+       .KHR_maintenance10 = true,
++      .KHR_deferred_host_operations = true,
+       .KHR_maintenance11 = true,
+       .KHR_map_memory2 = true,
+       .KHR_multiview = true,

@@ -1,0 +1,95 @@
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -220,5 +220,7 @@
+       .EXT_shader_demote_to_helper_invocation = true,
+       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
++      .KHR_fragment_shading_rate = PAN_ARCH == 15,
+       .EXT_shader_module_identifier = true,
++      .EXT_shader_object = PAN_ARCH == 15,
+       .EXT_shader_replicated_composites = true,
+       .EXT_shader_stencil_export = true,
+@@ -710,5 +712,7 @@
+ 
+       /* VK_EXT_shader_module_identifier */
++      .pipelineFragmentShadingRate = PAN_ARCH == 15,
+       .shaderModuleIdentifier = true,
++      .shaderObject = PAN_ARCH == 15,
+ 
+       /* VK_EXT_shader_replicated_composites */
+@@ -1264,5 +1268,8 @@
+       .blockTexelViewCompatibleMultipleLayers = true,
+       .maxCombinedImageSamplerDescriptorCount = 1,
+-      /* We don't implement VK_KHR_fragment_shading_rate */
++      .maxFragmentSize = {2, 2},
++      .maxFragmentSizeAspectRatio = 2,
++      .maxFragmentShadingRateCoverageSamples = 16,
++      .maxFragmentShadingRateRasterizationSamples = VK_SAMPLE_COUNT_4_BIT,
+       .fragmentShadingRateClampCombinerInputs = false,
+       .defaultRobustnessStorageBuffers =
+@@ -1294,7 +1301,4 @@
+ 
+       /* VK_EXT_shader_object */
+-      /* We do not currently support VK_EXT_shader_object but this is used
+-       * internally by vk_shader
+-       */
+       .shaderBinaryVersion = 0,
+ 
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -687,4 +687,20 @@
+       }
+    }
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetPhysicalDeviceFragmentShadingRatesKHR(
++   VkPhysicalDevice physicalDevice, uint32_t *count,
++   VkPhysicalDeviceFragmentShadingRateKHR *rates)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkPhysicalDeviceFragmentShadingRateKHR, out, rates, count);
++   static const VkExtent2D sizes[] = {{2, 2}, {2, 1}, {1, 2}, {1, 1}};
++   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
++      vk_outarray_append_typed(VkPhysicalDeviceFragmentShadingRateKHR, &out, r) {
++         r->fragmentSize = sizes[i];
++         r->sampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
++      }
++   }
++   return vk_outarray_status(&out);
+ }
+ 
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -4192,4 +4192,5 @@
+    bool dirty = gfx_state_dirty(cmdbuf, VS) || fs_user_dirty(cmdbuf) ||
+                 gfx_state_dirty(cmdbuf, IDVS) ||
++                dyn_gfx_state_dirty(cmdbuf, FSR) ||
+                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
+                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE);
+@@ -4229,4 +4230,12 @@
+ #if PAN_ARCH >= 14
+          cfg.view_mask = cmdbuf->state.gfx.render.view_mask;
++#if PAN_ARCH == 15
++         /* Only pipeline rates. Per-sample shading requires fine fragments. */
++         if (fs && !fs->info.fs.sample_shading) {
++            const VkExtent2D size = dyns->fsr.fragment_size;
++            cfg.vrs_draw_rate = (size.width == 2 ? 4 : 0) |
++                                (size.height == 2 ? 1 : 0);
++         }
++#endif
+ #endif
+       }
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -1949,6 +1949,12 @@
+ 
+    case nir_intrinsic_load_primitive_id:
+       bi_mov_i32_to(b, dst, bi_preload(b, BI_PRELOAD_PRIMITIVE_ID));
++      break;
++
++   case nir_intrinsic_load_frag_shading_rate:
++      /* V15 fragment size is packed into primitive flags bits 11:8. */
++      bi_rshift_and_i32_to(b, dst, bi_preload(b, BI_PRELOAD_PRIMITIVE_FLAGS),
++                           bi_imm_u32(0xf), bi_imm_u8(8), false);
+       break;
+ 
+    case nir_intrinsic_load_front_face: {

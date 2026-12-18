@@ -1,0 +1,33 @@
+--- a/src/panfrost/vulkan/panvk_nir_lower_gs.c
++++ b/src/panfrost/vulkan/panvk_nir_lower_gs.c
+@@ -879,7 +879,11 @@
+       nir_def *addr =
+          nir_iadd(b, st->out_index,
+                   nir_u2u64(b, nir_imul_imm(b, nir_iadd(b, st->out_idx_base, iv), 4)));
+-      nir_store_global(b, st->out_vtx_base, addr, .align_mul = 4, .write_mask = 0x1);
++      /* Point lists cannot use a degenerate primitive for padding.
++       * The first emitted point overwrites out_vtx_base. */
++      nir_def *pad = opts->output_verts_per_prim == 1 && !opts->hardpos
++                        ? nir_imm_int(b, -1) : st->out_vtx_base;
++      nir_store_global(b, pad, addr, .align_mul = 4, .write_mask = 0x1);
+ 
+       nir_store_var(b, i, nir_iadd_imm(b, iv, 1), 1);
+    }
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -5829,6 +5829,7 @@
+    cmdbuf->state.gfx.sysvals.gs_io.general = out_gen.gpu;
+    const struct panvk_draw_info rast_draw = {
+       .index.buffer_dev_addr = out_idx.gpu,
++      .index.restart_enable = gs->gs.output_verts_per_prim == 1,
+       .index.buffer_size = out_indices * 4,
+       .index.index_size = 4,
+       .vertex.count = out_indices,
+@@ -6375,6 +6376,7 @@
+    cmdbuf->state.gfx.sysvals.gs_io.general = gs ? gs_gen.gpu : tes_gen.gpu;
+    const struct panvk_draw_info rast_draw = {
+       .index.buffer_dev_addr = gs ? gs_idx.gpu : tes_idx.gpu,
++      .index.restart_enable = gs && vpp == 1,
+       .index.buffer_size = n_idx * 4,
+       .index.index_size = 4,
+       .vertex.count = n_idx,
