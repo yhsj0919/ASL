@@ -1047,3 +1047,43 @@ Release，内置 VA 与 /opt/asl-codec/asl_drv_video.so 的 SHA-256 均以 adf05
 |11423|116.29|85.97 / 107.97 / 114.36|23.88% / 197.84|57.69% / 404.6|76.74% / 17.7|99.50%|118|
 
 两组各三轮 TS 均与 98 轮参考摘要一致，每组回解一份 7200 帧，BT.709，40.015 Mb/s，PTS 相对首帧误差为零，PSNR 平均 42.73、最低 41.31 dB，各帧三通道均通过 30 dB。每轮 VA 归还 7200，held=0，正式版读取器亦全部归还。仅第二轮去前五秒后始终过线。剩余稳态波动、图形进程 RSS 上升留待后续。正式 APK 为 0.1.16 Release 测试签名，SHA-256 14d6ac97c771fb4fd8b29a9fa01d9670977b471e565a673eecd0a3ff3113adbe。
+
+### v0.1.19 Chrome 默认 Wayland 三后端回归（QA748–752）
+
+小米平板隔离用户 11。固定正片 G5RpJwCJDqc，正常 ASL 桌面启动链，未强制 Ozone 平台或视频硬解。Manet 新隔离配置与 Venus 已有隔离配置均遇 YouTube 登录验证，视频尺寸及帧数均为 0。MaliBridge 页面也未进入正片，播放器尺寸及帧数为 0，页面标题仅为 YouTube。三组正片的硬解、窗口切换和 seek 尚未取得有效样本。独立本地对照中，MaliBridge 播放 1080p60 H.264 四秒约 240 帧，但 Chrome Media 域报告 FFmpegVideoDecoder、kIsPlatformVideoDecoder=false。该结果仅代表本地对照，尚需核对实际 Ozone 平台和 VA 初始化。没有据此修改浏览器或判定固定正片的硬解结果。
+
+后续本地对照（QA753–764）：首轮脚本漏继承 KDE 的 XDG_SESSION_TYPE，连接追踪显示走 X11，该轮不能作为 Wayland 验收。补齐会话环境并保持 Ozone 自动选择后，QA760 确认 Chrome 成功连接 Wayland socket。使用同一 1080p60 H.264 文件，Manet QA762 的 Chrome Media 域报告 VaapiVideoDecoder、kIsPlatformVideoDecoder=true。Venus QA763 记录 VA 预初始化未找到合适 render node 的警告，CDP 连接中断，解码结果待复测。MaliBridge QA764 日志进入 VA 解码初始化，但播放器最终报告 FFmpegVideoDecoder、kIsPlatformVideoDecoder=false，回退原因未定。当前没有成功关联故障帧的 DMA-BUF inode、布局和栅栏，也没有完成正片的最大化、还原和前后 seek。上述本地结果不能替代正片验收。
+
+#### 发布验收门槛：Chrome 默认 Wayland 视频硬解
+
+涉及图形后端、EGL、DMA-BUF、VA-API 或桌面启动环境的改动，发布前在真机用正式入口分别验证 Manet、Venus 和 MaliBridge。记录实际 Wayland 连接、实际加载的图形后端、Chrome Media 报告的解码器，以及可按同一会话对齐的玄戒 Codec2 解码组件和输出活动。能力枚举和 VA 初始化只作为诊断信息。固定正片须实际起播，并检查最大化、还原及前后 seek 后画面正常且仍为硬解。遇站点验证时使用本地样片继续定位，但保留正片验收未通过状态。
+
+QA763 补查发现，Chrome 的 VA render node 警告之前已出现 Venus 的 Vulkan 物理设备枚举失败和 EGL 初始化失败。该轮诊断脚本只更换 ICD，未携带桌面选择 Venus 时设置的 VN_DEBUG，也未提取 VTEST_SOCKET_NAME，故不能据此判定正式 Venus 的 VA 设备枚举有回归。下一轮应通过正式后端设置重启隔离 KDE，再核对真实 vtest 服务、socket 和 ICD。
+
+QA767 从 KDE 会话继承真实 VTEST_SOCKET_NAME、使用 virtio ICD 和 VN_DEBUG=vtest。Chrome 建立 VaapiVideoDecoder；同一时段宿主创建 c2.xring.avc.decoder，首段入队 15、输出 14，证明已进入玄戒硬解。约 0.38 秒后 Chrome 进程出现 Crashpad 错误，CDP 断开，持续播放与呈现未通过。早先 QA766 复用了未关的 QA765 调试端口，其 CDP 数据排除。QA764 同时有玄戒持续出帧和 CDP 软解记录，需先按浏览器 PID 和 Media player ID 对齐，尚不能断言同一路回退。正片仍未验收。
+
+QA770–771 复现 Venus 硬解刚开始后断开。QA770 Chrome 报 Wayland connection reset，隔离 KDE 的 KWin/Plasma 和宿主 vtest 服务仍存活。QA771 的 Wayland 协议确认 KWin 对 zwp_linux_buffer_params_v1.create_immed 返回 wl_display.error code 7（importing the supplied dmabufs failed）。请求为 AB24 RGB 窗口缓冲，2625×2223，plane 0 offset 0，stride 2640，modifier 0x0800000000000061（ARM AFBC），Chrome 本地 FD 191。该失败发生在 RGB 窗口缓冲交接，已确认早于浏览器连接断开。FD 191 只在发送进程内有意义，尚未获取其 inode、KWin 导入参数或获取栅栏。没有据此修改驱动。下一次对照应从生产 KWin 的 DMA-BUF 导入和格式反馈入手，检查为什么向 Venus 提供的布局在实际导入时被拒绝，并验证只反馈可导入布局能否避免断开。
+
+QA772–775 确认接收方实际是默认 G2 PanVK KWin（panvk_g2.json，/dev/mali0），发送方为接入 vtest 的 Venus。生产手动 Venus 会话可能选择不同的合成器，当前结果适用于 Venus 客户端到 G2 KWin 的组合。QA775 的通用 SCM_RIGHTS 探针用 fstat 将 zwp_linux_buffer_params_v1#67 的 fd 191 关联到 inode 1008924。相同 AFBC modifier 和 stride 2640 的窗口缓冲在发送后约 7.84 ms 收到导入失败。已得到同一失败缓冲的发送端 inode，KWin 内部导入返回和获取栅栏仍待采样。
+
+QA777 嵌套 KWin 接收端对照（G2、/dev/mali0）复现了同一失败类型。Venus 发送 fd 190、inode 1009169 的 AB24 6563×5558 窗口缓冲，AFBC modifier 0x0800000000000061、stride 6576、offset 0。KWin 日志首先出现 G2 的 WSI pitch too small，随后 Zink vkCreateImage 返回 VK_ERROR_INITIALIZATION_FAILED，KWin 报 DMA-BUF 导入失败；Chrome 收到 Wayland code 7。该嵌套窗口受会话缩放影响，尺寸不同于 QA775。两个尺寸下提交的 pitch 都接近宽度按 16 像素对齐的数值。G2 PanVK 的 AFBC 显式布局校验按像素格式和超块尺寸从 pitch 计算可容纳的宽度。现有证据不能证明直接把 stride 乘四就能完整描述该 FD 的布局。下一轮隔离对照应在 KWin 的 DMA-BUF 能力公布或客户端分配协商处过滤不可互导的 modifier，并验证线性窗口缓冲，同时保留 VA 视频缓冲的硬解路径。
+
+QA778–780 隔离对照只在嵌套 G2 KWin 的 EGL 能力查询处过滤非线性 modifier，未改 Chrome、VA 驱动或玄戒桥。前两次未截获 KWin 实际的 libepoxy 调用，都继续提交 AFBC 并遭拒绝。QA780 拦截到实际查询后，Chrome 以原尺寸 2625×2223 提交 AB24，modifier 0、stride 10560。约 20 秒对照中记录 329 个 wl_buffer.release，同时玄戒解码日志中连续两个五秒窗口分别输出 310、303 帧，解码器报告 Drop=0。没有再录到 pitch too small 或 Wayland code 7。Wayland release 不等于 Android 实际呈现。此次过滤为隔离试验，未验证对所有格式过滤的性能与功能影响。正式实现应在桌面 DMA-BUF 公布处按接收端兼容条件限制布局，继续验证回退范围、视窗操作和固定正片。
+
+QA781/782 单变量收窄过滤范围。仅排除 AFBC 0x0800000000000061 时，AB24 改选 0x0800000000000041，仍报 pitch too small 并断开。排除 ARM AFBC 类型后，AB24 从八个候选缩为一个，提交 LINEAR、stride 10560，记录 324 次 wl_buffer.release；玄戒日志首个约五秒窗口输出 314 帧，解码器 Drop=0。其他厂商 modifier 和非 AFBC ARM 类型保留。已准备 KWin 候选补丁 0007，把过滤移到客户端 DMA-BUF feedback 并用 ASL_KWIN_FILTER_AFBC_FEEDBACK=1 显式启用；对 KWin v6.6.7 源文件通过 git apply --check。这个定点实现尚未编译上机，隔离结果来自临时 EGL 查询对照。默认启动、网页操作和固定正片仍待回归。
+
+QA785–787 在隔离用户的 Ubuntu KWin 6.6.7+asl3 既有构建目录应用 0007，增量编译并链接 libkwin.so.6.6.7，构建退出码 0。嵌套 G2 KWin 的 /proc/maps 确认实际加载候选库，只有该 compositor 设置 ASL_KWIN_FILTER_AFBC_FEEDBACK=1，未使用早先的查询拦截器。Chrome Venus 对本地 H.264 正常提交 LINEAR/stride 10560，24 秒测试窗口内记录 916 次 wl_buffer.release，未出现 WSI pitch too small、DMA-BUF 导入拒绝或 Wayland fatal。玄戒连续三个约 5 秒窗口输出 314、296、302 帧，MediaCodec Drop 均为 0。这些是宿主输出及协议归还数据，未测 Android 实际呈现。系统 KWin、APK 和正式启动配置未替换。正片、最大化/还原和前后 seek 仍待候选的三后端验收。
+
+QA788–790 加载已编译候选 KWin，浏览器默认 Wayland，用同一 1080p60 H.264 文件。按还原 1030×869、最大化 1050×889、再还原顺序，对应跳转至 2、12、3 秒。三个后端均报告 VaapiVideoDecoder、kIsPlatformVideoDecoder=true，同期宿主玄戒会话分别为 mId 14/15/16，窗口切换与前后 seek 后媒体 readyState=4 且继续产帧。累计 Chromium 总帧/掉帧为 Venus 1353/71、Manet 1341/29、MaliBridge 1363/22，含启动、seek 和窗口切换，不能用作稳态数据。以上是媒体状态与帧增长，未执行最终画面像素校验。QA790 的协议日志因测试脚本输出名复用写入了 qa789，解码器和窗口数据来自各自独立浏览器端口。固定 YouTube 正片三轮仍均为 0 帧，Manet/MaliBridge 明确要求登录验证，Venus 页面未起播。桌面启动脚本已接入候选开关，仅实际 KWin ICD 为 G2 时启用过滤。尚未组装或覆盖安装正式 APK，未将固定正片标为通过。
+
+QA791–795 完成 KWin 6.6.7+asl4 四个 Debian 运行包。dpkg-buildpackage 退出码为 0；Lintian 的 nproc 子进程调用报错，独立包检查和实际安装继续完成。隔离用户 11 在已有 asl3 环境通过 dpkg 升级，四包均为 asl4、hold ok installed。使用包安装后的 /usr/lib/aarch64-linux-gnu/libkwin.so.6.6.7 启动嵌套 G2 KWin，无加载替换库。Venus Chrome 默认 Wayland 本地样片验证线性布局 stride 10560，870 次缓冲归还，未见 Wayland 导入错误；玄戒连续四个约五秒窗口输出 312、300、301、287 帧，MediaCodec Drop 均为 0。Gradle Release 构建成功，解包校验四个 Debian 包 SHA-256 与构建产物一致，正式启动脚本包含 G2 开关且已通过真机 bash -n。APK 目前未签名或覆盖安装，首次安装和应用内自动升级仍未真机验证。固定 YouTube 正片依旧缺少起播样本。
+
+QA796 使用与 v0.1.19 相同证书签名候选 APK，SHA-256 13f8f9e1e558f880bf872beaa088eb8e00b07b51eda67166bb749a3683864fdb。平板隔离用户 11 覆盖成功，从 ASL 正式入口打开 KDE。实际 KWin 使用系统 libkwin 6.6.7+asl4、G2 ICD、启动脚本自动设置 ASL_KWIN_FILTER_AFBC_FEEDBACK=1。该 KDE 会话中用 Venus 客户端复测默认 Wayland 本地 H.264，Chrome Media 和宿主一致确认玄戒硬解。正常、最大化、还原的窗口尺寸为 1050×889、1363×863、1050×889，跳到 2、12、3 秒后均继续产帧。Chrome 累计 1137 帧、277 掉帧含打开桌面、切前后台和 seek，记录供后续拆分，不作稳态结论。固定正片仍为 0 帧。隔离 Guest 在覆盖前已装 asl4，因此这里验证 APK 覆盖和正式启动，首次初始化和应用内从 asl3 自动升级仍未取得真机证据。
+
+QA797–798 在同一候选 APK 正式 KDE 会话中补测 Manet 和 MaliBridge。KWin 加载 G2 ICD 和系统 asl4 库，开关由正式入口设置；Chrome 测试进程分别选用两个客户端 ICD，Ozone 默认。两轮 Media 域报告 VaapiVideoDecoder、kIsPlatformVideoDecoder=true，宿主玄戒分别为 mId 1、2，恢复 1050×889、最大化 1363×863、再恢复 1050×889，向前和向后 seek 后均继续产帧。Chrome 累计总帧/掉帧分别 1099/72 和 830/62，含启动和 seek。MaliBridge 恢复后相隔一秒的同一视频区域两张 CDP 采样哈希不同，证实浏览器合成内容继续更新；未进行全画面颜色比对，也未测物理屏帧率。两轮没有捕获 Wayland fatal 或 pitch too small。与 QA796 合计覆盖三个客户端的本地回归，固定线上正片再次未起播，仍保留该项待验证。
+
+QA799 正式 KDE 的 Venus 客户端再次通过本地最大化、还原和前后 seek，Chrome 显示 VaapiVideoDecoder，累计 739 帧、110 掉帧（含启动及跳转）。还原后采集两张相隔一秒的同一视频中心区域，分别有 24 和 3 种像素颜色且 SHA-256 不同，说明该区域持续更新且非单一黑帧；这不等同于全屏颜色校验。随后直接打开固定正片，网页明确显示「请登录，以便我们确认你不是聊天机器人」，视频尺寸和帧数为 0。候选 APK 的本地三后端回归已完成，固定正片硬解验收须待隔离会话能够通过 YouTube 的正常登录验证后恢复。
+
+### Firefox 161.0 发布回归（QA800–802）
+
+小米平板隔离用户，签名候选 APK，原版 Firefox 161.0，G2 KWin，1080p60 H.264。QA800 停在 ASL 控制页，帧回调仅 5 次，因此排除为前台验收。QA801 将 KDE 切到 Android 前台并核对 topResumedActivity，视频维持 1920 宽、seek 后帧回调恢复，玄戒 c2.xring.avc.decoder 持续出帧。后跳有约 2.8 秒等待，Chrome 修复前后须单变量对照。QA802 用相同 KWin、相同 Firefox 配置来源和同一视频，仅关闭/开启 AFBC feedback 过滤，前跳至 13 秒、后跳至 3 秒均恢复。关闭/开启后跳约 2.7/2.8 秒，采样约第 22 秒累计掉帧 90/1142 与 37/1098，视频回调约 25 次/秒，两轮均继续更新。此短测未观察到过滤导致 Firefox 回退或冻结，原有后跳延迟与显示节拍仍留待优化。候选未获得固定 YouTube 线上样本，发行范围为本地真机硬解和窗口操作回归。

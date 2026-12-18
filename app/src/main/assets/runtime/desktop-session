@@ -14,6 +14,11 @@ start_desktop() {
         export VK_DRIVER_FILES="$ASL_DESKTOP_COMPOSITOR_ICD"
         unset ASL_MALIBRIDGE_WSI_SYNC
     fi
+    unset ASL_KWIN_FILTER_AFBC_FEEDBACK
+    if [[ -n "${ASL_PANVK_G2_ICD:-}" && "${VK_DRIVER_FILES:-}" == "$ASL_PANVK_G2_ICD" ]]; then
+        # The G2 importer rejects AFBC pitches exported by some cross-driver clients.
+        export ASL_KWIN_FILTER_AFBC_FEEDBACK=1
+    fi
     unset ASL_XWAYLAND_ROOTLESS_XDG ASL_XWAYLAND_KEEP_HOST_SIZE ASL_XWAYLAND_LINEAR_DRI3 ASL_XWAYLAND_CHILD_FLIP
     export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma- KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
     export QT_QPA_PLATFORM=wayland

@@ -1,0 +1,25 @@
+diff --git a/src/wayland/linuxdmabufv1clientbuffer.cpp b/src/wayland/linuxdmabufv1clientbuffer.cpp
+--- a/src/wayland/linuxdmabufv1clientbuffer.cpp
++++ b/src/wayland/linuxdmabufv1clientbuffer.cpp
+@@ -323,5 +323,20 @@
+-void LinuxDmaBufV1ClientBufferIntegration::setSupportedFormatsWithModifiers(const QList<LinuxDmaBufV1Feedback::Tranche> &tranches)
++void LinuxDmaBufV1ClientBufferIntegration::setSupportedFormatsWithModifiers(const QList<LinuxDmaBufV1Feedback::Tranche> &rendererTranches)
+ {
++    auto tranches = rendererTranches;
++    if (qEnvironmentVariableIntValue("ASL_KWIN_FILTER_AFBC_FEEDBACK") == 1) {
++        for (auto &tranche : tranches) {
++            for (auto format = tranche.formatTable.begin(); format != tranche.formatTable.end();) {
++                // The nested renderer cannot import the AFBC pitch exported by all clients.
++                // ARM vendor 0x08, modifier type 0 (AFBC). Keep other ARM modifier types.
++                format.value().removeIf([](uint64_t modifier) { return (modifier >> 52) == 0x080; });
++                if (format.value().isEmpty()) {
++                    format = tranche.formatTable.erase(format);
++                } else {
++                    ++format;
++                }
++            }
++        }
++    }
+     if (LinuxDmaBufV1FeedbackPrivate::get(d->defaultFeedback.get())->m_tranches != tranches) {
+         QHash<uint32_t, QList<uint64_t>> set;
+         for (const auto &tranche : tranches) {
