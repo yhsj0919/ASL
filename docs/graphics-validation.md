@@ -5625,3 +5625,46 @@ QA646 在同一套 ASL API 补丁上仅切换 panvk-g2-idvs-global-writes。三�
 隔离用户 11 安装四个 arm64 KWin Debian 包。不设置 DROIDDECK_NESTED_SCALE，使用 G2 exp209 和 KWIN_RENDER_NODES=/dev/mali0 启动嵌套 KWin。日志确认选择 /dev/mali0，mpv 以 VA-API NV12 播放 1080p60 H.264，Android Codec2 选择 c2.xring.avc.decoder。未出现此前的交换链创建失败。独立 X11 测试窗口打开，常规 KDE 桌面重启后 Plasma 和 KWin 运行，并提交 GPU 帧。
 
 构建使用 Ubuntu KWin 6.6.7 源包、现有 KWin 补丁和保留的 EGL 写入栅栏补丁。打包时在 debian/shlibs.local 指定 libgbm 1 libgbm1 (>= 26.3.2)，使用 Clang 和 LLD。构建使用 Ubuntu 的成套 PipeWire 开发依赖，测试前恢复 ASL 的 1.6.12 运行包。首次安装 KDE 和已有 asl2 桌面升级共用 APK 内同一组 asl3 包。
+
+### G2 与 MaliBridge 嵌套 KWin 对照（QA683–686）
+隔离用户 11，正式 v0.1.18。独立 KWin 进程的 maps 确认加载各自的正式 ICD。两端均在不设置 DPI 变量时选中 /dev/mali0，第二轮 Wayland socket 就绪约 124–125 ms。两端 mpv 均输出 VA-API NV12，Codec2 确认玄戒 AVC。第一轮 MaliBridge 对照缺少 VKBRIDGE_SOCKET，补齐正式会话变量后通过。
+
+打开 Wayland 协议日志后，对齐主 surface 的 DMA-BUF 创建、提交和 release。两端输出样本 modifier 均为 0（LINEAR），首次尺寸从 1280×720 协商到 3200×1800。MaliBridge 提交 49.93 帧/s，归还中位数 28.87 ms，配对 359；G2 提交 38.46 帧/s，归还中位数 34.13 ms，配对 282。两端在该日志窗口内均无同一 Wayland ID 未归还就再次提交。熄屏且有协议探针，提交率不等于屏幕实际呈现率。获取栅栏、亮屏休眠恢复、同负载无探针性能及完整 KDE 登录仍需验证。
+
+QA689–691 补抓 KWin sendmsg 的 SCM_RIGHTS，按发送 FD 关联 Wayland 缓冲 ID 及 DMA-BUF inode。两边各 8 个创建全部可关联、modifier 均为 LINEAR。主 surface 的归还事件 411（MaliBridge）和 294（G2）全部匹配已有成功发布的写栅栏，未观察到归还前复用。归还中位数分别为 24.60 ms 和 34.26 ms。此项测得发布和协议归还，ASL 采样前的获取栅栏及真正 GPU 取样结束时刻仍需宿主侧探针确认。
+
+QA695–696 关闭协议和栅栏探针，在物理屏亮屏下播放同一 1080p60 H.264，短暂熄屏 3 秒后唤醒。隔离 KWin 进程保持运行，两端完成 mpv VA-API NV12 测试。按 DesktopSessionActivity BLAST 层去重后的实际呈现时间（每段 127 个样本）计算，G2 唤醒前后 54.78/55.79 帧/s，MaliBridge 59.76/59.76 帧/s。最长帧间隔分别为 G2 25.11/33.29 ms、MaliBridge 25.09/25.03 ms。每段约 2 秒，仅反映桌面层的合成呈现，不能替代视频逐帧验证、最低五秒或系统深度休眠验收。
+
+QA697–698 连续轮询亮屏 DesktopSessionActivity BLAST 层的呈现时间戳，去重后保留约 15.5 秒。1080p60 硬解，G2 平均 55.70 fps、最低 5 秒 55.0 fps，MaliBridge 平均 59.35 fps、最低 5 秒 58.4 fps。未开 Wayland 或栅栏探针。本轮两套嵌套 KWin 各自选择图形驱动，mpv 也分别随其后端。4K 复测则固定 mpv 的 G2 ICD，仅切换嵌套 KWin。
+
+QA703–704 使用原 3840×2160 HEVC 120 fps 三秒样本循环。mpv 两边均强制相同 G2 ICD 和 VA-API NV12，仅切换额外嵌套的 KWin，输出 3200×1800 经过现有 KDE。去重 BLAST 实际呈现，排除头一秒，约 14.5 秒。G2 平均 50.09、最低 5 秒 49.4 fps，MaliBridge 46.51、44.4 fps。循环受测试超时主动结束，日志有正常 EOF/重播和玄戒解码。这个额外嵌套路径和此前单层 KDE 测试不可直接比较。
+
+QA707–711 单层桌面对照。隔离用户 11 临时只在 desktop-session 内覆盖 KWin ICD，保持 ASL 外层和播放器 G2 路径。完整 Plasma 冷启成功，KWin maps 和 GPU 提交日志确认使用正式 G2 库，3408×2273 AB24 LINEAR。恢复脚本后重新冷启 MaliBridge，输出 AR24 LINEAR。单轮 1080p60 播放期间，G2 平均 57.42、最低 5 秒 56.4 fps，MaliBridge 平均 53.53、最低 5 秒 52.6 fps（各约 11 秒 BLAST 采样）。G2 轮 mpv 确认 VA-API NV12。需交叉重复排除顺序差异。隔离脚本已恢复，正式包未更改。
+
+QA712–715 单层 KDE 4K120 HEVC，使用同一三秒样本循环和同一全屏 mpv G2 ICD，冷启切换 KWin。进程映射证实先 MaliBridge 后 G2，mpv 两边均为 VA-API NV12。亮屏 BLAST 实际呈现各约 13 秒，MaliBridge 平均 49.87、最低 5 秒 47.2 fps，G2 平均 51.19、最低 5 秒 49.8 fps。短循环的 EOF 和重建仍计入稳态窗口，单轮不能确认性能差异可重复。启动脚本已恢复。
+
+QA716–717 单层 G2 会话。进程映射确认正式 PanVK，KScreen 在 3408×2273@120 Hz 下从 250% 切到 200%，逻辑尺寸变为 1704×1137。短暂熄屏并唤醒后，桌面 Activity 回到前台，KWin PID 未改变，缩放仍为 200%。随后恢复 250%。此轮覆盖配置与进程存活，画面闪烁和逐帧栅栏仍需独立验证。
+
+QA718–720 单层 G2 1080p60，首次命令缺会话 ICD 导致 Zink 初始化失败，该轮作废。使用完整会话变量重测，确认 KWin 进程映射 G2、mpv VA-API NV12。熄屏 3 秒，唤醒后约 1 秒开启 960×640 screenrecord。录制 6.955 秒共 377 帧，FFmpeg blackdetect 在中心 70% 区域未命中黑帧（像素阈值 0.08、面积阈值 0.97）。不覆盖唤醒首秒及局部闪烁，录制帧率不作为显示性能数据。
+
+QA721–723 单层 G2 唤醒边界补测。物理屏关闭后启动 screenrecord 返回 UNASSIGNED_LAYER_STACK，改为亮屏时启动，再熄屏约 2 秒并唤醒。517 帧中，中心区域只命中一次连续黑段 1.959567–3.977667 秒，与计划的熄屏时段吻合。独立 SurfaceFlinger 采样在唤醒命令后约 948 ms 首次观察到有效桌面呈现时间戳，之前两次轮询只有刷新周期。两项数据来自不同轮次，不能用来确认毫秒级黑屏时长或局部闪烁。mpv 1080p60 VA-API NV12，KWin 映射正式 G2 ICD。
+
+QA724–725 临时诊断 APK 跑单层 KWin 冷启动，ASL 获取栅栏探针以 DMA-BUF inode 记录 poll，另记录 compositor Vulkan fence wait 和 Wayland release。MaliBridge 进程 3923 的 192 个获取样本中 88 个暂未就绪、104 个已就绪，记录 192 次成功 GPU wait 和 192 次 release。G2 进程 6159 捕获 165 个获取样本均已就绪，捕获 172 次成功 GPU wait 和 192 次 release，首段日志有部分丢失。独立计数尚不能按同一次提交关联，应补消费者提交序号和归还 inode。已还原隔离启动脚本和正式 v0.1.18 APK。
+
+QA726–727 单层 G2 冷启动，ASL 诊断包按 Wayland buffer ID、DMA-BUF inode 和渲染序号关联获取栅栏及 GPU 完成。175 个获取样本全部就绪，192 次归还中 163 次匹配同一缓冲的前次 GPU 完成，匹配样本未见提前归还。29 次无匹配记录，限量探针和非普通合成路径尚未区分。此轮不覆盖缩放及唤醒时的归还。测试后恢复启动脚本和正式 APK。
+
+QA728–731 延长单层 G2 栅栏追踪，250%→200%→250%，中途物理屏熄灭 3 秒后唤醒，KWin PID 保持。缩放起点后 33 次获取均已就绪，32 次归还中 19 次能对到成功的 GPU 完成，7 次有获取无同场景完成记录，另 6 次无获取配对。尚需区分渲染早退及其他呈现路径。没有将缺失记录计为提前归还或通过。已恢复正式 APK 和启动脚本。
+
+QA730 复核跨缩放边界的缓冲历史后，32 次归还中有 20 次匹配 GPU 完成、7 次有获取无完成、5 次无获取配对。7 次无完成集中在 scene 192–198。宿主记录 1797576272.026 surface gone、1797576274.064 surface attached，7 次归还均发生于该区间。普通合成先检查 DMA-BUF 栅栏，Vulkan render_impl 再处理 Android Surface 请求，Surface 缺失在 acquire_image 和 QueueSubmit 前退出。这为缺少 GPU 完成记录提供解释，但当前日志未逐场景标出无提交早退，不能直接用时间区间替代逐帧证明。
+
+QA732–734 加入场景级 QueueSubmit 和无 Surface 早退探针，单层 G2 同时测试缩放与熄屏唤醒。缩放起点后 34 次归还中，20 次匹配 GPU 完成，7 次匹配 window=0 的明确未提交记录，另 7 次仍无获取或完成配对。确认无 Surface 时没有把这些场景送去 GPU。恢复正式 APK 和启动脚本。
+
+QA735–737 对归还路径记录调用位置与挂载时角色。单层 G2 缩放和唤醒期间共 30 次归还：18 次有 GPU 成功完成，6 次因无 Android Surface 明确未提交，5 次为 ROLE_NONE 的 idle_buffer 被替换并在 surface_drop_idle 中归还，另 1 次为 ROLE_SUBSURFACE 的延迟归还队列，尚无逐帧完成配对。已恢复正式 APK 和启动脚本。
+
+QA736 最后一条子 surface 延迟归还，Wayland id=51、inode=1002532。上一代 6692.214 已归还，新一代 6692.306 挂载，6692.314 延迟队列归还，下一代 6692.345 再挂载。新一代持有窗口内唯一记录的普通渲染为场景 176，取的是 id=48、inode=1002552，因 Android Surface 缺失也没有提交。该子 surface 在这次挂载后被替换，未见参与普通 Vulkan 渲染。此结论限于捕获窗口和普通合成路径。
+
+QA738–739 签名 Release 候选由常规桌面入口启动。AUTO 下只在已有 G2 型号探测通过且会话选中桥接路径时给 KDE 设置 G2 compositor ICD。进程 23312 映射正式 G2 库，Plasma 启动，ASL 收到 3408×2273 线性 GPU 帧。原版 mpv 1080p60 输出 VA-API NV12，融合独立 X11 窗口正常进入前台。独立窗口不继承 KDE 的 compositor ICD。手工模式沿用现有选择。此轮未重新采集 Codec2 活动日志，硬件型号证据见此前同一驱动的隔离测试。
+
+QA740–742 正常入口签名 Release 候选，G2 KWin 和 mpv 1080p60 VA-API NV12 同时运行。应用 200% 缩放期间熄屏约 2 秒并唤醒，KWin PID 保持，测试结束恢复 250%。亮屏开始录制，取得 532 帧，中心及四块 320×192 区域都只检出计划熄屏段，没有后续全黑段。该检测覆盖所测区域的黑闪，不等同任意图案或色彩闪烁检测。候选留在隔离用户，未发布。
+
+QA743–745 用正式 v0.1.18 MaliBridge 重复单层 KDE 1080p60、200% 缩放、熄屏约 2 秒再唤醒。KWin 映射 droidbridge，mpv 为 VA-API NV12。523 帧的四块局部区域均只检出约 2 秒的计划熄屏黑段，与 G2 候选对照一致。复测后隔离用户恢复签名 G2 候选。
