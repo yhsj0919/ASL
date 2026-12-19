@@ -1,0 +1,143 @@
+diff --git a/src/backends/wayland/color_manager.cpp b/src/backends/wayland/color_manager.cpp
+index deceaf1..9b63a4f 100644
+--- a/src/backends/wayland/color_manager.cpp
++++ b/src/backends/wayland/color_manager.cpp
+@@ -117,6 +117,13 @@ static uint32_t kwinTFtoProtoTF(TransferFunction tf)
+     Q_UNREACHABLE();
+ }
+ 
++bool ColorManager::supportsColorDescription(const ColorDescription &color)
++{
++    const auto primaries = kwinPrimariesToProtoPrimaires(color.containerColorimetry());
++    return supportsTransferFunction(static_cast<wp_color_manager_v1_transfer_function>(kwinTFtoProtoTF(color.transferFunction())))
++        && (!primaries || supportsPrimaries(static_cast<wp_color_manager_v1_primaries>(*primaries)));
++}
++
+ static constexpr double s_primariesUnit = 1.0 / 1'000'000.0;
+ static constexpr double s_minLuminanceUnit = 1.0 / 10'000.0;
+ 
+@@ -294,10 +301,7 @@ ImageDescriptionListener::ImageDescriptionListener(wp_image_description_info_v1
+ constexpr wp_color_management_surface_feedback_v1_listener ColorSurfaceFeedback::s_listener = {
+     .preferred_changed = [](void *data, wp_color_management_surface_feedback_v1 *wp_color_management_surface_feedback_v1, uint32_t identity) {
+         const auto feedback = static_cast<ColorSurfaceFeedback *>(data);
+-        wp_image_description_v1 *img = wp_color_management_surface_feedback_v1_get_preferred_parametric(wp_color_management_surface_feedback_v1);
+-        auto listener = new ImageDescriptionListener(wp_image_description_v1_get_information(img));
+-        connect(listener, &ImageDescriptionListener::done, feedback, &ColorSurfaceFeedback::setPreferredColor);
+-        wp_image_description_v1_destroy(img);
++        feedback->requestPreferredColor();
+     },
+ };
+ // clang-format on
+@@ -306,6 +310,15 @@ ColorSurfaceFeedback::ColorSurfaceFeedback(wp_color_management_surface_feedback_
+     : m_feedback(feedback)
+ {
+     wp_color_management_surface_feedback_v1_add_listener(m_feedback, &s_listener, this);
++    requestPreferredColor();
++}
++
++void ColorSurfaceFeedback::requestPreferredColor()
++{
++    wp_image_description_v1 *img = wp_color_management_surface_feedback_v1_get_preferred_parametric(m_feedback);
++    auto listener = new ImageDescriptionListener(wp_image_description_v1_get_information(img));
++    connect(listener, &ImageDescriptionListener::done, this, &ColorSurfaceFeedback::setPreferredColor);
++    wp_image_description_v1_destroy(img);
+ }
+ 
+ ColorSurfaceFeedback::~ColorSurfaceFeedback()
+diff --git a/src/backends/wayland/color_manager.h b/src/backends/wayland/color_manager.h
+index be44103..c87f42e 100644
+--- a/src/backends/wayland/color_manager.h
++++ b/src/backends/wayland/color_manager.h
+@@ -25,6 +25,7 @@ public:
+     bool supportsFeature(wp_color_manager_v1_feature feature);
+     bool supportsPrimaries(wp_color_manager_v1_primaries primaries);
+     bool supportsTransferFunction(wp_color_manager_v1_transfer_function tf);
++    bool supportsColorDescription(const ColorDescription &color);
+ 
+     wp_color_manager_v1 *object() const;
+     wp_image_description_v1 *createImageDescription(const ColorDescription &color);
+@@ -87,6 +88,7 @@ Q_SIGNALS:
+ 
+ private:
+     static const wp_color_management_surface_feedback_v1_listener s_listener;
++    void requestPreferredColor();
+     void setPreferredColor(const std::shared_ptr<ColorDescription> &color);
+ 
+     wp_color_management_surface_feedback_v1 *const m_feedback;
+diff --git a/src/backends/wayland/wayland_layer.cpp b/src/backends/wayland/wayland_layer.cpp
+index 1bc003e..2f9ba23 100644
+--- a/src/backends/wayland/wayland_layer.cpp
++++ b/src/backends/wayland/wayland_layer.cpp
+@@ -41,7 +41,8 @@ WaylandLayer::WaylandLayer(WaylandOutput *output, OutputLayerType type, int zpos
+         const bool supportsMinFeatures = manager->supportsFeature(WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)
+             && manager->supportsFeature(WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES)
+             && manager->supportsFeature(WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES)
+-            && manager->supportsTransferFunction(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22);
++            && (manager->supportsTransferFunction(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22)
++                || manager->supportsTransferFunction(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ));
+         if (supportsMinFeatures) {
+             m_colorSurface = wp_color_manager_v1_get_surface(manager->object(), *m_surface);
+         }
+@@ -64,7 +65,8 @@ bool WaylandLayer::test() const
+     if (!isEnabled()) {
+         return true;
+     }
+-    if (!m_colorSurface && m_color != ColorDescription::sRGB) {
++    const auto manager = static_cast<WaylandOutput *>(m_output.get())->backend()->display()->colorManager();
++    if ((!m_colorSurface || !manager->supportsColorDescription(*m_color)) && m_color != ColorDescription::sRGB) {
+         return false;
+     }
+     if (offloadTransform() != OutputTransform::Kind::Normal) {
+@@ -100,9 +102,14 @@ void WaylandLayer::commit(PresentationMode presentationMode)
+     }
+     m_subSurface->setPosition(logicalTarget.topLeft());
+     if (m_colorSurface && m_color != m_previousColor) {
+-        const auto imageDescription = static_cast<WaylandOutput *>(m_output.get())->backend()->display()->colorManager()->createImageDescription(*m_color);
+-        wp_color_management_surface_v1_set_image_description(m_colorSurface, imageDescription, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+-        wp_image_description_v1_destroy(imageDescription);
++        const auto manager = static_cast<WaylandOutput *>(m_output.get())->backend()->display()->colorManager();
++        if (manager->supportsColorDescription(*m_color)) {
++            const auto imageDescription = manager->createImageDescription(*m_color);
++            wp_color_management_surface_v1_set_image_description(m_colorSurface, imageDescription, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
++            wp_image_description_v1_destroy(imageDescription);
++        } else {
++            wp_color_management_surface_v1_unset_image_description(m_colorSurface);
++        }
+         m_previousColor = m_color;
+     }
+     if (m_tearingControl) {
+diff --git a/src/backends/wayland/wayland_output.cpp b/src/backends/wayland/wayland_output.cpp
+index e435266..eaab924 100644
+--- a/src/backends/wayland/wayland_output.cpp
++++ b/src/backends/wayland/wayland_output.cpp
+@@ -139,7 +139,8 @@ WaylandOutput::WaylandOutput(const QString &name, WaylandBackend *backend)
+         const bool supportsMinFeatures = manager->supportsFeature(WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)
+             && manager->supportsFeature(WP_COLOR_MANAGER_V1_FEATURE_SET_PRIMARIES)
+             && manager->supportsFeature(WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES)
+-            && manager->supportsTransferFunction(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22);
++            && (manager->supportsTransferFunction(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22)
++                || manager->supportsTransferFunction(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ));
+         if (supportsMinFeatures) {
+             m_colorSurfaceFeedback = std::make_unique<ColorSurfaceFeedback>(wp_color_manager_v1_get_surface_feedback(manager->object(), *m_surface));
+             connect(m_colorSurfaceFeedback.get(), &ColorSurfaceFeedback::preferredColorChanged, this, &WaylandOutput::updateColor);
+@@ -190,7 +191,19 @@ WaylandOutput::~WaylandOutput()
+ void WaylandOutput::updateColor()
+ {
+     const auto &preferred = m_colorSurfaceFeedback->preferredColor();
+-    const auto tf = TransferFunction(TransferFunction::gamma22, preferred->transferFunction().minLuminance, preferred->transferFunction().maxLuminance);
++    const auto manager = m_backend->display()->colorManager();
++    const auto &preferredTf = preferred->transferFunction();
++    if (preferredTf.type == TransferFunction::PerceptualQuantizer
++        && !manager->supportsTransferFunction(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ)) {
++        return;
++    }
++    if (preferredTf.type != TransferFunction::PerceptualQuantizer
++        && !manager->supportsTransferFunction(WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22)) {
++        return;
++    }
++    const auto tf = preferredTf.type == TransferFunction::PerceptualQuantizer
++        ? preferredTf
++        : TransferFunction(TransferFunction::gamma22, preferredTf.minLuminance, preferredTf.maxLuminance);
+     State next = m_state;
+     next.colorDescription = std::make_shared<ColorDescription>(ColorDescription{
+         preferred->containerColorimetry(),

@@ -5,8 +5,8 @@ import java.io.File
 
 internal class KwinPackages(private val assets: AssetManager) {
     private val packageNames = setOf("kwin-common", "kwin-data", "kwin-wayland", "libkwin6")
-    private val previousVersions = setOf("4:6.6.7-0ubuntu0.1", "4:6.6.7-0ubuntu0.1+droiddeck1", "4:6.6.7-0ubuntu0.1+droiddeck1+asl1", "4:6.6.7-0ubuntu0.1+droiddeck1+asl2", "4:6.6.7-0ubuntu0.1+droiddeck1+asl3")
-    private val version = "4:6.6.7-0ubuntu0.1+droiddeck1+asl4"
+    private val previousVersions = setOf("4:6.6.7-0ubuntu0.1", "4:6.6.7-0ubuntu0.1+droiddeck1", "4:6.6.7-0ubuntu0.1+droiddeck1+asl1", "4:6.6.7-0ubuntu0.1+droiddeck1+asl2", "4:6.6.7-0ubuntu0.1+droiddeck1+asl3", "4:6.6.7-0ubuntu0.1+droiddeck1+asl4")
+    private val version = "4:6.6.7-0ubuntu0.1+droiddeck1+asl5"
     private val assetNames = assets.list("runtime/kwin").orEmpty().filter { it.endsWith(".deb") }.sorted()
 
     private val cachePath = "var/cache/asl-kwin"

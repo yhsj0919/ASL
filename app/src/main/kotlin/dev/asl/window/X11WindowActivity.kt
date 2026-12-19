@@ -452,6 +452,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
             val directory = runtime.x11RuntimeDirectory(displayNumber)
             if (!compositorStarted) {
                 renderer.nativeSetSessionDpi(dpi)
+                if (this is DesktopSessionActivity) display?.let(renderer::configureDesktopHdr)
                 if (graphicsBackend == GraphicsBackend.MALIBRIDGE) renderer.nativeSetZeroCopy(true)
                 renderer.nativeStartWithSurface(holder.surface, directory.path, null, null, applicationInfo.nativeLibraryDir, true)
                 renderer.nativeSetRenderOnCommit(true)

@@ -1,9 +1,11 @@
 {
-    "revision":  "c6169cba808d82f4d247b00bf01827506c1db54d",
-    "patches":  {
-                    "asl-native-verified-baseline.patch":  "13aa29ae2ffcf942b4bba539bef05f7250aeeadb3ff93f7476eb590a06324132",
-                    "asl-dmabuf-gpu-acquire.patch":  "d168287c5de1c55d0e43c1241c57c43f2c91e3c1338a726d7dc11dc2ceaac832",
-                    "asl-compositor-lifetime.patch":  "db0206bec6ff2d6df0d19e58bf66a9cde922520b6e44283e3fdc1924de4d6b1e"
-                },
-    "library":  "8e2ee7c14a815c7e25d3859776ffa8ebe6ebf23ccb7d7abfba8db7dab092e2c4"
+  "revision": "c6169cba808d82f4d247b00bf01827506c1db54d",
+  "patches": {
+    "asl-native-verified-baseline.patch": "13aa29ae2ffcf942b4bba539bef05f7250aeeadb3ff93f7476eb590a06324132",
+    "asl-dmabuf-gpu-acquire.patch": "d168287c5de1c55d0e43c1241c57c43f2c91e3c1338a726d7dc11dc2ceaac832",
+    "asl-compositor-lifetime.patch": "db0206bec6ff2d6df0d19e58bf66a9cde922520b6e44283e3fdc1924de4d6b1e",
+    "asl-hdr-sdr-fallback.patch": "c9db09d88a7895dc1fba10798d07b9c097fe965b5d25bd05737431f0c36ca255",
+    "asl-display-p3-sdr.patch": "4850be7c4132ed7fb6ce58b4cdf8ef0cb2715fe18f5ca466b2d056f27f1d4b22"
+  },
+  "library": "8f235031adfd7e5046d124f5111558277f6ebdf3de61380f9d87d03f13268552"
 }

@@ -14,6 +14,12 @@ public final class WaylandCompositor {
     public static native void nativeSetOutputRefreshRate(float hz);
     public static native void nativeSetRenderOnCommit(boolean enabled);
     public static native void nativeSetZeroCopy(boolean enabled);
+    public static native void nativeSetHdrRequest(int mode, String source, boolean dxvkHdr, boolean zeroCopyForced);
+    public static native void nativeSetHdrDisplay(int displayId, String name, String formats, boolean hdr10,
+            float maxLuminance, float maxAverageLuminance, float minLuminance,
+            boolean hdrSdrRatioAvailable, float hdrSdrRatio, int apiLevel);
+    public static native void nativeSetHdrOutput(boolean enabled);
+    public static native void nativeSetWideColorOutput(boolean enabled);
     public static native void nativeVsync(long nanos);
     public static native void nativeSetCursorComposite(boolean enabled);
     public static native void nativeSendPointer(int action, int x, int y);

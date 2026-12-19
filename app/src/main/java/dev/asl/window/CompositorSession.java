@@ -91,6 +91,23 @@ public final class CompositorSession implements AutoCloseable {
         call(method("nativeSetOutputRefreshRate", float.class), hz);
     }
 
+    public void configureDesktopHdr(android.view.Display display) {
+        var hdr = display.getHdrCapabilities();
+        var types = hdr.getSupportedHdrTypes();
+        boolean hdr10 = java.util.Arrays.stream(types).anyMatch(
+                type -> type == android.view.Display.HdrCapabilities.HDR_TYPE_HDR10);
+        boolean ratioAvailable = display.isHdrSdrRatioAvailable();
+        call(method("nativeSetHdrDisplay", int.class, String.class, String.class, boolean.class,
+                        float.class, float.class, float.class, boolean.class, float.class, int.class),
+                display.getDisplayId(), display.getName(), java.util.Arrays.toString(types), hdr10,
+                hdr.getDesiredMaxLuminance(), hdr.getDesiredMaxAverageLuminance(), hdr.getDesiredMinLuminance(),
+                ratioAvailable, ratioAvailable ? display.getHdrSdrRatio() : 1f, android.os.Build.VERSION.SDK_INT);
+        call(method("nativeSetHdrRequest", int.class, String.class, boolean.class, boolean.class),
+                hdr10 ? 1 : 0, "Android desktop display", false, false);
+        call(method("nativeSetHdrOutput", boolean.class), hdr10);
+        call(method("nativeSetWideColorOutput", boolean.class), display.isWideColorGamut());
+    }
+
     public void nativeSetZeroCopy(boolean enabled) {
         call(method("nativeSetZeroCopy", boolean.class), enabled);
     }

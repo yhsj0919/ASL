@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
 $patchDir = "$repo/dependencies/patches/native"
-$patches = @("asl-native-verified-baseline.patch", "asl-dmabuf-gpu-acquire.patch", "asl-compositor-lifetime.patch")
+$patches = @("asl-native-verified-baseline.patch", "asl-dmabuf-gpu-acquire.patch", "asl-compositor-lifetime.patch", "asl-hdr-sdr-fallback.patch", "asl-display-p3-sdr.patch")
 $revision = 'c6169cba808d82f4d247b00bf01827506c1db54d'
 if (!$OutputRoot) {
     $OutputRoot = "$repo/app/src/main/jniLibs/arm64-v8a"

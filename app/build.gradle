@@ -48,6 +48,8 @@ def compositorPatches = [
     "asl-native-verified-baseline.patch",
     "asl-dmabuf-gpu-acquire.patch",
     "asl-compositor-lifetime.patch",
+    "asl-hdr-sdr-fallback.patch",
+    "asl-display-p3-sdr.patch",
 ].collect { rootProject.file("dependencies/patches/native/$it") }
 def verifyOrdinaryCompositor = tasks.register("verifyOrdinaryCompositor") {
     inputs.files(compositorInputs, compositorLibrary, compositorPatches)
