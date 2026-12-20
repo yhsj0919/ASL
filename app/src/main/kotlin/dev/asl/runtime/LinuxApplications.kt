@@ -133,19 +133,38 @@ internal fun defaultsToSandboxCompatibility(root: File, command: List<String>): 
         "vivaldi", "vivaldi-stable", "vivaldi-snapshot",
     )) return true
 
-    val paths = if (executable.startsWith('/')) listOf(executable)
-        else listOf("/usr/local/bin/$executable", "/usr/bin/$executable", "/bin/$executable")
-    val entry = paths.asSequence().map { File(root, it.removePrefix("/")) }
-        .firstOrNull { it.isFile && it.canExecute() } ?: return false
-    val directory = try {
-        val resolved = entry.toPath().toRealPath()
-        if (!resolved.startsWith(root.toPath().toRealPath())) return false
-        resolved.parent.toFile()
-    } catch (_: java.io.IOException) {
-        return false
-    }
+    val directory = executableDirectory(root, executable) ?: return false
     // Packaged Chromium apps can have a symlink to a launcher beside the browser resources.
     return File(directory, "chrome_100_percent.pak").isFile &&
         File(directory, "resources.pak").isFile &&
-        File(directory, "browser_crashpad_handler").isFile
+        (File(directory, "browser_crashpad_handler").isFile ||
+            File(directory, "chrome_crashpad_handler").isFile)
+}
+
+private fun executableDirectory(root: File, executable: String): File? {
+    val paths = if (executable.startsWith('/')) listOf(executable)
+        else listOf("/usr/local/bin/$executable", "/usr/bin/$executable", "/bin/$executable")
+    val entry = paths.asSequence().map { File(root, it.removePrefix("/")) }
+        .firstOrNull { it.isFile && it.canExecute() } ?: return null
+    return try {
+        val resolved = entry.toPath().toRealPath()
+        if (!resolved.startsWith(root.toPath().toRealPath())) return null
+        resolved.parent.toFile()
+    } catch (_: java.io.IOException) {
+        return null
+    }
+}
+
+internal fun chromiumDesktopImeArguments(
+    root: File, command: List<String>, options: List<String>,
+): List<String> {
+    val index = launchExecutableIndex(command) ?: return emptyList()
+    val arguments = command.drop(index + 1).takeWhile { it != "--" } + options.takeWhile { it != "--" }
+    if (arguments.any { it == "--disable-wayland-ime" ||
+            it == "--ozone-platform" || it.startsWith("--ozone-platform=") }) return emptyList()
+    if (!defaultsToSandboxCompatibility(root, command)) return emptyList()
+    return listOf("--ozone-platform=wayland", "--enable-wayland-ime", "--wayland-text-input-version=3",
+        "--force-renderer-accessibility").filter { flag ->
+        arguments.none { it.substringBefore('=') == flag.substringBefore('=') }
+    }
 }

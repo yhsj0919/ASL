@@ -84,7 +84,7 @@ class MainActivity : ComponentActivity() {
 private fun SetupScreen(runtime: UbuntuRuntime, onReady: () -> Unit) {
     val upgrading = remember { runtime.installed }
     val steps = remember { if (upgrading) runtime.upgradeSteps else runtime.installSteps }
-    var attempt by remember { mutableIntStateOf(if (upgrading && steps.all { it == InstallStep.FFMPEG || it == InstallStep.XWAYLAND || it == InstallStep.KWIN || it == InstallStep.KEYRING }) 1 else 0) }
+    var attempt by remember { mutableIntStateOf(if (upgrading && steps.all { it == InstallStep.FFMPEG || it == InstallStep.XWAYLAND || it == InstallStep.KWIN || it == InstallStep.KEYRING || it == InstallStep.NPM }) 1 else 0) }
     var step by remember { mutableStateOf(steps.first()) }
     var download by remember { mutableStateOf<UbuntuDownloadProgress?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current

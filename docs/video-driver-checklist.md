@@ -1127,3 +1127,13 @@ SDR 同版本 A/B：同一隔离 APK、同一官方 ARM64 Chrome 159 临时配�
 黑位与新版包：KWin 感知色彩转换会把黑位对齐到目标最小亮度。ASL 现在在 surface preferred description 公布 PQ 信号下限 0.005 nit，由 Android 呈现阶段应用面板黑位；物理输出描述仍用真实面板亮度。原版 Chrome 159 同图复测黑、白恢复 #000000/#FFFFFF，12 个灰阶保持严格递增；彩色色块最大单通道差 2，最暗灰阶最大差 9，未宣称逐像素一致。完整 KWin 四个 asl5 Debian 运行包构建并核对哈希。隔离 APK 的既有环境升级完成，四包均为 4:6.6.7-0ubuntu0.1+droiddeck1+asl5、hold ok installed。该环境用无 Vulkan 实验参数的官方 Chrome 159 复测 TestUFO P3 126,130 个超 sRGB 像素，同屏红色采样 RGB(255,1,4)，SurfaceFlinger 的输入与物理输出均为 Display-P3。随后播放本地 10 位 AV1，Chrome 提交 MaxCLL 420 nit、Android 内屏遥测达到 2.068966。TestUFO HDR 色块限制仍按网页行为记录，未作为实际设备能力验收的条件。
 
 正式 APK 覆盖验收：ASL-v0.1.20-HDR-WCG.apk SHA-256 4ec2abb0df9b95cc61fa92730c7bfc6c803b8f330f540fbe3e9a0659dc251ca8，与原装签名一致，使用 install -r 覆盖用户 0，原 ceDataInode 1089226、deDataInode 1089242 均保留。正式 KDE 正常启动，四个 KWin 运行包都更新到 asl5。临时解包的官方 Chrome 159 在正式会话的 TestUFO P3 画布生成 113,618 个超 sRGB 像素，Android 实际 Display-P3 层的红块读回 RGB(255,1,4)。使用标准 Wayland 客户端在同一正式会话提交 420/203 nit、10 位 XRGB2101010，ASL 申请 2.1×，本轮在提亮过程中采得内屏 1.813×，验证正式 APK 的实际 HDR 能力。正式会话临时 Chrome 159 的 AV1 对照这一轮仅发送 203 nit，未复现隔离 Chrome 159 的 2.069×，所以正式环境的浏览器视频 HDR 未作通过结论。用户已明确不要求测试页实际绘出 HDR 色块。未发布或推送。
+
+### 正式构建 49 的优酷 4K HEVC 倍速复查
+
+重新从 KDE 启动正式 Chrome 158 并打开同一优酷主片。网页仍可报 0502-36103，重建后可取得 1920×808/816 H.264 而未取得可供对照的新 4K HEVC 流。Chrome 所报为 VaapiVideoDecoder，宿主为 c2.xring.avc.decoder。原 4K HEVC 记录中的最后结果仍是播放器停止，未发现接管的软件视频解码器。
+
+本地对照使用同分辨率 3840×1616、HEVC Main、25 fps、带 B 帧、300 帧样本。正式 Chrome 普通配置直接播放时，1× 掉 3/300，3× 掉 94/300，均完成。打开通用 LIBVA_TRACE 的临时测试配置复测直接播放，分别掉 3/300 和 93/300；累计 vaBeginPicture、vaRenderPicture、vaEndPicture 各 600 次，vaSyncSurface 与 vaExportSurfaceHandle 各 49 次，已捕获的返回码均为 VA_STATUS_SUCCESS。临时配置不改变原 Chrome 用户资料。
+
+用同一分片 MP4 经 MSE 投喂，1× 掉 2/300，3× 掉 97/300，均完成。两轮玄戒 c2.xring.hevc.decoder 均交付 300 个 NV12 缓冲，ASL 转写计数为 300，busy、limit、layout 都为 0。Chrome 媒体日志确认 3× 仍是 VaapiVideoDecoder 且 kIsPlatformVideoDecoder=true。掉帧为 Chrome 的播放质量统计，未测量 Android 实际上屏。由于重试未恢复原 4K 流，未复现原错误的 VA 失败返回码，未归因到特定驱动层，未更改或装机部署驱动。
+
+- v0.2.2 保留已验收驱动制品。此项随 Mesa/PanVK 和相关组件的上游更新复测，ASL 专有兼容修补继续以可单独追踪的补丁维护。

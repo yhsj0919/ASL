@@ -23,6 +23,9 @@ start_desktop() {
     export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma- KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
     export XDG_CONFIG_DIRS="$HOME/.config/asl-kde-defaults:${XDG_CONFIG_DIRS:-/etc/xdg}"
     export QT_QPA_PLATFORM=wayland
+    # Let GTK select the input module for its actual display backend.
+    export GTK_IM_MODULE=
+    dbus-update-activation-environment GTK_IM_MODULE
     export ASL_NESTED_CLIPBOARD=1
     if [ -n "${IBUS_ADDRESS:-}" ] && [ -x /usr/libexec/ibus-ui-gtk3 ]; then
         # Use the ASL engine already running on the session's private IBus bus.
@@ -42,6 +45,17 @@ EOF
 InputMethod=$input_config/ibus-wayland.desktop
 VirtualKeyboardEnabled=true
 EOF
+        # KWin gives the user config precedence over these session defaults.
+        # Keep the Android keyboard bridge enabled when no other input method is selected.
+        input_method=$(kreadconfig6 --file kwinrc --group Wayland --key InputMethod)
+        case "$input_method" in
+            ""|/run/asl-wayland-*/asl-kde-input/ibus-wayland.desktop)
+                if [[ -n "$input_method" ]]; then
+                    kwriteconfig6 --file kwinrc --group Wayland --key InputMethod --delete
+                fi
+                kwriteconfig6 --file kwinrc --group Wayland --key VirtualKeyboardEnabled true
+                ;;
+        esac
         export XDG_CONFIG_DIRS="$input_config:${XDG_CONFIG_DIRS:-/etc/xdg}"
     fi
     export XDG_DATA_DIRS="/opt/asl-desktop/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
@@ -154,6 +168,16 @@ PY
                 --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled "<true>" >/dev/null ||
                 echo "ASL could not enable desktop accessibility" >&2
         fi
+        (
+            for ((attempt=0; attempt<45; attempt++)); do
+                if qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript \
+                        /opt/asl-x11/desktop-ime-geometry.js asl-ime-geometry >/dev/null 2>&1; then
+                    qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.start >/dev/null 2>&1
+                    break
+                fi
+                sleep 0.2
+            done
+        ) &
         (
             IFS=: read -ra locations <<< "${XDG_DATA_HOME:-$HOME/.local/share}:$XDG_DATA_DIRS"
             for location in "${locations[@]}"; do

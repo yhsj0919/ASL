@@ -889,7 +889,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
                 val serial = clickSerial
                 postDelayed({
                     if (serial == clickSerial) {
-                        if (ibusNativeFocus) {
+                        if (ibusNativeFocus && desktopHit == "yes") {
                             desktopHit = "yes"
                             keyboardRequested = true
                         } else if (desktopHit == null) {
@@ -910,7 +910,7 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
                 editableHitConfirmed = true
                 keyboardRequested = true
                 if (textFocused) post(showKeyboard)
-            } else if (result == "unknown") {
+            } else if (result == "unknown" || (desktopSession && textFocused && result == "no")) {
                 if (!editableHitRetried) {
                     editableHitRetried = true
                     postDelayed({

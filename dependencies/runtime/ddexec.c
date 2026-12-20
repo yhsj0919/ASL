@@ -290,16 +290,50 @@ static const char *guest_path(const char *root, const char *path) {
     return path[n] == '/' ? path + n : 0;
 }
 
+/* Android user 0 exposes one private directory under both data path prefixes. */
+static const char *guest_root_path(const char *root, const char *path) {
+    const char *mapped = guest_path(root, path);
+    if (mapped) return mapped;
+    const char old_prefix[] = "/data/data/";
+    const char user_prefix[] = "/data/user/0/";
+    size_t i = 0;
+    while (user_prefix[i] && root[i] == user_prefix[i]) i++;
+    size_t j = 0;
+    while (old_prefix[j] && path[j] == old_prefix[j]) j++;
+    if (!user_prefix[i] && !old_prefix[j]) return guest_path(root + i, path + j);
+    i = j = 0;
+    while (old_prefix[i] && root[i] == old_prefix[i]) i++;
+    while (user_prefix[j] && path[j] == user_prefix[j]) j++;
+    if (!old_prefix[i] && !user_prefix[j]) return guest_path(root + i, path + j);
+    return 0;
+}
+
+// Copy a colon-separated certificate directory list, mapping only Guest-root entries.
+static void copy_guest_ca_dirs(char *out, char *dirs, const char *root) {
+    for (char *entry = dirs;;) {
+        char *end = entry;
+        while (*end && *end != ':') end++;
+        int more = *end == ':';
+        *end = 0;
+        const char *mapped = guest_root_path(root, entry);
+        const char *source = mapped ? mapped : entry;
+        while (*source) *out++ = *source++;
+        if (!more) break;
+        *out++ = ':';
+        entry = end + 1;
+    }
+    *out = 0;
+}
 static void dispatch_static(const char *path, char **args, long nargs, char **envp, long nenv) {
     const char *mapper = env_get(envp, "DDNATV_STATIC_MAPPER");
     const char *root = env_get(envp, "DDNATV_ROOT");
     if (!mapper || !root || !*root) return;
-    const char *target = guest_path(root, path);
+    const char *target = guest_root_path(root, path);
     if (!target) return;
 
     char cwd[4096];
     long status = sys6(SYS_getcwd, (long)cwd, sizeof(cwd), 0, 0, 0, 0);
-    const char *workdir = status > 0 ? guest_path(root, cwd) : 0;
+    const char *workdir = status > 0 ? guest_root_path(root, cwd) : 0;
     if (!workdir) workdir = "/";
 
     const char *binds = env_get(envp, "DDNATV_BINDS");
@@ -339,10 +373,36 @@ static void dispatch_static(const char *path, char **args, long nargs, char **en
     count = 0;
     const char *preload = env_get(envp, "LD_PRELOAD");
     const char *library_path = env_get(envp, "LD_LIBRARY_PATH");
+    const char *ca_file = env_get(envp, "SSL_CERT_FILE");
+    const char *ca_dir = env_get(envp, "SSL_CERT_DIR");
     for (long i = 0; i < nenv; i++) {
         if ((preload && envp[i] + sizeof("LD_PRELOAD") == preload) ||
             (library_path && envp[i] + sizeof("LD_LIBRARY_PATH") == library_path))
             continue;
+        const char *ca = 0;
+        if (ca_file && envp[i] + sizeof("SSL_CERT_FILE") == ca_file) ca = ca_file;
+        if (ca_dir && envp[i] + sizeof("SSL_CERT_DIR") == ca_dir) ca = ca_dir;
+        if (ca && ca == ca_dir) {
+            size_t key = (size_t)(ca - envp[i]), length = slen(ca) + 1;
+            char *dirs = __builtin_alloca(length);
+            char *setting = __builtin_alloca(key + length);
+            for (size_t j = 0; j < key; j++) setting[j] = envp[i][j];
+            for (size_t j = 0; j < length; j++) dirs[j] = ca[j];
+            copy_guest_ca_dirs(setting + key, dirs, root);
+            environment[count++] = setting;
+            continue;
+        }
+        if (ca) {
+            const char *guest = guest_root_path(root, ca);
+            if (guest) {
+                size_t key = (size_t)(ca - envp[i]), value = slen(guest) + 1;
+                char *setting = __builtin_alloca(key + value);
+                for (size_t j = 0; j < key; j++) setting[j] = envp[i][j];
+                for (size_t j = 0; j < value; j++) setting[key + j] = guest[j];
+                environment[count++] = setting;
+                continue;
+            }
+        }
         environment[count++] = envp[i];
     }
     if (nargs > 0 && args[0]) {

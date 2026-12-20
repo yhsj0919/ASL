@@ -65,9 +65,12 @@ internal object DesktopLaunchSettings {
                 if (!line.startsWith("Exec=")) return@map line
                 val command = splitLaunchArguments(line.substringAfter('='))?.takeIf { it.isNotEmpty() }
                     ?: return@map line
-                val configured = ApplicationLauncher.commandFor(
-                    context, app, command, arguments = options,
+                val inputOptions = chromiumDesktopImeArguments(root, command, options)
+                val launchCommand = ApplicationLauncher.commandFor(
+                    context, app, command, arguments = inputOptions + options,
                 )
+                val configured = if (inputOptions.isEmpty()) launchCommand else
+                    listOf("/usr/bin/env", "ACCESSIBILITY_ENABLED=1") + launchCommand
                 val result = if (software) listOf(
                     "/usr/bin/env", "-u", "GALLIUM_DRIVER", "-u", "MESA_LOADER_DRIVER_OVERRIDE",
                     "-u", "ASL_MALIBRIDGE_WSI_SYNC", "LIBGL_ALWAYS_SOFTWARE=1",

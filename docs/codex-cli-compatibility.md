@@ -167,3 +167,43 @@ Cherry Studio 与 Chatbox 未配置 API 密钥，也未发送模型请求。Code
 
 - GitHub v0.2.0 正式 APK 发布后，平板上的 v0.1.22 设置齿轮显示「有新版本」，关于页显示 v0.2.0。点击下载更新，经小米浏览器下载 90,430,891 字节，设备 Sha256 与 GitHub 资产一致。
 - 从浏览器交给系统安装器确认覆盖，安装器显示 0.1.22 → 0.2.0。升级后正式用户 CE/DE 数据目录标识均保持一致，原 Ubuntu 运行时进入就绪状态，设置齿轮清除更新提示。
+
+## 浏览器授权的 token 交换对照
+
+- 真机真实回调到达 Codex，本地错误页显示 token_exchange_failed。用桌面版随包静态 ELF、临时配置和无效测试码复现发送失败。相同 Ubuntu 内 curl 空 POST 到 token 端点收到 HTTP 400。
+- 本机透明 CONNECT 对照解析出 IPv4/IPv6，通过 IPv4 建立 TCP，记录到客户端、服务端握手记录，最终无效测试码收到 HTTP 401。该对照不终止 TLS。显式静态路径映射进一步捕获到 Android 宿主形式 SSL_CERT_FILE 在 Guest 内产生 ENOENT。用同一 Ubuntu CA 的 Guest 路径后，直连也收到 HTTP 401。
+- 通用静态 ELF 分派将本 Ubuntu 根内的单一路径 SSL_CERT_FILE 和 SSL_CERT_DIR 转回 Guest 路径。隔离 APK 的原生启动器已用继承的 CA 设置通过无效测试码的直连验证。未使用真实账号凭据，未覆盖正式环境。
+
+隔离 APK 从普通 Bash 启动的最终回归使用与正式平板一致的 ELF（SHA-256 8258eb0e4ebc1e36afd199f9f043b3b7c81fd3bbd164f497838d5a3c0566c8a5）。沿用继承的 CA 设置，无代理直连，假授权码收到 HTTP 401。此项验证网络交换到达服务端，真实账号和 Electron 窗口端到端登录尚未验收。
+
+## Ubuntu npm 生命周期兼容
+
+- 构建 32 的隔离 Ubuntu 原先未安装 Node.js 或 npm。从 Ubuntu 软件源安装后得到 Node.js 22.22.1 和 npm 9.2.0。npm 9 在后台运行无网络的最小 postinstall 时也复现 Exit handler never called。Claude Code 2.1.353 使用 npm 9 的前台执行模式通过，普通 Node 子进程的 pipe 和 inherit 均收到 exit 和 close。
+- 固定同一 Node.js、缓存和 Claude Code 版本时，npm 9 失败，npm 10.9.4 完成安装及 CLI 启动。处理采用 npm 版本升级，未改通用子进程或静态 ELF 代码。
+- npm 10.9.4 上游 registry 制品使用 dependencies/runtime/build-npm-deb.py 打包为 npm_10.9.4+asl1_all.deb。首次初始化接入同一包，已有环境只升级检测到的旧版 npm。隔离 APK 覆盖升级通过，原命令 npm install -g @anthropic-ai/claude-code 安装成功，/usr/bin/claude 可显示版本及帮助。原 Codex 图标使用无效授权码得到 token HTTP 401。
+
+- 独立包名 dev.asl.npmfirstqa 在小米平板完成完整首次初始化。Node.js 22.22.1 来自 Ubuntu 软件源，npm 10.9.4+asl1 来自随包 Debian 资产。原命令安装 Claude Code 2.1.353 成功。Codex 原图标的无效码 401 在使用同一 npm 包的隔离覆盖升级环境验收。
+- 隔离 KDE 实际触发 GNOME 密钥环新建提示，点击密码和确认框均记录 focus=false、hit no，Android 不弹键盘。取消提示后，同会话 Konsole 点击记录 focus=true、hit yes 并显示键盘。没有创建密钥环。Codex 编辑区未完成隔离真机复现。
+
+- KDE 键盘补充定位：隔离 gcr-prompter 密码框在 AT-SPI 标为 editable，点击后可见 focused。对话框实际居中，AT-SPI 的 SCREEN 与 WINDOW 坐标却都以 (0, 0) 为原点，导致按桌面绝对坐标命中时返回 no。临时让隔离 D-Bus 激活的 GTK 对话框使用 Wayland 输入模块，收起键盘后点密码框可以再次唤起，但点提示文字也会唤起。当前 Kotlin KDE 的 IBus native focus 兜底会在仍有焦点时把命中设为 yes。两项都需处理，隔离对照未写入正式构建。
+
+- 隔离 KDE 的 KWin 活动窗口 PID 与 gcr-prompter 一致，客户区为 (330, 328, 702, 233)，AT-SPI 报告同一窗口为 (0, 0, 702, 233)。隔离候选 APK 构建 38 按 PID、尺寸校验后转换坐标，并取消仅凭持续 IBus 焦点强制命中。实测密码框 yes/键盘显示、提示文字 no/键盘隐藏、确认框 yes/键盘显示，Konsole yes/键盘显示。
+- 正式构建 32 已登录 Codex 的实际主编辑区经用户授权做无输入点击，记录 focus=true、hit no，Android 未弹键盘。隔离 Codex 登录前的 API 输入框在默认、显式 Wayland IME 及 X11 对照中均未通过，且该控件的记录为 focus=false，不能代替已登录编辑区。构建 38 未覆盖正式环境。
+
+- 正式已登录 Codex 的只读 AT-SPI 对照只观察到外层 frame，未观察到编辑节点。在隔离 KDE 用渲染器无障碍对照得到 API 输入框的真实 EDITABLE/FOCUSED 节点。该 Electron 窗口 frame 为 (136,52,1092,760)，document-web 为 (340,130,2730,1900)。混合坐标变换按 document-web 原点修正后，隔离构建 39 实测点击 API 输入框由 hit no 变成 hit yes。该登录前控件仍没有可提交的 IBus/Wayland 焦点，所以没有弹键盘。正式主编辑区此前记录 focus=true，不能以登录前控件代替回归。隔离构建 39 同一 Codex 浏览器无效码回调再次得到 token HTTP 401。
+
+- KDE 通用 Chromium 启动配置复用已有 Chromium 家族识别。显式选择 Ozone 的应用以及禁用 Wayland IME 的应用保持其原有选择。隔离从 Codex 正常入口启动时确认 text-input-v3 可建立连接。构建 43 的冷启动首次点击登录输入框命中且弹键盘，点空白不误弹；构建 40 已用 Android 软键盘输入无效字符并确认上屏，未提交。构建 43 Codex 无效码回调仍收到 HTTP 401。KWallet 密码框同构建弹键盘，测试后取消。
+- Chrome 本地输入页暴露的文档像素高度小于按整个浏览器外框比例推导的高度，因为浏览器工具栏不属于页面。构建 45 按桌面 DPI 换算该情况，小米平板从正常任务栏图标启动后，地址栏和本地 HTML 输入框均弹键盘，收起后点空白不误弹，再点输入框可复弹。正式已登录 Codex 主编辑区仍待候选验收，未覆盖正式构建。
+
+- 正式构建 46 已原位覆盖安装并切回平板主用户，保留数据。用户在原有登录会话中确认 Codex 主编辑区已可用。未发版。
+- Chatbox 的 Electron 安装目录使用 chrome_crashpad_handler，已补进通用 Chromium 包识别。隔离构建 47 构建成功，Android 拒绝了覆盖安装（INSTALL_FAILED_USER_RESTRICTED），主输入框仍待真机验收。
+
+- 隔离构建 47 上 Chatbox 与 Konsole 都能命中编辑区，但 KWin 用户配置的 VirtualKeyboardEnabled=false 覆盖会话默认值，ibus-ui-gtk3 未启动。只切换该键并重启隔离 KDE 后，输入服务启动，Android 软键盘在 Konsole 弹出，按下 a 后确实上屏。构建 48 已实测会话启动自动修复这个旧值，并保留用户另选的输入法。Chatbox 真实编辑框和正式包仍待验收。
+
+- 构建 48 隔离 Chatbox 从正常入口启动后，经托盘菜单显示主窗。主输入框能弹键盘，软键盘的 a 实际进入测试草稿，点击页面空白未弹。编辑框偏右有一次未命中，点文字附近能复弹。构建 49 正式签名包已原位安装到平板主用户并保留数据，未发布。
+
+- 正式构建 49 新建 KDE 会话时启动了 ibus-ui-gtk3。由 KDE 正常入口新开 Konsole，实测轻触弹键盘、通过 Android 软键盘键入 a 并在终端确认上屏。收起后点桌面空白保持隐藏，重新点终端能够再次弹出。已删除试输字符，没有执行终端命令。
+
+- v0.2.2 发布前在隔离 KDE 重新从 Codex 图标发起登录。浏览器加载授权页，无效测试码的本地回调为 HTTP 200，token 端按预期返回 401，无连接错误。API 输入框首次与收起后均可弹出 Android 键盘，点空白不误弹。未使用生产凭据。
+
+- v0.2.2 构建 50 签名 APK 在主用户覆盖安装成功，保留原数据。正式 KDE 的 Konsole 轻触弹键盘，测试字符 a 正常上屏，收起后点桌面空白不弹，再点终端可复弹。

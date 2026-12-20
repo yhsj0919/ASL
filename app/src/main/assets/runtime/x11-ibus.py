@@ -139,6 +139,23 @@ try:
         scale = int(os.environ.get("ASL_X11_DPI", "96")) / 96
         desktop_extent = (width / scale, height / scale)
 
+    active_geometry = None
+    if desktop_extent:
+        geometry_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        geometry_interface = Gio.DBusNodeInfo.new_for_xml(
+            '<node><interface name="dev.asl.DesktopGeometry"><method name="Changed">'
+            + '<arg type="i" direction="in"/>' * 5 + '</method></interface></node>'
+        ).interfaces[0]
+
+        def geometry_changed(_bus, _sender, _path, _iface, _method, params, invocation):
+            global active_geometry
+            active_geometry = params.unpack()
+            invocation.return_value(None)
+
+        geometry_bus.register_object("/dev/asl/DesktopGeometry", geometry_interface, geometry_changed)
+        geometry_name = Gio.bus_own_name_on_connection(
+            geometry_bus, "dev.asl.DesktopGeometry", Gio.BusNameOwnerFlags.NONE, None, None)
+
     def editable_at(fx, fy):
         desktop = Atspi.get_desktop(0)
         if desktop is None:
@@ -196,8 +213,14 @@ try:
                     sx = bounds.width / extent.width
                     sy = bounds.height / extent.height
                     if abs(sx - sy) < 0.05:
-                        x = extent.x + int((x - extent.x) * sx)
-                        y = extent.y + int((y - extent.y) * sy)
+                        x = bounds.x + int((x - extent.x) * sx)
+                        y = bounds.y + int((y - extent.y) * sy)
+                    elif desktop_extent and abs(sx - scale) < 0.15 and 1 < sy <= scale:
+                        # A browser page is smaller than its frame because the toolbar is outside it.
+                        x, y = int(x * scale), int(y * scale)
+                    if not (bounds.x <= x < bounds.x + bounds.width and
+                            bounds.y <= y < bounds.y + bounds.height):
+                        return False
             states = node.get_state_set()
             if states is None or states.contains(Atspi.StateType.DEFUNCT):
                 return False
@@ -220,7 +243,8 @@ try:
                 child = node.get_child_at_index(index)
                 if child is None:
                     continue
-                page = child.get_role() == Atspi.Role.PAGE_TAB
+                child_role = child.get_role()
+                page = child_role == Atspi.Role.PAGE_TAB
                 if page:
                     child_states = child.get_state_set()
                     if child_states is None or not child_states.contains(Atspi.StateType.SELECTED):
@@ -231,7 +255,8 @@ try:
                     bounds = None
                 # An accessibility container can group editor components
                 # without publishing its own rectangle.
-                if page or not bounds or bounds.width <= 0 or bounds.height <= 0 or child.contains(x, y, coords):
+                if (page or child_role == Atspi.Role.DOCUMENT_WEB or not bounds or
+                        bounds.width <= 0 or bounds.height <= 0 or child.contains(x, y, coords)):
                     if hit(child, depth + 1, x, y, coords, extent, require_focus):
                         return True
             return False
@@ -258,6 +283,14 @@ try:
                         continue
                     if desktop_extent:
                         x, y = int(fx * desktop_extent[0]), int(fy * desktop_extent[1])
+                        geometry = active_geometry
+                        if geometry and target == window:
+                            pid, gx, gy, gw, gh = geometry
+                            if (target.get_process_id() == pid and
+                                    abs(extent.width - gw) <= 2 and abs(extent.height - gh) <= 2):
+                                # Align the client area with the toolkit clipping and coordinate origin.
+                                x += extent.x - gx
+                                y += extent.y - gy
                     else:
                         x = extent.x + int(fx * extent.width)
                         y = extent.y + int(fy * extent.height)

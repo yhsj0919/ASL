@@ -25,6 +25,7 @@ enum class InstallStep(val title: String, val description: String) {
     CHINESE("安装中文支持", "安装简体中文翻译和中文字体，生成 UTF-8 区域设置"),
     KEYRING("安装系统密钥环", "安装 GNOME Keyring，为 Linux 应用提供 Secret Service"),
     FFMPEG("安装 FFmpeg", "安装 ASL 维护的 FFmpeg 和配套库"),
+    NPM("安装 npm", "安装适配当前 Node.js 的 npm 10"),
     KWIN("更新 KDE 桌面组件", "安装 KWin、PipeWire 和配套库"),
     CHECK("检查运行时", "启动 Ubuntu 命令并验证文件读写"),
 }
@@ -79,6 +80,7 @@ class UbuntuRuntime(private val context: Context) {
             File(system, "usr/bin/gnome-keyring-daemon").canExecute()
 
     private fun graphicsReady(system: File): Boolean =
+        !legacyDistributionIdentity(system) &&
         graphicsMarker(system).takeIf { it.isFile }?.readText() == graphicsBuild &&
             File(system, "usr/bin/Xwayland").canExecute() &&
             File(system, "opt/asl-x11/gtk/window.css").isFile &&
@@ -88,6 +90,7 @@ class UbuntuRuntime(private val context: Context) {
             File(system, "opt/asl-x11/session").isFile &&
             File(system, "opt/asl-x11/performance-test.py").isFile &&
             File(system, "opt/asl-x11/desktop-session").isFile &&
+            File(system, "opt/asl-x11/desktop-ime-geometry.js").isFile &&
             File(system, "opt/asl-x11/libasl-sysv-sem.so").isFile &&
             File(system, "opt/asl-x11/libasl-net-if.so").isFile &&
             File(system, "usr/lib/libddnatv-hook.so").isFile &&
@@ -103,6 +106,7 @@ class UbuntuRuntime(private val context: Context) {
         if (!chineseReady) add(InstallStep.CHINESE)
         if (!secretServiceReady(root)) add(InstallStep.KEYRING)
         if (!ffmpegReady) add(InstallStep.FFMPEG)
+        if (npmMajor(root) in 1..9) add(InstallStep.NPM)
         if (!graphicsReady(root)) add(InstallStep.XWAYLAND)
         if (kwin.needsUpgrade(root) || desktopNeedsComponents() || (desktopInstalled() && pipeWire.needsUpgrade(root))) add(InstallStep.KWIN)
     }
@@ -121,6 +125,7 @@ class UbuntuRuntime(private val context: Context) {
             }
             installSecretService(root, report)
             installFfmpeg(root, report)
+            if (npmMajor(root) in 1..9) installNpm(root, report)
             if (!graphicsReady(root)) {
                 report(InstallStep.XWAYLAND, null)
                 installWindowComponents(root)
@@ -202,6 +207,7 @@ class UbuntuRuntime(private val context: Context) {
         installChinese(staging)
         installSecretService(staging, report)
         installFfmpeg(staging, report)
+        if (npmMajor(staging) < 10) installNpm(staging, report)
         report(InstallStep.CHECK, null)
         val terminal = shell(staging)
         val probe = ProcessBuilder(terminal.command + listOf("-c", "set -e; p=$(mktemp); trap 'rm -f \"\$p\"' EXIT; printf ASL > \"\$p\"; test \"\$(cat \"\$p\")\" = ASL; test -x /usr/bin/Xwayland; grep -q '^ID=ubuntu' /etc/os-release"))
@@ -215,6 +221,28 @@ class UbuntuRuntime(private val context: Context) {
         Os.rename(staging.path, root.path)
         archive.delete()
         DesktopLaunchSettings.settingsChanged(context)
+    }
+
+    private fun npmMajor(system: File): Int =
+        listOf("usr/lib/asl-npm/package.json", "usr/share/nodejs/npm/package.json")
+            .firstNotNullOfOrNull { path -> File(system, path).takeIf { it.isFile } }
+            ?.let { JSONObject(it.readText()).optString("version").substringBefore('.').toIntOrNull() } ?: 0
+
+    private fun installNpm(system: File, report: (InstallStep, UbuntuDownloadProgress?) -> Unit) {
+        report(InstallStep.NPM, null)
+        val name = "npm_10.9.4+asl1_all.deb"
+        val directory = File(system, "var/cache/asl-npm").apply { mkdirs() }
+        val bundle = File(directory, name)
+        try {
+            context.assets.open("runtime/npm/$name").use { input ->
+                bundle.outputStream().use { input.copyTo(it) }
+            }
+            val command = aptPackages.installCommand(listOf("/var/cache/asl-npm/$name"))
+            val (code, output) = packageCommand(command, system)
+            check(code == 0 && npmMajor(system) >= 10) { "npm 安装失败\n$output" }
+        } finally {
+            bundle.delete()
+        }
     }
 
     private fun installFfmpeg(system: File, report: (InstallStep, UbuntuDownloadProgress?) -> Unit) {
@@ -504,9 +532,55 @@ class UbuntuRuntime(private val context: Context) {
         }
     }
 
+    private fun File.regularContents(): String? =
+        if (Files.isRegularFile(toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) readText() else null
+
+    private fun String.hasLegacyDistributionVariant() =
+        lineSequence().any { it == "VARIANT_ID=droiddeck" || it == "VARIANT_ID=\"droiddeck\"" }
+
+    private fun legacyDistributionIdentity(system: File): Boolean =
+        File(system, "usr/lib/os-release").regularContents()?.hasLegacyDistributionVariant() == true ||
+            File(system, "etc/os-release").regularContents()?.hasLegacyDistributionVariant() == true ||
+            File(system, "etc/hostname").regularContents()?.trim() == "DroidDeck"
+
+    private fun restoreUbuntuIdentity(system: File) {
+        val distribution = File(system, "usr/lib/os-release.distrib").regularContents()
+            ?.takeIf { it.lineSequence().any { line -> line == "ID=ubuntu" } && !it.hasLegacyDistributionVariant() }
+        for (path in listOf("usr/lib/os-release", "etc/os-release")) {
+            val file = File(system, path)
+            val current = file.regularContents()?.takeIf { it.hasLegacyDistributionVariant() } ?: continue
+            val restored = distribution ?: current.lineSequence().filterNot {
+                it.startsWith("VARIANT=") || it.startsWith("VARIANT_ID=")
+            }.joinToString("\n") { line ->
+                when (line.substringBefore('=')) {
+                    "HOME_URL" -> "HOME_URL=\"https://www.ubuntu.com/\""
+                    "SUPPORT_URL" -> "SUPPORT_URL=\"https://help.ubuntu.com/\""
+                    "BUG_REPORT_URL" -> "BUG_REPORT_URL=\"https://bugs.launchpad.net/ubuntu/\""
+                    "LOGO" -> "LOGO=ubuntu-logo"
+                    else -> line
+                }
+            }
+            replaceIdentityFile(file, restored)
+        }
+        val hostname = File(system, "etc/hostname")
+        if (hostname.regularContents()?.trim() == "DroidDeck") replaceIdentityFile(hostname, "asl\n")
+    }
+
+    private fun replaceIdentityFile(file: File, contents: String) {
+        val pending = File.createTempFile(".asl-identity-", ".tmp", file.parentFile)
+        try {
+            pending.writeText(contents)
+            Os.chmod(pending.path, 420) // 0644
+            Os.rename(pending.path, file.path)
+        } finally {
+            pending.delete()
+        }
+    }
+
     @Synchronized
     private fun installWindowComponents(system: File) {
         if (graphicsReady(system)) return
+        restoreUbuntuIdentity(system)
         installX11Asset("libddnatv-hook.so", File(system, "usr/lib/libddnatv-hook.so"))
         installX11Asset("libasl-terminal-compat.so", File(system, "usr/lib/libasl-terminal-compat.so"))
         installPackageTools(system)
@@ -525,7 +599,7 @@ class UbuntuRuntime(private val context: Context) {
         installX11Asset("x11-session", File(component, "session"))
         installX11Asset("desktop-client", File(component, "desktop-client"))
         installX11Asset("x11-tray.py", File(component, "x11-tray.py"))
-        for (name in listOf("desktop-session", "desktop-apps.py", "desktop-apps.desktop", "launch-va-carrier")) {
+        for (name in listOf("desktop-session", "desktop-ime-geometry.js", "desktop-apps.py", "desktop-apps.desktop", "launch-va-carrier")) {
             installX11Asset(name, File(component, name))
         }
         installX11Asset("asl-x11-test.py", File(component, "asl-x11-test.py"))
