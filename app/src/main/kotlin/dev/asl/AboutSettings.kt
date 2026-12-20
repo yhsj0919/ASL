@@ -102,6 +102,8 @@ internal fun AboutSettings(version: String, update: UpdateCheck, recheck: () -> 
         }
         Card(Modifier.fillMaxWidth()) {
             Column {
+                val notesTag = (update as? UpdateCheck.Available)?.tag ?: "v$version"
+                AssociationRow("查看更新内容", notesTag) { open("$repository/releases/tag/$notesTag") }
                 AssociationRow("GitHub 项目", "›") { open(repository) }
                 AssociationRow("发行版本", "›") { open("$repository/releases") }
             }
