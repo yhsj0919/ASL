@@ -33,3 +33,9 @@ KDE 和融合模式共用 Debian 包 `xwayland` 提供的 `/usr/bin/Xwayland`。
 补丁 0012 读取 ICCCM 的 WM_NORMAL_HINTS。明确声明相同最小和最大尺寸的 X11 顶层窗口复用既有启动对话框路径，保留客户窗口尺寸。小米平板通过正式 APK 验证：带 KDE override 和 NORMAL 类型的 640×420 探针窗口保留原始尺寸，通过 Android 的关闭应用入口收到 WM_DELETE_WINDOW。微信登录后的各个弹窗待验证。
 
 补丁 0013 由独立窗口启动脚本启用。已铺满输出的 X11 顶层窗口收到客户端缩小请求时保留当前尺寸，合成器发起的尺寸变更照常处理。小米平板用 WPS 自绘还原按钮验证：修复前从 3408×2190 缩为 3308×2090，修复后保持 3408×2190。
+
+### Ubuntu r2 镜像与独立 KDE 包
+
+- ARM64 从 Ubuntu Base 重建。基础镜像仅含一份 `/usr/bin/Xwayland`，桌面归档无 Xwayland 副本。两个归档的 SHA-256 通过校验，Ubuntu 原始发行标识、`asl` 主机名及 KDE 包的 Breeze Dark 默认配置已直接核对。旧壁纸、Steam 游戏入口、旧主题入口和图标未出现在归档清单中。旧的内部兼容路径和 Debian 包版本后缀保留。
+- 小米平板用空数据、独立包名下载和校验候选 Ubuntu 镜像，完整走到运行时就绪。内置终端实际读写成功，UTF-8、GNOME Keyring、FFmpeg 和 Xwayland 均已核对。
+- 从同一环境的看板按需安装 KDE，APT 下载约 285 MB，KWin 与 Plasma 正常进入桌面。ASL 当前的按需安装使用 APT，独立 KDE 差量归档另做归档校验。
