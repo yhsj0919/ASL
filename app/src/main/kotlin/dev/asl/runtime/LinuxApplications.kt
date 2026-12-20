@@ -6,7 +6,7 @@ import java.util.Locale
 internal data class LinuxApplication(val id: String, val name: String, val command: List<String>, val icon: File?, val mimeTypes: Set<String>, val desktopFile: String, val newWindowCommand: List<String>? = null)
 
 internal class LinuxApplications(private val root: File) {
-    fun list(): List<LinuxApplication> {
+    fun list(includeProtocolHandlers: Boolean = false): List<LinuxApplication> {
         val seen = mutableSetOf<String>()
         return sequenceOf("home/asl/.local/share", "usr/local/share", "usr/share")
             .flatMap { base ->
@@ -15,23 +15,26 @@ internal class LinuxApplications(private val root: File) {
                     .sortedBy { it.path }.map { it.relativeTo(directory).invariantSeparatorsPath.replace('/', '-') to it }
             }
             .filter { (id, _) -> seen.add(id) }
-            .mapNotNull { (id, file) -> read(id, file) }
+            .mapNotNull { (id, file) -> read(id, file, includeProtocolHandlers) }
             .sortedBy { it.name.lowercase(Locale.ROOT) }
             .toList()
     }
 
-    private fun read(id: String, file: File): LinuxApplication? {
+    private fun read(id: String, file: File, includeProtocolHandlers: Boolean): LinuxApplication? {
         val lines = file.readLines()
         val fields = lines.dropWhile { it.trim() != "[Desktop Entry]" }.drop(1)
             .takeWhile { !it.trimStart().startsWith('[') }
             .filter { '=' in it && !it.trimStart().startsWith('#') }
             .associate { it.substringBefore('=') to it.substringAfter('=') }
-        if (fields["Type"] != "Application" || listOf("Hidden", "NoDisplay", "Terminal").any { fields[it] == "true" }) return null
+        if (fields["Type"] != "Application" || listOf("Hidden", "Terminal").any { fields[it] == "true" }) return null
+        if (fields["NoDisplay"] == "true" && (!includeProtocolHandlers ||
+                fields["MimeType"].orEmpty().split(';').none { it.startsWith("x-scheme-handler/") })) return null
         if (fields.containsKey("OnlyShowIn") || fields["NotShowIn"]?.split(';')?.contains("ASL") == true) return null
         val language = Locale.getDefault()
         val locale = "${language.language}_${language.country}"
         val name = fields["Name[$locale]"] ?: fields["Name[${language.language}]"] ?: fields["Name"] ?: return null
         val exec = fields["Exec"] ?: return null
+        if (id.startsWith("asl-open-") && exec.startsWith("/usr/bin/python3 /opt/asl-x11/open-target.py ")) return null
         if (fields["TryExec"]?.let { executable(it) == null } == true) return null
         val desktopFile = "/" + file.relativeTo(root).invariantSeparatorsPath
         val command = command(exec, name, desktopFile, fields["Icon"]) ?: return null

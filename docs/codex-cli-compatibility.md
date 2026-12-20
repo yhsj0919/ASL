@@ -1,0 +1,145 @@
+# Codex CLI 兼容性验证
+
+在小米平板的 ASL 隔离 Ubuntu 中，用官方 npm 的 Linux ARM64 0.179.0 平台包复测。已校验 registry 提供的包完整性。包内存在 codex-package.json、bin/codex 和 codex-path/rg。
+
+- 将 CLI 单文件移出完整包，版本命令可用，但默认守护进程启动报告 no complete local package。完整包通过 ASL 执行时，也出现相同报错。
+- 仅在隔离测试中对照了路径。静态构建在标准 Linux 路径下无法识别已存在的状态目录，使用宿主实际路径后能识别目录，但仍无法识别完整包。该对照不应作为正式启动配置。
+- 用独立静态 ARM64 程序直接调用 newfstatat 和 statx，均无法解析 /home/asl 与 /etc/os-release；普通 Guest stat 可访问目录。当前通用路径转换依赖动态预加载，静态程序的直接系统调用没有经过它。上游 CLI 的安装检测使用 std::env::current_exe 查找包旁资源。
+- 测试没有使用真实 API 密钥或发起模型请求。当前未将 Codex 专用参数或路径写入 ASL。
+
+正式修复需要通用的静态 ELF 运行时路径和可执行文件身份支持。验收需要从原目录、符号链接和更新后启动完整包，检查 daemon 启停、会话目录和工具资源定位。
+
+## 平板原生 shell 通用映射对照
+
+- 同一静态 ARM64 探针在映射前访问 /home/asl 时，newfstatat 和 statx 都返回 ENOENT。使用已核对 SHA-256 的上游通用兼容组件后，两种调用都成功。
+- 用完整官方 Codex 0.179.0 ARM64 包试跑，CLI 找到完整安装并复制了受管守护进程包。守护进程创建后记录 os error 13，控制 socket 没有建立。随后 stop 返回 notRunning。
+- 这组实验在 adb shell 的独立目录进行。隔离 ASL 应用 UID 直接启动测试目录中的组件时被系统拒绝。未修改 Android 权限，未合入正式包。应用内默认启动和守护进程启停仍待验收。
+
+## 守护进程错误码定位
+
+- 平板 adb shell 复现中，守护进程子进程启动成功。服务进程对 /tmp/codex-daemon-2000 下的文件系统 AF_UNIX 地址执行 bind，系统调用返回 -EACCES（-13）。随后客户端轮询控制 socket，得到 ENOENT。
+- 把 Guest /tmp 映射到另一个可写的 shell 临时目录后仍返回 EACCES。使用系统 nc 独立复现，同样的 AF_UNIX 文件系统 bind 在 /data/local/tmp/ct 返回 EACCES，在隔离 APK 私有目录以该应用 UID 执行返回 0。仅把路径移短无法解决 shell 对照中的拒绝。
+- 下一轮应用内候选须使用 APK 正常打包的运行时组件和应用私有临时目录，再验证静态程序的路径识别、控制 socket 双端和默认 CLI 启停。shell 跟踪不算应用内验收。
+
+## 隔离 APK 候选
+
+- 独立包名的 Debug APK 已打包固定摘要的 ARM64 通用映射组件并装到用户 12。组件能从 APK 原生库目录执行，Guest /tmp 映射到应用私有 cache，未改 Android 权限。
+- 官方完整 0.179.0 包能识别安装并报告 daemon started。服务端对过长地址创建短别名后，bind 返回 0。另起映射进程的客户端没有共享该别名，connect 仍使用超过 sockaddr_un 容量的宿主路径并返回 ENOENT。缩短状态目录对照仍触发相同问题。
+- 验收未通过。需让 bind 与 connect 跨独立启动共享可回收的私有 socket 地址，验证默认交互启动、独立客户端连接和完整停止后再进入正式构建。
+
+## 跨进程长路径对照
+
+- 已核对 PRoot 固定提交 4dba3afbf3a63af89b4d9c1a59bf2bda10f4d10f 源码摘要。src/syscall/socket.c 在宿主路径超过 sun_path 时使用 mktemp 生成短路径，并把映射存进当前跟踪器的 Binding。因此独立启动的跟踪器不会继承映射。
+- 平板隔离 APK 私有目录用两个独立 nc 进程实测。服务端先通过短路径 bind，将 socket 节点移动到 134 字节的目标路径。客户端通过指向目标节点的短符号链接成功接收到 asl-socket-ok。这验证了同文件系统上可通过真实 socket 节点跨进程共享，保持应用正常的文件名和 unlink 语义。集成时仍需验证原子发布、不覆盖已有端点，以及失败和正常关闭时的清理。
+
+## 跨进程地址发布候选
+
+- ARM64 候选改用私有短路径 bind，再用 renameat2 的 RENAME_NOREPLACE 把真实 socket 原子发布到长路径。独立 connect 用私有短符号链接访问同一节点。两端临时地址均在应用私有目录。平板的 SELinux 拒绝 socket 硬链接，因此使用 renameat2。
+- 重新编译并装入隔离 APK 后，官方完整 Codex 0.179.0 从长状态路径启动返回 started，独立客户端查询返回 running。stop 请求后守护进程退出、控制 socket 消失，但 stop 未在测试时限内返回，且 pid-update-loop 仍存活，已仅清理本次测试进程。
+- 候选源码补丁已保存。默认 PTY 启动与完整停止仍需验收。该轮由隔离应用 UID 的验证脚本调用组件，尚未接入正式 ASL 启动入口。
+
+## ASL 内置终端验收
+
+- 已接入隔离 APK 的正常 shell 启动链路。动态 shell 通过 ELF 加载器启动静态程序时按 PT_INTERP 分流；没有按应用名称或命令参数分流。内置终端运行独立 ARM64 探针，直接 fstatat / statx 访问 /home/asl 和 /etc/os-release 全部成功。
+- 同一个内置终端以默认参数运行完整 Codex 0.179.0，捕获登录方式选择界面。用独立进程执行 start、version、stop，依次返回 started、running、stopped，stop 退出码 0，随后查询返回 socket ENOENT。未使用 API 密钥或 --no-daemon。
+- 守护进程验证脚本把启动命令放在后台，尚需核对前台 start 能否及时归还 shell；stop 后发现同一隔离会话的 pid-update-loop 残留，已检查命令行后定点清理。正式包尚未接入候选二进制。
+
+## 正式构建与后续应用回归
+
+- 前台启动状态由通用映射 supervisor 通过私有管道回传。平板内置终端以完整官方 Codex 0.179.0 验证，前台 daemon start 约 1 秒返回 0，独立 version 返回 running，stop 返回 0，停止后控制 socket 不可连接。以默认参数运行可进入登录方式选择界面。官方 stop 只停止受管服务，更新循环按自身策略运行；此前看到的 pid-update-loop 不等于服务未停止。
+- 带原生二进制摘要校验的常规 Release 构建通过，原生源码补丁重放与真机测试源码一致。签名与平板原正式包相同，已覆盖安装并保留数据，正式终端确认启用静态 ELF 映射。
+- 用户追加 Cursor、VS Code、IDEA 和国产 AI 客户端回归。正式环境未发现这三款开发工具的现成入口。拟先在隔离环境验证官方 Linux ARM64 包，国产客户端选用 Cherry Studio 和 Chatbox。安装、界面、编辑或设置操作分别记录，登录与实际模型调用单独验证。
+
+## 开发工具与国产 AI 客户端
+
+- 隔离 KDE 使用官方 ARM64 包，VS Code 1.151.1、Cursor、Cherry Studio、Chatbox 的 Debian 包均通过现有 ASL apt 安装流程。通过 Plasma 启动 ASL 自动生成的桌面入口复测，四款 Electron 应用均在 setuid 沙箱助手检查处退出。未改应用启动参数、应用兼容开关或系统权限。
+- 四个 chrome-sandbox 文件现场均为 4755，属主为隔离 Android 应用 UID 1210227。Android /data 挂载包含 nosuid，独立探针的 unshare(CLONE_NEWUSER) 返回 EINVAL。现有 ASL 进程无法提供这两种上游沙箱入口，因此未把四款应用标为可用。没有通过伪报权限或关闭沙箱处理。
+- IDEA 官方 2026.3.2（263.9005.84）ARM64 归档按厂商 SHA-256 校验，在隔离 KDE 中进入完整中文欢迎页并显示任务栏图标。此次范围为安装和启动，未验证 AI 账号、模型调用或完整项目工作流。
+
+## 保留 Electron 沙箱的虚拟机对照
+
+- 小米平板声明 android.software.virtualization_framework，普通及受保护 VM 属性均为 true。通过系统自带终端实际进入 droid@debian。相同设备上，ASL Android 进程环境的 unshare(CLONE_NEWUSER) 返回 EINVAL，而系统 Debian Guest 中普通用户执行 unshare -Ur id 成功。命令只在新建命名空间内显示 UID 0，退出后回到原 Guest 用户。
+- ALR 独立测试 APK 的 USB 安装在隔离用户和主用户都被设备拒绝，返回 INSTALL_FAILED_USER_RESTRICTED / Install canceled by user。没有修改安装限制或 Android 权限。系统自带 Debian Guest 的结果仅证明所需的内核能力可用，尚未覆盖四个 Electron 应用的实际沙箱初始化和操作，也未证明 ALR 自有 Guest 能启动。
+
+### 系统 Debian Guest 的应用级对照
+
+- 通过 Android 标准 Download 共享目录传递官方 ARM64 包。在系统 Debian Guest 以 UID 1000 用 apt 安装 VS Code、Cursor、Cherry Studio、Chatbox，解包 IDEA。保留应用默认启动参数。VS Code 和 Cursor 看到了测试文件窗口，Cherry Studio 和 Chatbox 看到了真实 X11 主窗口。VS Code 已用 GUI 输入并从磁盘读回测试标记；其他应用的基本交互尚待验证。
+- VS Code 与 Cursor 的实际 renderer 内核状态均显示多层 NSpid、NoNewPrivs=1、Seccomp=2、Seccomp_filters=1。Cherry Studio 的抽样 renderer 为单层 NSpid、Seccomp=0，不能据此将其标为已验证沙箱。Chrome 已打开官方首次条款窗口，未代为接受。IDEA 归档已解包，Guest 上尚未确认 IDEA 编辑窗口。
+- ASL 原有默认浏览器兼容在命中启动规则时会添加 --no-sandbox。系统 Debian Guest 的对照验证了另一条通用能力路径：由真实 Guest 内核提供用户与 PID 命名空间及 seccomp，让 Chromium/Electron 使用其原有沙箱。没有为本次应用测试新增无沙箱选项或改变 Android 权限。
+
+## 保持现有 ASL 环境的限制
+
+- 从平板 Android 宿主 `/proc/config.gz` 直接确认 `# CONFIG_USER_NS is not set`，虽然 `CONFIG_NAMESPACES`、`CONFIG_NET_NS`、`CONFIG_SECCOMP` 及 `CONFIG_SECCOMP_FILTER` 为 y。独立 strace 再次确认 `unshare(CLONE_NEWUSER) = -1 EINVAL`。Android /data 仍为 nosuid。两种标准 Chromium Linux 沙箱入口在当前 ASL 宿主组合中均无法成立。
+- 系统 Debian Guest 的结果是内核能力对照。根据用户要求，当前 ASL 仍保持自己的 Ubuntu 环境、数据和启动入口，未将应用重定向到系统 Debian，未安装 ALR 测试 APK，未修改 Android 权限。ALR 当前源码 Debug 构建通过，尚未作为这项修复的正式交付。
+
+### IDEA 在现有 ASL 的基本操作
+
+- 在 ASL 隔离用户的 KDE 中，通过 KRunner 用官方 IDEA 2026.3.2 正常打开新建测试文本。界面输入测试标记，使用 Ctrl+S 保存，再从 Guest 磁盘读回 IDEA_ASL_EDITOR_SAVED。打开、编辑和保存已通过。界面仍提示 File Watcher 放弃操作，外部文件变更同步未通过验收。未更改项目安全模式或应用沙箱设置。
+
+### 文件监视根因
+
+- IDEA 原厂 fsnotifier 在当前 ASL 中先报告已就绪，随后读取 /proc/sys/fs/inotify/max_user_watches 被 Android 拒绝并以状态码 2 退出。独立 strace 在同一隔离应用 UID 下确认 openat 返回 EACCES。
+- 用原 ASL 内置终端在应用私有目录创建真实 inotify watch，收到 IN_CREATE 后通过。事件通道可用，当前失败发生在应用探测内核配额时。未修改 Android 权限，也未把估算值伪装成宿主内核配额。
+
+### inotify 配额缺失回退对照
+
+- IntelliJ 上游源码存在对不可见 procfs 配额条目的 ENOENT 回退。ASL 隔离候选用已有私有目录绑定机制，只有三项配额全部被 Android 拒绝读取时，才把该组从 Guest 的 procfs 视图隐藏。未提供假值，实际 inotify 权限和配额仍由宿主管理。
+- 平板官方 IDEA 2026.3.2 的监视器收到 ENOENT 后仍以状态码 2 退出。此候选未解决该发行版的问题，已从正式源码撤除。现有 ASL 和应用的安全设置保持原样。
+
+### 保留沙箱的宿主能力复核
+
+- 再次从同一台平板读取内核配置。`CONFIG_USER_NS` 和 `CONFIG_PID_NS` 均未启用，`CONFIG_SECCOMP_FILTER=y`，`/data` 挂载带 `nosuid`。因此在当前 ASL 同内核运行模式下，应用既无法创建 Chromium 所需的用户及 PID 命名空间，也无法通过现有安装目录中的 setuid 助手建立沙箱。关闭沙箱只可作为用户明确选择的兼容路径，不计入保留沙箱的验收。平板当前为正式用户 0。
+
+## 当前 ASL 隔离环境逐应用兼容回归
+
+在小米平板 Android 用户 12、隔离包 dev.asl.initqa0120 的原 Ubuntu 环境测试。通过应用图标的「启动参数 → 沙箱兼容」分别开启 Cursor、VS Code、Cherry Studio、Chatbox 和 CodeBuddy CN，复核五个 desktop ID 均保存为启用。此开关给相应 Electron 应用关闭 Chromium 沙箱。未修改 Android 权限、正式用户的配置或安装包，未使用 ALR 或系统 Debian 代跑。
+
+| 应用 | 原入口和实际操作 | 结果 |
+| --- | --- | --- |
+| Cursor 3.30.14 | 融合应用原图标启动，主进程带 --no-sandbox，呈现登录页。点 Log In 后观察期间仍在同一界面。 | 启动通过，登录跳转和编辑保存未通过验证。 |
+| VS Code 1.151.1 | 融合应用原图标启动，主进程带 --no-sandbox。选择免登录，打开本地文本，输入后保存，磁盘读回 VSCODE_ASL_QA_SAVED。 | 本地编辑保存通过。 |
+| Cherry Studio | 融合应用原图标启动后先回到列表并出现托盘。再次点原图标恢复主窗口，进入「配置其他服务商」。 | 界面交互通过，冷启动需二次点击。 |
+| Chatbox | 融合应用原图标启动后先回到列表并出现托盘。再次点原图标恢复主窗口，跳过引导，新建对话并输入本地草稿。 | 界面交互通过，冷启动需二次点击。 |
+| IntelliJ IDEA 2026.3.2 | 在隔离 KDE 打开本地测试文件，输入后保存，读回 IDEA_SANDBOX_QA_SAVE 和 IDEA_ASL_QA_RESAVE。 | 编辑保存通过，外部 File Watcher 仍报告放弃操作。 |
+| CodeBuddy CN 4.12.0 ARM64 | 腾讯官方 Debian 包经隔离 ASL apt 安装成功。融合原图标多次启动后退回应用列表。KDE 用 ASL 生成的同一桌面文件启动，确认主进程带 --no-sandbox。完成风格选择和跳过导入，点登录拉起 Chrome 首次条款。 | KDE 启动和引导通过，融合入口未通过。未接受浏览器条款，未登录或验证编辑保存。 |
+
+Cherry Studio 与 Chatbox 未配置 API 密钥，也未发送模型请求。CodeBuddy 官方版本来源：https://www.codebuddy.cn/docs/ide/release-notes/release-notes
+
+### 融合模式启动与首窗交接复测
+
+- 隔离 APK `dev.asl.initqa0120`，Android 用户 12。三个应用继续使用已开启的逐应用沙箱兼容。正式包未覆盖，未修改 Android 权限。
+- CodeBuddy CN 的官方桌面入口经 CLI 启动 GUI。融合会话以前在启动命令一返回就拆掉 Xwayland，KDE 的 Xwayland 则随桌面继续运行。隔离候选在同一会话记录到启动器 `status=0`，随后收到应用窗口映射；在前台观察约 20 秒，窗口持续显示。启动后出现 OS keyring 提示，未选择降低加密或登录。
+- Cherry Studio 和 Chatbox 原先会被托盘留后台逻辑过早处理。AUTO GPU 预检会创建并撤销测试窗口，旧逻辑会把它计作应用曾经显示过的窗口。候选将首窗统计推迟到预检结束且实际应用命令即将启动，并在启动期为短暂撤销的窗口保留交接时间。
+- 三款均从融合应用原图标冷启动一次。实际启动标记到首窗映射分别为 CodeBuddy CN 约 1.20 秒、Cherry Studio 约 2.46 秒、Chatbox 约 2.86 秒，不含 GPU 预检和 Android 启动时间。Cherry Studio 和 Chatbox 均保持前台并注册 XEmbed 托盘，无需第二次点击。Chatbox 关闭到托盘仍生效；随后主动重开时仍可停在「仍在后台运行」，此问题与冷启动分开记录。
+- 隔离 Debug APK 构建通过，改动文件 `git diff --check` 通过。
+
+### 融合模式托盘恢复与授权入口复测
+
+- 仍在小米平板 Android 用户 12、当前 ASL 隔离 Ubuntu 环境。修复前 Chatbox 关到托盘后，原图标产生的 activate 请求到达 XEmbed 宿主，指针命中已注册的实际图标，XTest 接收按下和松开。一次点击和追加第二次点击均未让应用重新映射主窗口。
+- 保留原 XEmbed 激活。短暂等待后若主窗仍未映射，仅向该会话中原窗口所属进程提供的 Chromium/Electron 单实例端点发送激活。检查 PID、显示、应用会话标识和 Unix socket 对端凭据。没有重启应用或向其他实例发送请求。单实例协议依据 https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/browser/process_singleton_posix.cc 。
+- 最终隔离 APK 真机回归。Chatbox 和 Cherry Studio 均单点原图标冷启动，右上角关闭后返回应用列表且原进程留在托盘，再单点原图标恢复。Chatbox 保留 PID 24488 和原草稿，原实例返回 ACK。Cherry Studio 保留 PID 25803，原 XEmbed 激活已恢复窗口，未触发单实例回退。
+- Cherry Studio 的「连接 CherryIN」成功拉起 Chrome；核对进程的外部目标域名为 open.cherryin.ai。Chrome 先显示首次使用条款，未接受条款，网页内容和回调未验收。Chatbox 此版本的登录入口打开应用内邮箱验证码对话框，未填写邮箱或发送验证码。
+- Python 语法检查、改动文件 diff 检查和 Debug APK 构建通过。正式包安装路径未变，未修改 Android 权限或应用专用规则。
+
+### 浏览器授权页与 KDE 默认浏览器复测
+
+- Android 用户 12，当前 ASL 隔离 Ubuntu。临时安装 Firefox ESR 153.8.0，并从 ASL 默认应用设置选为浏览器。Firefox 实际加载普通 HTTPS 页面；正式用户的默认浏览器、数据和权限均未改动。
+- Cherry Studio 从融合原图标打开「连接 CherryIN」，真实请求在 Firefox 加载 open.cherryin.ai 的登录/注册界面。未使用虚构授权码。真实账号授权与回到原窗口仍待核验。
+- Cursor 从融合原图标打开「Log In」，看到 Firefox 加载实际登录页。中继诊断确认源为 cursor.desktop，目标为 cursor.com，浏览器页面完成外部跳转。未登录 Cursor 账号。
+- CodeBuddy 在 KDE 的旧流程中可复现 xdg-open 打开普通 HTTPS 时返回成功，KIO 实际走了原始 Chrome 入口，Chrome 随后在 SUID 沙箱检查处退出。Plasma 启动后会把桌面标识重设为 KDE，单靠更改启动脚本中的桌面标识不足以持久生效。
+- 通用修复从同一份 ASL 默认应用设置生成 KDE 的标准 MIME 默认表，由 KDE 在自己的会话内使用受管桌面入口。融合模式继续使用现有 URI 中继。KDE 表放在 ASL 私有 XDG 配置目录，未改用户已有的 mimeapps.list。最终隔离 APK 重启后实际查询 HTTPS 默认项为 Firefox ESR QA；从 CodeBuddy 官方 KDE 桌面入口点登录，Firefox 在同一 KDE 会话加载了 codebuddy.cn 登录页并显示扫码入口，未扫码。
+- 隔离 Debug APK 构建及本轮文件差异检查通过。用户暂不授权，本轮未验证 CherryIN 回调；复测结束后恢复了隔离用户原默认浏览器 Google Chrome。
+
+### v0.1.21 正式用户覆盖验收
+
+- 正式 Release APK 使用原证书签名，SHA-256 为 ab983c0fb9074452049af67a1d60e71f340c9c15f2c83272e7a46ae760a2227a。覆盖安装到小米平板 Android 用户 0，版本 0.1.21 / 22，原 CE 与 DE 数据目录 inode 保留。候选的 APK 原生库与覆盖前正式包逐文件一致。
+- 看板、KDE、Konsole 文件写入读回通过。KDE 使用现有 Chrome 经 xdg-open 成功加载 example.com。
+- 正式环境通过现有 APT 安装四款测试应用并逐应用开启沙箱兼容。Chatbox 和 Cherry Studio 均从原图标单点冷启动，关闭进托盘后原图标恢复，进程 PID 分别保持 26276、27640。
+- 正式融合模式下，CherryIN 和 Cursor 点击登录后均未观察到浏览器在前台打开；关闭本轮启动的 KDE Chrome 后，CherryIN 再试仍停在应用。CodeBuddy 融合入口打开但提示缺少系统密钥环，未使用较弱加密。未做账号授权。发布条件未达到，未推送或发布。
+
+### v0.1.21 正式 Chrome 登录和协议分发
+
+- 自动匹配浏览器时，旧融合模式的 xdg-open 直接执行 Linux 默认桌面项，Chrome 在沙箱检查处退出。修复后仍按系统默认浏览器解析，但由 ASL 受管入口启动并前置窗口。正式 Chrome 加载了 CherryIN 登录/注册页和 Cursor 登录页。KDE 同时开启时，首次打开可出现既有「继续打开」提示。
+- 正式 Chrome 用本地无凭据页面触发 cherrystudio 协议，用户手势确认一次后，ASL 在日志确认路由至 CherryStudio.desktop，前台恢复原窗口，PID 19707 保持不变。没有执行真实账号授权或验证服务端回调。
+- CodeBuddy 融合模式的系统密钥环提示保留为待处理项，没有选择弱加密或修改 Android 权限。
+- 最终签名 APK SHA-256 为 545f021af629be0015baa760c2cf0d6ea443b9d9016a130c5abaae170abfe0b7。

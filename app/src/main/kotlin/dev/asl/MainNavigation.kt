@@ -44,11 +44,8 @@ internal val CloseIcon = navigationIcon("Close") {
 }
 
 internal enum class MainDestination(val label: String, val icon: ImageVector) {
-    DESKTOP("桌面", navigationIcon("Desktop") {
-        moveTo(2f, 4f); lineTo(22f, 4f); lineTo(22f, 20f); lineTo(2f, 20f); close()
-        moveTo(2f, 15f); lineTo(22f, 15f)
-        moveTo(5f, 17.5f); lineTo(8f, 17.5f)
-    }),
+    // Retain the saved-state value from builds with a separate desktop tab.
+    DESKTOP("桌面", navigationIcon("Desktop") { moveTo(2f, 4f); lineTo(22f, 4f); lineTo(22f, 20f); lineTo(2f, 20f); close() }),
     DASHBOARD("看板", navigationIcon("Dashboard") {
         for ((x, y) in listOf(3f to 3f, 14f to 3f, 3f to 14f, 14f to 14f)) {
             moveTo(x, y); lineTo(x + 7, y); lineTo(x + 7, y + 7); lineTo(x, y + 7); close()

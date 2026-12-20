@@ -203,6 +203,9 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
 
     internal fun endingLinuxSession(): Boolean = process?.isAlive == false
 
+    internal fun applicationLaunchStarted(): Boolean = !standaloneApplication ||
+        File(runtime.x11RuntimeDirectory(displayNumber), "application-started").isFile
+
     internal fun retainUnmappedSession(): Boolean {
         if (!standaloneApplication || process?.isAlive != true) return false
         if (!runtime.hasSessionTray(displayNumber)) return false
@@ -247,7 +250,15 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         }
     }
 
-    internal fun onLinuxWindowMapped() {
+    internal fun onLinuxWindowMapped(firstWindow: Boolean) {
+        if (firstWindow && standaloneApplication) {
+            val marker = File(runtime.x11RuntimeDirectory(displayNumber), "application-window-seen")
+            try {
+                marker.createNewFile()
+            } catch (error: java.io.IOException) {
+                android.util.Log.w("ASL", "Could not record the first Linux window", error)
+            }
+        }
         if (trayBackgrounded) {
             trayBackgrounded = false
             trayActivating = false
@@ -715,11 +726,22 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
                 val uri = Uri.parse(request.optString("target"))
                 val scheme = uri.scheme?.lowercase() ?: return@use
                 val type = if (scheme == "file") "inode/directory" else "x-scheme-handler/$scheme"
-                val app = runtime.applications().firstOrNull { candidate ->
-                    candidate.id == request.optString("id") && type in candidate.mimeTypes
-                } ?: return@use
+                val requestedId = request.optString("id")
+                val visible = runtime.applications()
+                val web = scheme == "http" || scheme == "https"
+                val handlers = if (web || scheme == "file") visible else runtime.applications(includeProtocolHandlers = true)
+                val matching = handlers.filter { type in it.mimeTypes }
+                val handler = matching.firstOrNull { it.id == requestedId }
+                    ?: (if (requestedId.isEmpty() && (web || matching.size == 1)) matching.firstOrNull()
+                        else null) ?: return@use
+                val app = visible.firstOrNull { it.id == handler.id }
+                    ?: visible.singleOrNull { it.command.first() == handler.command.first() }
+                    ?: return@use
                 val target = if (type == "inode/directory") uri.path ?: return@use else uri.toString()
-                withContext(Dispatchers.Main) { ApplicationLauncher.open(this@X11WindowActivity, app, target) }
+                android.util.Log.d("AslUrlRelay", "$scheme → ${app.id}")
+                withContext(Dispatchers.Main) {
+                    ApplicationLauncher.open(this@X11WindowActivity, app, target, handlerCommand = handler.command)
+                }
             }
         }
     }

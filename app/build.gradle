@@ -11,8 +11,8 @@ android {
         applicationId 'dev.asl'
         minSdk 35
         targetSdk 35
-        versionCode 21
-        versionName '0.1.20'
+        versionCode 22
+        versionName '0.1.21'
         ndk { abiFilters 'arm64-v8a' }
     }
 
@@ -119,7 +119,7 @@ def verifyNativeGuest = tasks.register("verifyNativeGuest") {
     doLast {
         nativeGuestHashes.each { path, expected ->
             def input = rootProject.file(path)
-            byte[] bytes = path.endsWith(".patch")
+            byte[] bytes = (path.endsWith(".patch") || path.endsWith(".c"))
                     ? input.getText("UTF-8").replace("\r\n", "\n").getBytes("UTF-8") : input.bytes
             def actual = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).encodeHex().toString()
             if (actual != expected) throw new GradleException("NativeGuest build input changed: " + path)
@@ -139,7 +139,7 @@ def verifyCodecBridge = tasks.register("verifyCodecBridge") {
     def hostInputs = [
         (rootProject.file("app/src/main/java/dev/asl/codec/PoolReader.java")): "eb9e2eeaa971dcc857388694c8f57cf6698c068cd382d0f6046ec164005ef12a",
         (rootProject.file("dependencies/runtime/codec/decode_output_pool.h")): "c40136b1d83a7a5ca7f01f4b915b6c8d89d052472749cd02155015bc14e46877",
-        (rootProject.file("dependencies/runtime/codec/venc_server.cpp")): "59ad0696692d865b8957c2c2e68dfceebadc803c929fe06d770e5f9a3cb6db79",
+        (rootProject.file("dependencies/runtime/codec/venc_server.cpp")): "a376711f0a4f7600540e3173b3fcc5a3d9fa9e46eba9c2cef66b7a4c549fbf37",
         (rootProject.file("dependencies/runtime/codec/borrowed_input.h")): "60551288d4b88c02c13db33e46b4bc0f65b3d92888e6e70c4ef4f6c911400cea",
         (rootProject.file("dependencies/runtime/codec/venc_proto.h")): "548ff7e4501c3cc9dd3dd24b96e1397dd066e050021aeba0a09efc4b528e17dd",
         (rootProject.file("dependencies/runtime/codec/encoder_input.h")): "1f27a5079d671a580566db5c18b093bd51c1f8dddb5175a9ab9a9ae8346f49d8",
@@ -147,7 +147,7 @@ def verifyCodecBridge = tasks.register("verifyCodecBridge") {
         (rootProject.file("dependencies/runtime/codec/ahb_nv12_gpu.h")): "bb393792c145f5159d4d5daa7a82b864502ef4cb878cb2e5ac5f770878dcc56d",
         (rootProject.file("dependencies/runtime/codec/ahb_nv12_spv.h")): "45de67420c8caab6235d4ec56e6a87e0eb89d63245b98576c3c210710ec747cb",
         (rootProject.file("dependencies/runtime/codec/ahb_p010_spv.h")): "9f3c074a4e5b0f285d7096bf542dcfa754008f1ccaebc42e314a7a7a3e0358bf",
-        (rootProject.file("app/src/main/jniLibs/arm64-v8a/libaslcodec.so")): "35438efbd0dcdd1cdd57676815c57bbd8330583884b7a988fb1357baa39b588c",
+        (rootProject.file("app/src/main/jniLibs/arm64-v8a/libaslcodec.so")): "882b5395ba9586fbaf5647ac24e368e05f89588ef5cd61769b937072f2ac1655",
     ]
     inputs.files(hostInputs.keySet())
     inputs.files(filesToCheck.keySet())

@@ -345,12 +345,12 @@ class UbuntuRuntime(private val context: Context) {
         return shell.copy(environment = shell.environment + softwareTpmEnvironment() + userSessionEnvironment() + TerminalWelcome.prepare(context, root))
     }
 
-    internal fun applications(): List<LinuxApplication> {
+    internal fun applications(includeProtocolHandlers: Boolean = false): List<LinuxApplication> {
         val entry = File(root, "usr/local/share/applications/asl-x11-test.desktop")
         if (!entry.isFile || entry.useLines { it.any { line -> line.startsWith("Exec=/usr/bin/xmessage ") } }) {
             installX11Asset("asl-x11-test.desktop", entry)
         }
-        return LinuxApplications(root).list()
+        return LinuxApplications(root).list(includeProtocolHandlers)
     }
 
     fun x11RuntimeDirectory(display: Int): File = File(root, "run/asl-wayland-$display").apply {
@@ -602,6 +602,8 @@ class UbuntuRuntime(private val context: Context) {
         installWindowStyle(gtk, linuxWindowChromeColor(dark))
         val gettext = File(root, "opt/asl-x11/libasl-gettext.so")
         val directory = x11RuntimeDirectory(display)
+        File(directory, "application-started").delete()
+        File(directory, "application-window-seen").delete()
         installX11Asset("x11-ibus.py", File(directory, "x11-ibus.py"))
         if (backend == GraphicsBackend.AUTO) {
             installX11Asset("gpu-present-probe.py", File(root, "opt/asl-x11/gpu-present-probe.py"))
@@ -1057,6 +1059,16 @@ class UbuntuRuntime(private val context: Context) {
         val exec = File(context.applicationInfo.nativeLibraryDir, "libddexec.so")
         val libraryPath = listOf("usr/lib", "usr/lib/aarch64-linux-gnu", "usr/local/lib").joinToString(":") { File(system, it).path }
         val chinese = File(system, ".asl-zh-cn").isFile
+        val staticMapper = File(exec.parentFile, "libproot.so")
+        val staticLoader = File(exec.parentFile, "libproot-loader.so")
+        val staticElfEnvironment = if (staticMapper.isFile && staticLoader.isFile) {
+            val privateTemp = File(context.cacheDir, "static-elf").apply { mkdirs() }
+            mapOf(
+                "DDNATV_STATIC_MAPPER" to staticMapper.path,
+                "PROOT_LOADER" to staticLoader.path,
+                "PROOT_TMP_DIR" to privateTemp.path,
+            )
+        } else emptyMap()
         return Shell(
             listOf(exec.path, loader.path, loader.name, "--library-path", libraryPath, "--argv0", "bash", shell.path),
             File(system, "home/asl"),
@@ -1076,10 +1088,10 @@ class UbuntuRuntime(private val context: Context) {
                 "ASL_CAMERA_SOCKET" to "${context.packageName}-camera",
                 "ASL_SENSOR_SOCKET" to "${context.packageName}-motion-sensors",
                 "PULSE_SERVER" to "unix:" + dev.asl.audio.LinuxAudioOutput.socket(context).path,
-                "DBUS_SESSION_BUS_ADDRESS" to "unix:abstract=${context.packageName}-ubuntu-session",
+                "DBUS_SESSION_BUS_ADDRESS" to "unix:abstract=${context.packageName}-${context.applicationInfo.uid}-ubuntu-session",
                 "HOME" to "/home/asl", "PWD" to "/home/asl", "SHELL" to "/bin/bash", "XDG_CURRENT_DESKTOP" to "ASL", "USER" to "asl", "TERM" to "xterm-256color",
                 "LANG" to (if (chinese) "zh_CN.UTF-8" else "C.UTF-8"), "TMPDIR" to "/tmp",
-            ) + listOfNotNull(timezone?.let { "TZ" to it }).toMap() + if (chinese) mapOf("LANGUAGE" to "zh_CN", "LOCPATH" to File(system, "opt/asl-locale").path) else emptyMap(),
+            ) + staticElfEnvironment + listOfNotNull(timezone?.let { "TZ" to it }).toMap() + if (chinese) mapOf("LANGUAGE" to "zh_CN", "LOCPATH" to File(system, "opt/asl-locale").path) else emptyMap(),
         )
     }
 }

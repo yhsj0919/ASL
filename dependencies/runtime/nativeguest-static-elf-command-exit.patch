@@ -1,0 +1,138 @@
+--- a/src/cli/cli.c
++++ b/src/cli/cli.c
+@@ -20,6 +20,8 @@
+  * 02110-1301 USA.
+  */
+ 
++#include <fcntl.h>
++#include <sys/wait.h>
+ #include <stdio.h>         /* printf(3), */
+ #include <stdbool.h>       /* bool, true, false,  */
+ #include <linux/limits.h>  /* ARG_MAX, PATH_MAX, */
+@@ -443,6 +445,36 @@
+ 	return argc_offset;
+ }
+ 
++/* Report the guest command's exit while continuing to translate children. */
++static int command_status_pipe(void)
++{
++	int fds[2];
++	pid_t supervisor;
++	unsigned char status;
++	ssize_t count;
++
++	if (pipe2(fds, O_CLOEXEC) < 0)
++		return -1;
++	supervisor = fork();
++	if (supervisor < 0) {
++		close(fds[0]);
++		close(fds[1]);
++		return -1;
++	}
++	if (supervisor == 0) {
++		close(fds[0]);
++		return fds[1];
++	}
++
++	close(fds[1]);
++	do {
++		count = read(fds[0], &status, sizeof(status));
++	} while (count < 0 && errno == EINTR);
++	close(fds[0]);
++	(void) waitpid(supervisor, NULL, WNOHANG);
++	_exit(count == sizeof(status) ? status : EXIT_FAILURE);
++}
++
+ bool exit_failure = true;
+ 
+ int main(int argc, char *const argv[])
+@@ -459,6 +491,16 @@
+ 
+ 	if (argc == 2 && strcmp(argv[1], "--shm-helper") == 0) {
+ 		sysvipc_shm_helper_main();
++	}
++
++	int status_fd = -1;
++	if (getenv("PROOT_REPORT_COMMAND_EXIT") != NULL) {
++		unsetenv("PROOT_REPORT_COMMAND_EXIT");
++		status_fd = command_status_pipe();
++		if (status_fd < 0) {
++			perror("cannot start path mapping supervisor");
++			return EXIT_FAILURE;
++		}
+ 	}
+ 
+ 	/* Pre-create the first tracee (pid == 0).  */
+@@ -485,14 +527,28 @@
+ 		initialize_extension(tracee, mountinfo_callback, NULL);
+ 
+ 	/* Start the first tracee.  */
+-	status = launch_process(tracee, &argv[status]);
++	const char *command_argv0 = getenv("PROOT_COMMAND_ARGV0");
++	char *const *command = &argv[status];
++	if (command_argv0 != NULL && status < argc) {
++		char **mapped = talloc_array(tracee->life_context, char *, argc - status + 1);
++		if (mapped == NULL)
++			goto error;
++		mapped[0] = talloc_strdup(mapped, command_argv0);
++		if (mapped[0] == NULL)
++			goto error;
++		for (int i = 1; i <= argc - status; i++)
++			mapped[i] = argv[status + i];
++		unsetenv("PROOT_COMMAND_ARGV0");
++		command = mapped;
++	}
++	status = launch_process(tracee, command);
+ 	if (status < 0) {
+ 		print_execve_help(tracee, tracee->exe, status);
+ 		goto error;
+ 	}
+ 
+ 	/* Start tracing the first tracee and all its children.  */
+-	exit(event_loop());
++	exit(event_loop(tracee->pid, status_fd));
+ 
+ error:
+ 	TALLOC_FREE(tracee);
+--- a/src/tracee/event.c
++++ b/src/tracee/event.c
+@@ -267,7 +267,7 @@
+  * Wait then handle any event from any tracee.  This function returns
+  * the exit status of the last terminated program.
+  */
+-int event_loop()
++int event_loop(pid_t command_pid, int status_fd)
+ {
+ 	struct sigaction signal_action;
+ 	long status;
+@@ -347,6 +347,19 @@
+ 				return EXIT_FAILURE;
+ 			}
+ 			break;
++		}
++
++		if (status_fd >= 0 && pid == command_pid &&
++		    (WIFEXITED(tracee_status) || WIFSIGNALED(tracee_status))) {
++			unsigned char code = WIFEXITED(tracee_status)
++				? WEXITSTATUS(tracee_status) : 128 + WTERMSIG(tracee_status);
++			(void) write(status_fd, &code, sizeof(code));
++			close(status_fd);
++			status_fd = -1;
++			/* Only the supervisor drops its copies of terminal descriptors. */
++			close(STDIN_FILENO);
++			close(STDOUT_FILENO);
++			close(STDERR_FILENO);
+ 		}
+ 
+ 		/* Get information about this tracee. */
+--- a/src/tracee/event.h
++++ b/src/tracee/event.h
+@@ -28,7 +28,7 @@
+ #include "tracee/tracee.h"
+ 
+ extern int launch_process(Tracee *tracee, char *const argv[]);
+-extern int event_loop();
++extern int event_loop(pid_t command_pid, int status_fd);
+ extern int handle_tracee_event(Tracee *tracee, int tracee_status);
+ extern bool restart_tracee(Tracee *tracee, int signal);
+ extern bool seccomp_event_happens_after_enter_sigtrap();

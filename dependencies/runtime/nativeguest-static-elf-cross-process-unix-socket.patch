@@ -1,0 +1,222 @@
+--- a/src/syscall/socket.c
++++ b/src/syscall/socket.c
+@@ -20,6 +20,12 @@
+  * 02110-1301 USA.
+  */
+ 
++#include <fcntl.h>
++#include <linux/fs.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ #include <stddef.h>      /* offsetof(3), */
+ #include <strings.h>     /* bzero(3), */
+ #include <string.h>      /* strncpy(3), strlen(3), */
+@@ -91,7 +97,17 @@
+  * @address parameter.  This function returns -errno if an error
+  * occurred, otherwise 0.
+  */
+-int translate_socketcall_enter(Tracee *tracee, word_t *address, int size)
++static int remove_socket_alias(char *directory)
++{
++	char path[sizeof_path + 1];
++
++	snprintf(path, sizeof(path), "%s/s", directory);
++	unlink(path);
++	rmdir(directory);
++	return 0;
++}
++
++int translate_socketcall_enter(Tracee *tracee, word_t *address, int size, bool binding)
+ {
+ 	struct sockaddr_un sockaddr;
+ 	char user_path[PATH_MAX];
+@@ -105,57 +122,70 @@
+ 	if (status <= 0)
+ 		return status;
+ 
+-	status = translate_path(tracee, host_path, AT_FDCWD, user_path, true);
+-	if (status < 0)
+-		return status;
+-
+-	/* Be careful: sun_path doesn't have to be null-terminated.  */
++	status = translate_path(tracee, host_path, AT_FDCWD, user_path, !binding);
++	if (status < 0)
++		return status;
++
++	/* Keep the real socket node at its translated pathname so independent
++	 * invocations share it. Only the address passed to the kernel is short. */
+ 	if (strlen(host_path) > sizeof_path) {
+-		char *shorter_host_path;
+-		Binding *binding;
+-
+-		/* The translated path is too long to fit the sun_path
+-		 * array, so let's bind it to a shorter path.  */
+-		shorter_host_path = create_temp_name(tracee->ctx, "proot");
+-		if (shorter_host_path == NULL || strlen(shorter_host_path) > sizeof_path)
+-			return -EINVAL;
+-
+-		(void) mktemp(shorter_host_path);
+-
+-		if (strlen(shorter_host_path) > sizeof_path)
+-			return -EINVAL;
+-
+-		/* Ensure the guest path of this new binding is
+-		 * canonicalized, as it is always assumed.  */
+-		strcpy(user_path, host_path);
+-		status = detranslate_path(tracee, user_path, NULL);
+-		if (status < 0)
+-			return -EINVAL;
+-
+-		/* Bing the guest path to a shorter host path.  */
+-		binding = insort_binding3(tracee, tracee->ctx, shorter_host_path, user_path);
+-		if (binding == NULL)
+-			return -EINVAL;
+-
+-		/* This temporary file (shorter_host_path) will be removed once the
+-		 * binding is destroyed.  */
+-		talloc_reparent(tracee->ctx, binding, shorter_host_path);
+-
+-		/* Let's use this shorter path now.  */
+-		strcpy(host_path, shorter_host_path);
++		TALLOC_CTX *context = binding ? tracee->life_context : tracee->ctx;
++		char *directory = create_temp_name(context, "uds");
++		char short_path[sizeof_path + 1];
++
++		if (directory == NULL)
++			return -ENOMEM;
++		if (snprintf(short_path, sizeof(short_path), "%s/s", directory) >= (int) sizeof_path) {
++			talloc_free(directory);
++			return -ENAMETOOLONG;
++		}
++		if (mkdtemp(directory) == NULL) {
++			status = -errno;
++			talloc_free(directory);
++			return status;
++		}
++		talloc_set_destructor(directory, remove_socket_alias);
++		snprintf(short_path, sizeof(short_path), "%s/s", directory);
++		if (binding) {
++			tracee->socket_bind_directory = directory;
++			tracee->socket_bind_target = talloc_strdup(directory, host_path);
++			tracee->socket_bind_source = talloc_strdup(directory, short_path);
++			if (tracee->socket_bind_target == NULL || tracee->socket_bind_source == NULL) {
++				finish_socket_bind(tracee, -ENOMEM);
++				return -ENOMEM;
++			}
++		} else if (symlink(host_path, short_path) < 0) {
++			status = -errno;
++			talloc_free(directory);
++			return status;
++		}
++		strcpy(host_path, short_path);
+ 	}
+ 	strncpy(sockaddr.sun_path, host_path, sizeof_path);
+ 
+ 	/* Push the updated sockaddr to a newly allocated space.  */
+ 	*address = alloc_mem(tracee, sizeof(sockaddr));
+ 	if (*address == 0)
+-		return -EFAULT;
++		return finish_socket_bind(tracee, -EFAULT);
+ 
+ 	status = write_data(tracee, *address, &sockaddr, sizeof(sockaddr));
+ 	if (status < 0)
+-		return status;
++		return finish_socket_bind(tracee, status);
+ 
+ 	return 1;
++}
++
++/* Publish without replacing a concurrent or stale listener's socket node. */
++int finish_socket_bind(Tracee *tracee, int result)
++{
++	if (tracee->socket_bind_directory == NULL)
++		return result;
++	if (result == 0 && syscall(SYS_renameat2, AT_FDCWD, tracee->socket_bind_source,
++			AT_FDCWD, tracee->socket_bind_target, RENAME_NOREPLACE) < 0)
++		result = errno == EEXIST ? -EADDRINUSE : -errno;
++	talloc_free(tracee->socket_bind_directory);
++	tracee->socket_bind_directory = NULL;
++	return result;
+ }
+ 
+ /**
+--- a/src/syscall/socket.h
++++ b/src/syscall/socket.h
+@@ -26,7 +26,8 @@
+ #include "arch.h" /* word_t */
+ #include "tracee/tracee.h"
+ 
+-int translate_socketcall_enter(Tracee *tracee, word_t *sock_addr, int size);
++int translate_socketcall_enter(Tracee *tracee, word_t *sock_addr, int size, bool binding);
++int finish_socket_bind(Tracee *tracee, int result);
+ int translate_socketcall_exit(Tracee *tracee, word_t sock_addr, word_t size_addr, word_t max_size);
+ 
+ #endif /* SOCKET_H */
+--- a/src/syscall/enter.c
++++ b/src/syscall/enter.c
+@@ -240,7 +240,7 @@
+ 		address = peek_reg(tracee, CURRENT, SYSARG_2);
+ 		size    = peek_reg(tracee, CURRENT, SYSARG_3);
+ 
+-		status = translate_socketcall_enter(tracee, &address, size);
++		status = translate_socketcall_enter(tracee, &address, size, syscall_number == PR_bind);
+ 		if (status <= 0)
+ 			break;
+ 
+@@ -348,7 +348,7 @@
+ 		size      = PEEK_WORD(SYSARG_ADDR(3), 0);
+ 
+ 		sock_addr_saved = sock_addr;
+-		status = translate_socketcall_enter(tracee, &sock_addr, size);
++		status = translate_socketcall_enter(tracee, &sock_addr, size, peek_reg(tracee, ORIGINAL, SYSARG_1) == SYS_BIND);
+ 		if (status <= 0)
+ 			break;
+ 
+--- a/src/syscall/exit.c
++++ b/src/syscall/exit.c
+@@ -93,6 +93,10 @@
+ 	syscall_number = get_sysnum(tracee, ORIGINAL);
+ 	syscall_result = peek_reg(tracee, CURRENT, SYSARG_RESULT);
+ 	switch (syscall_number) {
++	case PR_bind:
++		status = finish_socket_bind(tracee, (int) syscall_result);
++		break;
++
+ 	case PR_brk:
+ 		translate_brk_exit(tracee);
+ 		goto end;
+@@ -199,6 +203,9 @@
+ 			break;
+ 
+ 		case SYS_BIND:
++			syscall_result = finish_socket_bind(tracee, (int) syscall_result);
++			poke_reg(tracee, SYSARG_RESULT, syscall_result);
++			/* Fall through. */
+ 		case SYS_CONNECT:
+ 			/* Restore the initial parameters: this memory was
+ 			 * overwritten at the enter stage.  Remember: POKE_WORD
+--- a/src/syscall/seccomp.c
++++ b/src/syscall/seccomp.c
+@@ -333,7 +333,7 @@
+ 	{ PR_accept4,		FILTER_SYSEXIT },
+ 	{ PR_access,		0 },
+ 	{ PR_acct,		0 },
+-	{ PR_bind,		0 },
++	{ PR_bind,		FILTER_SYSEXIT },
+ 	{ PR_brk,		FILTER_SYSEXIT },
+ 	{ PR_chdir,		FILTER_SYSEXIT },
+ 	{ PR_chmod,		0 },
+--- a/src/tracee/tracee.h
++++ b/src/tracee/tracee.h
+@@ -179,6 +179,9 @@
+ 	/* Context used to collect all dynamic memory allocations that
+ 	 * should be released once this tracee is freed.  */
+ 	TALLOC_CTX *life_context;
++	char *socket_bind_directory;
++	const char *socket_bind_target;
++	const char *socket_bind_source;
+ 
+ 	/* Note: I could rename "ctx" in "event_span" and
+ 	 * "life_context" in "life_span".  */

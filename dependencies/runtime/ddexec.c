@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define SYS_getcwd 17
 #define SYS_faccessat 48
 #define SYS_openat 56
 #define SYS_close 57
@@ -19,6 +20,7 @@
 #define SYS_write 64
 #define SYS_exit_group 94
 #define SYS_munmap 215
+#define SYS_execve 221
 #define SYS_mmap 222
 #define SYS_mprotect 226
 #define SYS_getpid 172
@@ -280,6 +282,84 @@ static void replace_static_directory(char **env, const char *setting, size_t key
     }
 }
 
+static const char *guest_path(const char *root, const char *path) {
+    size_t n = 0;
+    while (root[n] && root[n] == path[n]) n++;
+    if (root[n]) return 0;
+    if (!path[n]) return "/";
+    return path[n] == '/' ? path + n : 0;
+}
+
+static void dispatch_static(const char *path, char **args, long nargs, char **envp, long nenv) {
+    const char *mapper = env_get(envp, "DDNATV_STATIC_MAPPER");
+    const char *root = env_get(envp, "DDNATV_ROOT");
+    if (!mapper || !root || !*root) return;
+    const char *target = guest_path(root, path);
+    if (!target) return;
+
+    char cwd[4096];
+    long status = sys6(SYS_getcwd, (long)cwd, sizeof(cwd), 0, 0, 0, 0);
+    const char *workdir = status > 0 ? guest_path(root, cwd) : 0;
+    if (!workdir) workdir = "/";
+
+    const char *binds = env_get(envp, "DDNATV_BINDS");
+    size_t bind_chars = binds ? slen(binds) : 0;
+    size_t bind_count = 0;
+    if (bind_chars) {
+        bind_count = 1;
+        for (size_t i = 0; i < bind_chars; i++) if (binds[i] == '|') bind_count++;
+    }
+    char **command = __builtin_alloca(((size_t)nargs + 7 + 2 * bind_count) * sizeof(char *));
+    long count = 0;
+    command[count++] = (char *)mapper;
+    command[count++] = "-r";
+    command[count++] = (char *)root;
+    if (bind_chars) {
+        char *binding = __builtin_alloca(bind_chars + 1);
+        for (size_t i = 0; i <= bind_chars; i++) binding[i] = binds[i];
+        char *entry = binding;
+        for (size_t i = 0; i <= bind_chars; i++) {
+            if (binding[i] != '|' && binding[i] != 0) continue;
+            binding[i] = 0;
+            if (*entry) {
+                command[count++] = "-b";
+                command[count++] = entry;
+            }
+            entry = binding + i + 1;
+        }
+    }
+    command[count++] = "-w";
+    command[count++] = (char *)workdir;
+    command[count++] = (char *)target;
+    for (long i = 1; i < nargs; i++) command[count++] = args[i];
+    command[count] = 0;
+
+    /* Guest glibc preloads must stay out of the host bionic mapper. */
+    char **environment = __builtin_alloca((size_t)(nenv + 3) * sizeof(char *));
+    count = 0;
+    const char *preload = env_get(envp, "LD_PRELOAD");
+    const char *library_path = env_get(envp, "LD_LIBRARY_PATH");
+    for (long i = 0; i < nenv; i++) {
+        if ((preload && envp[i] + sizeof("LD_PRELOAD") == preload) ||
+            (library_path && envp[i] + sizeof("LD_LIBRARY_PATH") == library_path))
+            continue;
+        environment[count++] = envp[i];
+    }
+    if (nargs > 0 && args[0]) {
+        const char key[] = "PROOT_COMMAND_ARGV0=";
+        size_t size = slen(args[0]) + 1;
+        char *setting = __builtin_alloca(sizeof(key) - 1 + size);
+        for (size_t i = 0; i < sizeof(key) - 1; i++) setting[i] = key[i];
+        for (size_t i = 0; i < size; i++) setting[sizeof(key) - 1 + i] = args[0][i];
+        environment[count++] = setting;
+    }
+    environment[count++] = "PROOT_REPORT_COMMAND_EXIT=1";
+    environment[count] = 0;
+    status = sys6(SYS_execve, (long)mapper, (long)command, (long)environment, 0, 0, 0);
+    die("cannot start static ELF path mapper", mapper, status);
+}
+
+
 __attribute__((used, noreturn)) void ddexec_main(uintptr_t *sp) {
     long argc = (long)sp[0];
     char **argv = (char **)(sp + 1);
@@ -330,6 +410,16 @@ __attribute__((used, noreturn)) void ddexec_main(uintptr_t *sp) {
         die("usage: libddexec.so <file> <argv0> [args...]", 0, 0);
     } else {
         path = argv[1];
+    }
+
+    if (env_get(envp, "DDNATV_STATIC_MAPPER")) {
+        const char *name = path;
+        for (const char *p = path; *p; p++) if (*p == '/') name = p + 1;
+        if (!seq(name, "ld-linux-aarch64.so.1")) {
+            char program_interp[256];
+            interp_of(path, program_interp, sizeof(program_interp));
+            if (!program_interp[0]) dispatch_static(path, args, nargs, envp, nenv);
+        }
     }
 
     uintptr_t page = auxv_get(auxv, AT_PAGESZ, 4096);

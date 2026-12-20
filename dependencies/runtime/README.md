@@ -93,3 +93,9 @@ ARM64 的 libasl-camera-v4l2.so 基于 PipeWire 1.6.2 的 pipewire-v4l2/src（MI
 两个 NativeGuest hook 已从固定源码重建，SHA-256 与 APK 原构件及平板安装文件一致。用 `bash build-nativeguest.sh <ASL-Native 源码目录> <输出目录>` 可复现构建。正式打包校验补丁和构件，Ubuntu 首次初始化及升级使用同一套图形组件安装入口。
 
 KDE 与融合会话优先加载 Ubuntu glibc 配套的 libm。WPS CEF 自带的旧 libm 缺少当前 Ubuntu 的 Cairo、CUPS、ALSA 和 systemd 依赖的符号。平板上的依赖检查在加载系统 libm 后通过，测试期间无需替换应用自带文件。初始安装同时部署相机和通知所需的共享脚本，按原有开关按需启动。
+
+### 静态 ELF 路径映射
+
+ASL 正常终端按 ELF 的 PT_INTERP 区分静态程序，静态程序进入 APK 内的通用路径映射组件。组件使用 Linux 根目录内的私有 /tmp 和应用 cache 内的临时 socket 别名。动态程序沿用现有加载路径。
+
+映射组件基线采用 ASL-Native c6169cba808d82f4d247b00bf01827506c1db54d 中 tools/proot 固定的 PRoot 源码和 talloc 依赖。Linux 构建机运行 build-static-elf.sh，传入 ASL-Native checkout 和输出目录。源代码的 GPL 许可见 PROOT-LICENSE。应用的两份补丁分别处理跨进程的长路径 Unix socket 和前台命令退出状态。

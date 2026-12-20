@@ -154,7 +154,8 @@ internal object ApplicationLauncher {
             .putExtra(action, true), null)
     }
 
-    fun open(context: Context, application: LinuxApplication, file: String? = null, newWindow: Boolean = false) {
+    fun open(context: Context, application: LinuxApplication, file: String? = null, newWindow: Boolean = false,
+        handlerCommand: List<String>? = null) {
         val tasks = context.getSystemService(ActivityManager::class.java).appTasks
         val target = applicationTaskUri(application.id)
         val existing = tasks.firstOrNull {
@@ -162,7 +163,7 @@ internal object ApplicationLauncher {
             key == target
         }
         val newCommand = application.newWindowCommand.takeIf { newWindow }
-        val launchCommand = commandFor(context, application, newCommand ?: application.command, file)
+        val launchCommand = commandFor(context, application, handlerCommand ?: newCommand ?: application.command, file)
         val launch = windowIntent(context, application.id)
             .putStringArrayListExtra("command", ArrayList(launchCommand))
             .putExtra("title", application.name)

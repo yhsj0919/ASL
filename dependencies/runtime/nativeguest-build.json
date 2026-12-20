@@ -10,6 +10,12 @@
     "app/src/main/assets/runtime/libddnatv-hook.so": "8aef12d9c2e64f1d33efa69f99cddfe429d4c1f5e519db2af6951c1fc673b7e2",
     "app/src/main/assets/runtime/libddnatv-graphical.so": "f7b561bebaa5c51882b926fd3c53444778d1986ed6933651c7f0ff25ab45b113",
     "dependencies/runtime/nativeguest-early-readlink.patch": "d1943c8cb0dfe921f6f97228681d9c593e8efefa1e9cdf3d7037bad8311ade74",
-    "dependencies/runtime/nativeguest-spawn-shell.patch": "8ac712095236a005d979291919f6baa6194e6625f1a8cf596a3d7b33cad2a26c"
+    "dependencies/runtime/nativeguest-spawn-shell.patch": "8ac712095236a005d979291919f6baa6194e6625f1a8cf596a3d7b33cad2a26c",
+    "app/src/main/jniLibs/arm64-v8a/libddexec.so": "b0e061c70223c2b0b731767b6bd5c9e3049f0cce574d5e88e4087f81f445e015",
+    "app/src/main/jniLibs/arm64-v8a/libproot.so": "5939fbb6d599bd4740c884460d4cd207cc6a12b9ab0b1905b3bf2c037342540d",
+    "app/src/main/jniLibs/arm64-v8a/libproot-loader.so": "ee42bc379c0d20f5da7d45edcbebc8066cbb48b35efec63553b46e777f1d9e13",
+    "dependencies/runtime/ddexec.c": "90a4ebcad48a84706c8be7e45bd2285d061bb24945a3ce43d063b4fda17efdb6",
+    "dependencies/runtime/nativeguest-static-elf-cross-process-unix-socket.patch": "8df6806f402d61505b37de1c517ed8e92812215e2e9ab092857972b05cb30817",
+    "dependencies/runtime/nativeguest-static-elf-command-exit.patch": "7e631ed53cc16fe414c638475c19b4bd10c914b00ed04c9ee42e13a5e7c653df"
   }
 }

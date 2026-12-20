@@ -59,24 +59,35 @@ internal class WaylandWindowHosts(
     fun start() {
         sessions[token] = this
         owner.lifecycleScope.launch {
+            var launchStarted = false
             var hadWindow = false
             var mappedSinceTime = 0L
             var pastStartup = false
             var emptySince: Long? = null
             while (!owner.isFinishing && !owner.isDestroyed) {
                 val now = SystemClock.uptimeMillis()
+                if (!launchStarted) {
+                    launchStarted = owner.applicationLaunchStarted()
+                    if (!launchStarted) {
+                        delay(120L)
+                        continue
+                    }
+                }
                 val trayPanel = owner.updateTrayPanel()
                 if (renderer.nativeHasMappedToplevels()) {
                     if (!hadWindow || emptySince != null) mappedSinceTime = now
                     if (now - mappedSinceTime >= 2000L) pastStartup = true
-                    hadWindow = true
-                    if (!trayPanel) owner.onLinuxWindowMapped()
+                    if (!trayPanel) {
+                        owner.onLinuxWindowMapped(firstWindow = !hadWindow)
+                        hadWindow = true
+                    }
                     emptySince = null
                 } else if (hadWindow) {
                     val emptyFrom = emptySince ?: now.also { emptySince = it }
                     // Unmapping the last surface is not process exit. Login or
                     // welcome windows can withdraw before their replacement maps.
-                    if (owner.endingLinuxSession() || now - emptyFrom >= 1500L) {
+                    val settleMillis = if (pastStartup) 1500L else 6000L
+                    if (owner.endingLinuxSession() || now - emptyFrom >= settleMillis) {
                         if (!owner.retainUnmappedSession()) {
                             owner.finishLinuxTask()
                             break

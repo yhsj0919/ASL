@@ -20,29 +20,51 @@ internal class FileAssociations(private val context: Context) {
 
     fun syncLinuxDefaults() {
         val keys = savedKeys()
-        if (keys.isNotEmpty()) writeLinuxDefaults(keys.associateWith(::get))
+        writeLinuxDefaults(keys.associateWith(::get))
     }
 
     fun savedKeys(): Set<String> = preferences.all.keys.map { if (it == "text") "text/*" else it }.toSet()
 
     private fun writeLinuxDefaults(associations: Map<String, String?>) {
         val directory = File(context.filesDir, "ubuntu/home/asl/.config").apply { mkdirs() }
-        val defaults = buildString {
-            appendLine("[Default Applications]")
-            for ((key, id) in associations.toSortedMap()) {
-                if (id == null || '/' !in key || key.endsWith("/*")) continue
-                val usesRelay = key.startsWith("x-scheme-handler/") || key == "inode/directory"
-                val target = if (usesRelay) writeRelay(key, id) else id
-                appendLine("$key=$target;")
-                if (key == browserType && secureBrowserType !in associations) {
-                    appendLine("$secureBrowserType=$target;")
-                }
+        val fusion = StringBuilder().appendLine("[Default Applications]")
+        val desktop = StringBuilder().appendLine("[Default Applications]")
+        for ((key, id) in associations.toSortedMap()) {
+            if (id == null || '/' !in key || key.endsWith("/*")) continue
+            val target = if (key.startsWith("x-scheme-handler/") || key == "inode/directory") writeRelay(key, id) else id
+            fusion.appendLine("$key=$target;")
+            // KDE resolves the same selection through its own desktop entries and window manager.
+            desktop.appendLine("$key=$id;")
+            if (key == browserType && secureBrowserType !in associations) {
+                fusion.appendLine("$secureBrowserType=$target;")
+                desktop.appendLine("$secureBrowserType=$id;")
             }
         }
+        if (browserType !in associations) {
+            val relay = writeRelay(browserType, "")
+            fusion.appendLine("$browserType=$relay;")
+            if (secureBrowserType !in associations) fusion.appendLine("$secureBrowserType=$relay;")
+        }
+        val protocolHandlers = dev.asl.runtime.UbuntuRuntime(context).applications(includeProtocolHandlers = true)
+            .flatMap { app -> app.mimeTypes.map { type -> type to app.id } }
+            .groupBy({ it.first }, { it.second })
+        for ((type, ids) in protocolHandlers.toSortedMap()) {
+            if (!type.startsWith("x-scheme-handler/") || normalizeKey(type) != type ||
+                type in associations || type in setOf(browserType, secureBrowserType, "x-scheme-handler/mailto") ||
+                type.removePrefix("x-scheme-handler/").startsWith("asl")) continue
+            val handler = ids.distinct().singleOrNull().orEmpty()
+            fusion.appendLine("$type=${writeRelay(type, handler)};")
+        }
+        writeDefaults(File(directory, "asl-mimeapps.list"), fusion.toString())
+        writeDefaults(File(directory, "asl-kde-defaults/kde-mimeapps.list"), desktop.toString())
+    }
+
+    private fun writeDefaults(destination: File, content: String) {
+        val directory = checkNotNull(destination.parentFile).apply { mkdirs() }
         val pending = File.createTempFile(".asl-mimeapps-", ".list", directory)
         try {
-            pending.writeText(defaults)
-            Os.rename(pending.path, File(directory, "asl-mimeapps.list").path)
+            pending.writeText(content)
+            Os.rename(pending.path, destination.path)
         } finally {
             pending.delete()
         }
@@ -58,7 +80,7 @@ internal class FileAssociations(private val context: Context) {
         try {
             pending.writeText(
                 "[Desktop Entry]\nType=Application\nName=ASL default handler\nNoDisplay=true\n" +
-                    "Exec=/usr/bin/python3 /opt/asl-x11/open-target.py $encoded %u\nMimeType=$types\n",
+                    "Exec=/usr/bin/python3 /opt/asl-x11/open-target.py ${encoded.ifEmpty { "-" }} %u\nMimeType=$types\n",
             )
             Os.rename(pending.path, File(applications, name).path)
         } finally {

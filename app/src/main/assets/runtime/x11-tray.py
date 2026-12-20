@@ -1,7 +1,10 @@
 import ctypes as C
 import os
 from pathlib import Path
+import socket
+import struct
 import sys
+from threading import Thread
 import time
 
 from gi.repository import Gio, GLib
@@ -58,6 +61,46 @@ def bind(library, name, result, *args):
     fn = getattr(library, name)
     fn.restype, fn.argtypes = result, args
     return fn
+
+def notify_single_instance(window_pid):
+    # Chromium/Electron publish the socket in their profile. Match both the
+    # profile lock and connected peer to the process that owned this window.
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+    try:
+        process = Path(f'/proc/{window_pid}')
+        environment = (process / 'environ').read_bytes().split(b'\0')
+        for key in ('DISPLAY', 'ASL_DESKTOP_ID'):
+            value = os.environ.get(key)
+            if not value or os.fsencode(f'{key}={value}') not in environment:
+                return
+        program = (process / 'cmdline').read_bytes().split(b'\0', 1)[0]
+        if not program:
+            return
+        for profile in config.iterdir():
+            try:
+                lock_pid = int(os.readlink(profile / 'SingletonLock').rsplit('-', 1)[-1])
+                if lock_pid != window_pid:
+                    continue
+                address = os.readlink(profile / 'SingletonSocket')
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(1.0)
+                    client.connect(address)
+                    peer_pid, peer_uid, _ = struct.unpack(
+                        '3i', client.getsockopt(
+                            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+                    if peer_pid != window_pid or peer_uid != os.getuid():
+                        continue
+                    client.sendall(b'\0'.join((b'START', os.fsencode(Path.home()), program)))
+                    client.shutdown(socket.SHUT_WR)
+                    if client.recv(3, socket.MSG_WAITALL) == b'ACK':
+                        print('XEmbed tray activation acknowledged by the existing instance',
+                              file=sys.stderr, flush=True)
+                    return
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        return
+
 
 def run():
     x11 = C.CDLL('libX11.so.6')
@@ -157,6 +200,7 @@ def run():
     free = bind(x11, 'XFree', Int, C.c_void_p)
     focused = 0
     saved = 0
+    application_window_pid = None
     hidden_windows = set()
     panel = 0
     panel_marker = state_path.with_name('tray-panel-visible')
@@ -323,6 +367,14 @@ def run():
         if icons:
             if request.startswith('activate:'):
                 activate_xembed()
+                if application_window_pid is not None:
+                    def restore_unmapped_window():
+                        if request == last_request and not any(managed_windows()):
+                            Thread(target=notify_single_instance, args=(application_window_pid,),
+                                   daemon=True).start()
+                        return GLib.SOURCE_REMOVE
+
+                    GLib.timeout_add(500, restore_unmapped_window)
             else:
                 show_panel()
         else:
@@ -387,6 +439,7 @@ def run():
                  Gio.DBusCallFlags.NO_AUTO_START, 500, None, None, None)
 
     def receive(_fd, condition):
+        nonlocal application_window_pid
         if condition & (GLib.IO_HUP | GLib.IO_ERR):
             loop.quit()
             return GLib.SOURCE_REMOVE
@@ -415,9 +468,12 @@ def run():
                 if event.damage.drawable in icons:
                     changed(event.damage.drawable)
             elif (event.type == 19 and event.structure.receiver == root
-                  and event.structure.window not in (panel, owner)
-                  and panel_marker.is_file() and event.structure.window in managed_windows()):
-                close_panel()
+                  and event.structure.window in managed_windows()):
+                if application_window_pid is None:
+                    application_window_pid = next(
+                        (pid for pid in property_values(event.structure.window, wm_pid) if pid > 0), None)
+                if panel_marker.is_file():
+                    close_panel()
             elif event.type in (18, 19) and event.structure.window in icons:
                 changed(event.structure.window)
             elif event.type == 17 and event.structure.window in icons:

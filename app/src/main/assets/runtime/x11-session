@@ -337,10 +337,30 @@ if [ -n "${ASL_DESKTOP_SIZE:-}" ]; then
     trap 'exit 130' INT
     if [ -n "$pending_exit" ]; then exit "$pending_exit"; fi
 else
+    if [ -n "${ASL_DESKTOP_ID:-}" ]; then
+        : > "$XDG_RUNTIME_DIR/application-started"
+    fi
     LD_PRELOAD="$application_preload" "$@" 9>&- &
     child=$!
 fi
 status=0
 wait "$child" || status=$?
 child=
+if [[ -z "${ASL_DESKTOP_SIZE:-}" && -n "${ASL_DESKTOP_ID:-}" ]]; then
+    printf 'ASL application launcher exited: status=%s\n' "$status"
+    if ((status == 0)); then
+        # A desktop launcher can return success after spawning a detached GUI.
+        # Leave Xwayland alive for its first window; the Android host then owns
+        # closure based on the mapped window and tray lifecycle.
+        deadline=$((SECONDS + 12))
+        while kill -0 "$xserver" 2>/dev/null; do
+            if [[ ! -f "$XDG_RUNTIME_DIR/application-window-seen" &&
+                  ! -f "$XDG_RUNTIME_DIR/tray-active" &&
+                  ! -f "$XDG_RUNTIME_DIR/tray-sni-active" ]] && ((SECONDS >= deadline)); then
+                break
+            fi
+            sleep .25
+        done
+    fi
+fi
 exit "$status"

@@ -975,7 +975,11 @@ private:
         const bool largeP010 = p010 && uint64_t(config_.stride) * config_.rows > hdPlaneBytes;
         unsigned lease_limit = largeP010 ? kP010DirectLeaseLimit : kNv12DirectLeaseLimit;
         if (!p010 && borrowed_.load(std::memory_order_relaxed)) lease_limit = nv12_capacity_;
-        if (valid && !keep_backing && held_images_ < lease_limit && !capture.image) {
+        // VA clients can request a coded surface larger than the decoder's visible crop.
+        // A raw lease must cover that surface, including any coded padding.
+        const bool covers_surface = crop.right >= static_cast<int32_t>(config_.width) &&
+                                    crop.bottom >= static_cast<int32_t>(config_.height);
+        if (valid && covers_surface && !keep_backing && held_images_ < lease_limit && !capture.image) {
             LinearYuvLayout layout{};
             const int fd=linear_yuv_dmabuf(buffer,crop.right,crop.bottom,p010,layout,planes_);
             if (fd>=0 && gpu_ && gpu_->can_sample_linear_yuv(

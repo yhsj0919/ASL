@@ -1,5 +1,6 @@
 package dev.asl
 
+import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
@@ -28,7 +29,8 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 internal fun HomeScreen(runtime: UbuntuRuntime) {
-    var destination by rememberSaveable { mutableStateOf(MainDestination.DESKTOP) }
+    var savedDestination by rememberSaveable { mutableStateOf(MainDestination.DASHBOARD) }
+    val destination = if (savedDestination == MainDestination.DESKTOP) MainDestination.DASHBOARD else savedDestination
     var settings by rememberSaveable { mutableStateOf(false) }
     var packageStore by rememberSaveable { mutableStateOf(false) }
     var packageStoreBusy by remember { mutableStateOf(false) }
@@ -58,12 +60,12 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
     val terminal = remember(shell, context) { shell?.let { UbuntuTerminal(context, it) } }
     DisposableEffect(terminal) { onDispose { terminal?.close() } }
 
-    BackHandler(settings || performance || packageStore || (destination != MainDestination.DESKTOP && !keyboardVisible)) {
+    BackHandler(settings || performance || packageStore || (destination != MainDestination.DASHBOARD && !keyboardVisible)) {
         when {
             packageStore -> if (!packageStoreBusy) packageStore = false
             performance -> performance = false
             settings -> closeSettingsPage()
-            else -> destination = MainDestination.DESKTOP
+            else -> savedDestination = MainDestination.DASHBOARD
         }
     }
     val colors = MiuixTheme.colorScheme
@@ -106,7 +108,7 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                         }
                     }
                     if (!settings && !performance && !packageStore &&
-                        (destination == MainDestination.DESKTOP || destination == MainDestination.APPLICATIONS)) {
+                        (destination == MainDestination.DASHBOARD || destination == MainDestination.APPLICATIONS)) {
                         IconButton(onClick = {
                             context.startActivity(android.content.Intent(context, OfflineInstallActivity::class.java))
                         }) { Icon(InstallPackageIcon, contentDescription = "离线安装") }
@@ -119,9 +121,9 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
         },
         bottomBar = {
             if (!settings && !performance && !packageStore && !keyboardVisible) NavigationBar(color = MiuixTheme.colorScheme.surface) {
-                MainDestination.entries.forEach { item ->
+                MainDestination.entries.filterNot { it == MainDestination.DESKTOP }.forEach { item ->
                     NavigationBarItem(
-                        selected = item == destination, onClick = { destination = item },
+                        selected = item == destination, onClick = { savedDestination = item },
                         icon = item.icon, label = item.label,
                     )
                 }
@@ -231,17 +233,19 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                 }
             }
         } else {
-            Column(content.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val pageContent = if (destination == MainDestination.DASHBOARD) {
+                content.verticalScroll(rememberScrollState())
+            } else content
+            Column(pageContent.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 when {
                     destination == MainDestination.DASHBOARD -> {
                         Text("Ubuntu", style = MiuixTheme.textStyles.title2)
-                        Text("运行时已就绪")
-                        Button(onClick = { destination = MainDestination.TERMINAL }) { Text("打开终端") }
+                        Text(runtime.installedVersion?.let { "运行时已就绪 · $it" } ?: "运行时已就绪")
+                        Text("Android 剩余存储 ${Formatter.formatFileSize(context, context.filesDir.usableSpace)}")
+                        Button(onClick = { savedDestination = MainDestination.TERMINAL }) { Text("打开终端") }
                         Card(Modifier.fillMaxWidth()) {
                             AssociationRow("性能测试", "›") { performance = true }
                         }
-                    }
-                    destination == MainDestination.DESKTOP -> {
                         DesktopPage(runtime)
                         Card(Modifier.fillMaxWidth()) {
                             AssociationRow("软件包商店", "›") { packageStore = true }
