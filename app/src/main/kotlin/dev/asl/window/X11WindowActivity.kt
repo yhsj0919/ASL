@@ -207,8 +207,10 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
         File(runtime.x11RuntimeDirectory(displayNumber), "application-started").isFile
 
     internal fun retainUnmappedSession(): Boolean {
-        if (!standaloneApplication || process?.isAlive != true) return false
-        if (!runtime.hasSessionTray(displayNumber)) return false
+        if (!standaloneApplication) return false
+        // Let the exit handler classify stderr before the window monitor dismisses the task.
+        if (process?.isAlive == false) return !sessionExitHandled || sandboxStartupFailure
+        if (process == null || !runtime.hasSessionTray(displayNumber)) return false
         if (!trayBackgrounded) {
             trayBackgrounded = true
             if (hasWindowFocus()) moveTaskToBack(true)
@@ -278,6 +280,8 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
     private var ibusNativeFocus = false
     private lateinit var inputSurface: X11Surface
     private var failure by mutableStateOf<String?>(null)
+    private var sessionExitHandled = false
+    private var sandboxStartupFailure = false
     private var showCloseConfirmation by mutableStateOf(false)
     private var showSystemControls by mutableStateOf(false)
     private var showFallbackClose by mutableStateOf(true)
@@ -438,6 +442,11 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
                 Box(Modifier.fillMaxSize().windowInsetsPadding(contentInsets)) {
                     Column(Modifier.fillMaxSize()) {
                         failure?.let { Text(it, Modifier.padding(16.dp), color = MiuixTheme.colorScheme.onSurface) }
+                        if (failure != null && sandboxStartupFailure) {
+                            Button(onClick = ::finishLinuxTask, modifier = Modifier.padding(horizontal = 16.dp)) {
+                                Text("返回应用列表")
+                            }
+                        }
                         AndroidView(factory = { inputSurface },
                             modifier = Modifier.fillMaxWidth().weight(1f))
                     }
@@ -527,11 +536,35 @@ open class X11WindowActivity : ComponentActivity(), SurfaceHolder.Callback, Chor
                 if (status == 0) {
                     finishLinuxTask()
                 }
-                else failure = "X11 exited ($status)\n" + log.readLines().takeLast(8).joinToString("\n")
+                else {
+                    val lines = withContext(Dispatchers.IO) { log.readLines() }
+                    sandboxStartupFailure = standaloneApplication && lines.any { line ->
+                        line.contains("No usable sandbox", ignoreCase = true) ||
+                            line.contains("SUID sandbox helper binary was found, but is not configured correctly",
+                                ignoreCase = true) ||
+                            line.contains("Running as root without --no-sandbox is not supported",
+                                ignoreCase = true) ||
+                            (line.contains("zygote_host_impl_linux", ignoreCase = true) &&
+                                line.contains("Failed to move to new namespace", ignoreCase = true))
+                    }
+                    val details = lines.takeLast(8).joinToString("\n")
+                    failure = if (sandboxStartupFailure) {
+                        val advice = if ("--no-sandbox" in command) {
+                            "已启用沙箱兼容。请检查应用自身是否已将兼容参数传给启动失败的进程。"
+                        } else {
+                            "如需继续，可在融合应用列表长按此应用，进入「启动参数」并开启「沙箱兼容」，然后重开应用。开启后会关闭此应用的 Chromium 沙箱。"
+                        }
+                        "应用无法启动：Chromium 沙箱初始化失败。\n$advice\n\n$details"
+                    } else {
+                        "X11 exited ($status)\n$details"
+                    }
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 failure = error.message ?: "X11 session failed"
+            } finally {
+                sessionExitHandled = true
             }
         }
     }

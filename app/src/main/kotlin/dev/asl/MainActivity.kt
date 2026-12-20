@@ -84,7 +84,7 @@ class MainActivity : ComponentActivity() {
 private fun SetupScreen(runtime: UbuntuRuntime, onReady: () -> Unit) {
     val upgrading = remember { runtime.installed }
     val steps = remember { if (upgrading) runtime.upgradeSteps else runtime.installSteps }
-    var attempt by remember { mutableIntStateOf(if (upgrading && steps.all { it == InstallStep.FFMPEG || it == InstallStep.XWAYLAND || it == InstallStep.KWIN }) 1 else 0) }
+    var attempt by remember { mutableIntStateOf(if (upgrading && steps.all { it == InstallStep.FFMPEG || it == InstallStep.XWAYLAND || it == InstallStep.KWIN || it == InstallStep.KEYRING }) 1 else 0) }
     var step by remember { mutableStateOf(steps.first()) }
     var download by remember { mutableStateOf<UbuntuDownloadProgress?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -121,12 +121,12 @@ private fun SetupScreen(runtime: UbuntuRuntime, onReady: () -> Unit) {
                 .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(if (upgrading) "补装中文支持" else "初始化 Ubuntu", style = MiuixTheme.textStyles.title1)
-            Text(if (upgrading) "为现有 Ubuntu 安装中文语言包和字体。" else "安装完成后即可进入 ASL 终端。", color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.72f))
+            Text(if (upgrading) "更新 Ubuntu 组件" else "初始化 Ubuntu", style = MiuixTheme.textStyles.title1)
+            Text(if (upgrading) "正在更新现有 Ubuntu 环境所需的组件，保留用户数据。" else "安装完成后即可进入 ASL 终端。", color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.72f))
             Spacer(Modifier.height(4.dp))
             steps.forEach { item ->
                 val active = attempt > 0 && item == step
-                val done = attempt > 0 && item.ordinal < step.ordinal
+                val done = attempt > 0 && steps.indexOf(item) < steps.indexOf(step)
                 val status = when {
                     done -> "已完成"
                     active && failure != null -> "失败"
@@ -161,6 +161,7 @@ private fun SetupScreen(runtime: UbuntuRuntime, onReady: () -> Unit) {
                             Box(Modifier.fillMaxWidth(fraction).height(4.dp).background(MiuixTheme.colorScheme.primary, RoundedCornerShape(2.dp)))
                         }
                     }
+                    if (active && running) download?.detail?.let { Text(it, style = MiuixTheme.textStyles.body2) }
                     if (active) failure?.let { Text(it, style = MiuixTheme.textStyles.body2) }
                 }
             }

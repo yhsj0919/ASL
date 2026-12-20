@@ -23,12 +23,13 @@ enum class InstallStep(val title: String, val description: String) {
     EXTRACT("展开系统文件", "安装到 ASL 私有存储"),
     XWAYLAND("安装图形组件", "安装 Xwayland、窗口样式和图形会话组件"),
     CHINESE("安装中文支持", "安装简体中文翻译和中文字体，生成 UTF-8 区域设置"),
+    KEYRING("安装系统密钥环", "安装 GNOME Keyring，为 Linux 应用提供 Secret Service"),
     FFMPEG("安装 FFmpeg", "安装 ASL 维护的 FFmpeg 和配套库"),
     KWIN("更新 KDE 桌面组件", "安装 KWin、PipeWire 和配套库"),
     CHECK("检查运行时", "启动 Ubuntu 命令并验证文件读写"),
 }
 
-data class UbuntuDownloadProgress(val bytes: Long, val totalBytes: Long?) {
+data class UbuntuDownloadProgress(val bytes: Long, val totalBytes: Long?, val detail: String? = null) {
     val fraction: Float?
         get() = totalBytes?.let { (bytes.toDouble() / it).toFloat().coerceIn(0f, 1f) }
 }
@@ -74,10 +75,10 @@ class UbuntuRuntime(private val context: Context) {
     private val graphicsBuild get() = context.applicationInfo.sourceDir + ":mesa-26.3.2-deb1-g2-3c468a7-idvs1-api18-admin1-ahb1"
     private fun graphicsMarker(system: File) = File(system, ".asl-window-components")
     private fun secretServiceReady(system: File) =
-        File(system, "usr/share/dbus-1/services/org.freedesktop.secrets.service").isFile
+        File(system, "usr/share/dbus-1/services/org.freedesktop.secrets.service").isFile &&
+            File(system, "usr/bin/gnome-keyring-daemon").canExecute()
 
     private fun graphicsReady(system: File): Boolean =
-        secretServiceReady(system) &&
         graphicsMarker(system).takeIf { it.isFile }?.readText() == graphicsBuild &&
             File(system, "usr/bin/Xwayland").canExecute() &&
             File(system, "opt/asl-x11/gtk/window.css").isFile &&
@@ -99,10 +100,11 @@ class UbuntuRuntime(private val context: Context) {
     private val pipeWire = PipeWirePackages(context.assets)
 
     val upgradeSteps get() = buildList {
-        if (kwin.needsUpgrade(root) || desktopNeedsComponents() || (desktopInstalled() && pipeWire.needsUpgrade(root))) add(InstallStep.KWIN)
         if (!chineseReady) add(InstallStep.CHINESE)
+        if (!secretServiceReady(root)) add(InstallStep.KEYRING)
         if (!ffmpegReady) add(InstallStep.FFMPEG)
         if (!graphicsReady(root)) add(InstallStep.XWAYLAND)
+        if (kwin.needsUpgrade(root) || desktopNeedsComponents() || (desktopInstalled() && pipeWire.needsUpgrade(root))) add(InstallStep.KWIN)
     }
     val installSteps get() = InstallStep.entries.filter {
         it != InstallStep.KWIN && (it != InstallStep.FFMPEG || ffmpegVersion != null)
@@ -117,6 +119,7 @@ class UbuntuRuntime(private val context: Context) {
                 report(InstallStep.CHINESE, null)
                 installChinese(root)
             }
+            installSecretService(root, report)
             installFfmpeg(root, report)
             if (!graphicsReady(root)) {
                 report(InstallStep.XWAYLAND, null)
@@ -197,6 +200,7 @@ class UbuntuRuntime(private val context: Context) {
         installWindowComponents(staging)
         report(InstallStep.CHINESE, null)
         installChinese(staging)
+        installSecretService(staging, report)
         installFfmpeg(staging, report)
         report(InstallStep.CHECK, null)
         val terminal = shell(staging)
@@ -474,19 +478,38 @@ class UbuntuRuntime(private val context: Context) {
         installX11Asset("asl-appearance.portal", File(system, "usr/share/xdg-desktop-portal/portals/asl-appearance.portal"))
     }
 
+    private fun installSecretService(system: File, report: (InstallStep, UbuntuDownloadProgress?) -> Unit) {
+        if (secretServiceReady(system)) return
+        fun reportLine(line: String) {
+            if (line.isNotBlank()) report(InstallStep.KEYRING, UbuntuDownloadProgress(0, null, line.take(240)))
+        }
+        val apt = listOf("/usr/bin/apt-get", "-o", "Acquire::Retries=1", "-o", "Acquire::http::Timeout=15",
+            "-o", "Acquire::https::Timeout=15", "-o", "DPkg::Lock::Timeout=60")
+        val install = apt + listOf("--reinstall", "--no-remove", "--no-install-recommends", "-y", "install", "gnome-keyring")
+        reportLine("正在检查系统密钥环软件包")
+        var (code, output) = packageCommand(install, system, onOutput = ::reportLine)
+        if (code != 0 && ("Unable to locate package" in output || "has no installation candidate" in output ||
+                ("Failed to fetch" in output && "404" in output))) {
+            reportLine("正在刷新 Ubuntu 软件包索引")
+            val (indexCode, indexOutput) = packageCommand(
+                apt + listOf("-o", "APT::Update::Error-Mode=any", "update"), system, onOutput = ::reportLine,
+            )
+            check(indexCode == 0) { "无法刷新密钥环软件包索引，请检查网络和软件源后重试。\n$indexOutput" }
+            val retry = packageCommand(install, system, onOutput = ::reportLine)
+            code = retry.first
+            output = retry.second
+        }
+        check(code == 0 && secretServiceReady(system)) {
+            "系统密钥环安装失败。请检查网络、软件源或是否有其他安装正在运行，然后重试。\n$output"
+        }
+    }
+
     @Synchronized
     private fun installWindowComponents(system: File) {
         if (graphicsReady(system)) return
         installX11Asset("libddnatv-hook.so", File(system, "usr/lib/libddnatv-hook.so"))
         installX11Asset("libasl-terminal-compat.so", File(system, "usr/lib/libasl-terminal-compat.so"))
         installPackageTools(system)
-        if (!secretServiceReady(system)) {
-            val (status, output) = packageCommand(
-                listOf("/usr/bin/apt-get", "--no-remove", "--no-install-recommends", "-y", "install", "gnome-keyring"),
-                system,
-            )
-            check(status == 0) { "Secret Service 安装失败\n$output" }
-        }
         XwaylandPackage.install(context.assets, system) { packageCommand(it, system) }
         val component = File(system, "opt/asl-x11")
         val gtk = File(component, "gtk")
