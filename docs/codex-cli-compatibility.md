@@ -143,3 +143,24 @@ Cherry Studio 与 Chatbox 未配置 API 密钥，也未发送模型请求。Code
 - 正式 Chrome 用本地无凭据页面触发 cherrystudio 协议，用户手势确认一次后，ASL 在日志确认路由至 CherryStudio.desktop，前台恢复原窗口，PID 19707 保持不变。没有执行真实账号授权或验证服务端回调。
 - CodeBuddy 融合模式的系统密钥环提示保留为待处理项，没有选择弱加密或修改 Android 权限。
 - 最终签名 APK SHA-256 为 545f021af629be0015baa760c2cf0d6ea443b9d9016a130c5abaae170abfe0b7。
+
+### CodeBuddy 的 Secret Service 隔离验证
+
+- 隔离 Ubuntu 起初只有 org.kde.kwalletd6 激活项，缺少 org.freedesktop.secrets。安装 Ubuntu 的 gnome-keyring 50.0-1 后，隔离 KDE 的 D-Bus 查询真实返回 Secret Service collection，初始没有 default alias。
+- 候选将 Secret Service 提供者接入图形组件安装，复用已有会话 D-Bus。对具备 Electron 资源的安装包选用标准 gnome-libsecret 后端，保留用户显式指定的 password-store。未修改应用文件、Android 权限或正式 APK。
+- CodeBuddy CN 从融合原图标启动，命令行确认选用 gnome-libsecret，实际启动 gnome-keyring-daemon，进入登录引导，无弱加密提示。点击登录经 ASL HTTPS 中继拉起 Chrome，隔离 Chrome 显示首次使用条款，网页内容未验收。
+- 从 KDE 应用入口独立重启，CodeBuddy 同样选用 gnome-libsecret，真实 Secret Service 弹出「为新密钥环设置密码」。未自动设置空密码，未接受 Chrome 条款。正式环境 v0.1.21 未覆盖。
+- 用户在隔离 KDE 的系统提示中完成非空密码初始化。重新走 CodeBuddy 引导后，Chrome PID 32300 收到 copilot.tencent.com 登录目标并显示首次使用条款。融合与 KDE 均确认能拉起 Chrome，无需选择弱加密。Chrome 条款未代为接受，登录网页呈现及账号回调单独待测。
+- 用户完成 Chrome 首次使用确认后，隔离 KDE 的原 CodeBuddy 会话在 Chrome 实际加载 codebuddy.cn 登录页并显示扫码入口。未扫码。已确认文件权限为 0600 的 Default_keyring.keyring 落盘，仅核对文件元数据。
+
+### Secret Service 正式覆盖与更新入口
+
+- v0.1.22 真机候选覆盖后，应用 CE/DE 数据目录标识保持一致，现有环境完成图形组件升级。首次初始化和覆盖升级共用图形组件安装，缺少 Secret Service 服务文件时会重新执行安装。
+- 小米平板正式融合模式从 CodeBuddy CN 原图标进入首次引导，无需选择较弱加密即可打开 Chrome 的 CodeBuddy 登录地址。未登录账号。
+- 隔离系统的 gnome-keyring 中文目录已核对，包含创建及解锁密钥环的词条。gettext 兼容层已覆盖隐式默认目录，真实弹窗需在新建或重新解锁密钥环时验收。
+- 正式候选的「关于」页已连通 GitHub Release，安装版本高于当时公开的 v0.1.21 时显示「暂无更新」。下载及覆盖安装由系统处理。
+
+### v0.2.0 密钥环汉化验收
+
+- 小米平板隔离用户，通过同一个 Secret Service D-Bus 连接创建临时密钥环并请求认证。Ubuntu 打包的守护进程使用默认 messages 翻译域，导致标题和说明保持英文。兼容层只在守护进程未注册翻译域时选择 gnome-keyring。
+- 替换隔离环境的兼容库并重新激活守护进程后，新建密钥环弹窗的标题、正文、密码和确认标签以及取消和继续按钮均显示中文。点击取消，未创建密钥或修改正式密钥环。

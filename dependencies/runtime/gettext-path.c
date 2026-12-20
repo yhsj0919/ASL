@@ -24,3 +24,41 @@ char *bindtextdomain(const char *domain, const char *directory)
     memcpy(path + root_size, directory, directory_size);
     return bind_domain(domain, path);
 }
+
+/* Some libraries translate strings before binding a catalog directory. */
+extern char *textdomain(const char *);
+extern char *program_invocation_short_name;
+
+static const char *bind_default_directory(const char *domain)
+{
+    if (!domain) {
+        domain = textdomain(NULL);
+        /* Ubuntu's keyring daemon can be built without registering its domain. */
+        if (!strcmp(domain, "messages") &&
+            !strcmp(program_invocation_short_name, "gnome-keyring-daemon"))
+            domain = "gnome-keyring";
+    }
+    const char *directory = bindtextdomain(domain, NULL);
+    if (directory && !strcmp(directory, "/usr/share/locale"))
+        bindtextdomain(domain, directory);
+    return domain;
+}
+
+char *dcgettext(const char *domain, const char *message, int category)
+{
+    char *(*translate)(const char *, const char *, int) =
+        (char *(*)(const char *, const char *, int))dlsym((void *)-1, "dcgettext");
+    return translate(bind_default_directory(domain), message, category);
+}
+
+char *dgettext(const char *domain, const char *message)
+{
+    char *(*translate)(const char *, const char *) =
+        (char *(*)(const char *, const char *))dlsym((void *)-1, "dgettext");
+    return translate(bind_default_directory(domain), message);
+}
+
+char *gettext(const char *message)
+{
+    return dgettext(NULL, message);
+}

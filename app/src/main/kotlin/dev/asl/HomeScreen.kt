@@ -17,6 +17,8 @@ import dev.asl.files.DefaultApplicationSettings
 import dev.asl.files.OfflineInstallActivity
 import dev.asl.files.PackageStore
 import dev.asl.files.AssociationRow
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import dev.asl.runtime.UbuntuRuntime
@@ -40,6 +42,15 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
         if (settingsPage != SettingsPage.MAIN) settingsPage = SettingsPage.MAIN else settings = false
     }
     val context = LocalContext.current
+    val installedVersion = remember(context) {
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+    }
+    var updateCheck by remember { mutableIntStateOf(0) }
+    val update by produceState<UpdateCheck>(UpdateCheck.Checking, installedVersion, updateCheck) {
+        value = UpdateCheck.Checking
+        value = withContext(Dispatchers.IO) { checkForAslUpdate(installedVersion) }
+    }
+    val availableUpdate = update as? UpdateCheck.Available
     var createTerminalShortcut by rememberSaveable { mutableStateOf(false) }
     var shortcutsVersion by remember { mutableIntStateOf(0) }
     if (createTerminalShortcut) TerminalShortcutDialog(
@@ -114,7 +125,13 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                         }) { Icon(InstallPackageIcon, contentDescription = "离线安装") }
                     }
                     if (!settings && !performance && !packageStore) IconButton(onClick = { settings = true }) {
-                        Icon(SettingsIcon, contentDescription = "设置")
+                        Box {
+                            Icon(SettingsIcon, contentDescription = if (availableUpdate != null) "设置，有新版本" else "设置")
+                            if (availableUpdate != null) Box(
+                                Modifier.align(Alignment.TopEnd).size(7.dp)
+                                    .background(MiuixTheme.colorScheme.error, CircleShape),
+                            )
+                        }
                     }
                 },
             )
@@ -144,6 +161,8 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
             PerformanceTestPage(content)
         } else if (!settings && destination == MainDestination.TERMINAL) {
             terminal?.let { session -> AndroidView(factory = { session.view }, modifier = content) }
+        } else if (settings && settingsPage == SettingsPage.ABOUT) {
+            AboutSettings(installedVersion, update, { updateCheck++ }, content)
         } else if (settings && settingsPage == SettingsPage.APT_SOURCES) {
             Box(content, contentAlignment = Alignment.TopCenter) {
                 AptSourceSettings(runtime.aptSources, Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(20.dp))
@@ -221,6 +240,11 @@ internal fun HomeScreen(runtime: UbuntuRuntime) {
                                 }
                             }
                         }
+                        Card(Modifier.fillMaxWidth()) {
+                            AssociationRow("关于", availableUpdate?.let { "有新版本 ${it.tag}" } ?: "›") {
+                                settingsPage = SettingsPage.ABOUT
+                            }
+                        }
                         SettingsGroup("基础环境") {
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 SettingsInfoRow("Ubuntu ARM64", runtime.installedVersion.orEmpty())
@@ -271,4 +295,5 @@ private enum class SettingsPage(val title: String) {
     SANDBOX("沙箱兼容"),
     JAVA_ACCESSIBILITY("Java 编辑区键盘兼容"),
     APT_SOURCES("软件源管理"),
+    ABOUT("关于"),
 }

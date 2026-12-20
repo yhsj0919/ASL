@@ -73,7 +73,11 @@ class UbuntuRuntime(private val context: Context) {
     )
     private val graphicsBuild get() = context.applicationInfo.sourceDir + ":mesa-26.3.2-deb1-g2-3c468a7-idvs1-api18-admin1-ahb1"
     private fun graphicsMarker(system: File) = File(system, ".asl-window-components")
+    private fun secretServiceReady(system: File) =
+        File(system, "usr/share/dbus-1/services/org.freedesktop.secrets.service").isFile
+
     private fun graphicsReady(system: File): Boolean =
+        secretServiceReady(system) &&
         graphicsMarker(system).takeIf { it.isFile }?.readText() == graphicsBuild &&
             File(system, "usr/bin/Xwayland").canExecute() &&
             File(system, "opt/asl-x11/gtk/window.css").isFile &&
@@ -476,6 +480,13 @@ class UbuntuRuntime(private val context: Context) {
         installX11Asset("libddnatv-hook.so", File(system, "usr/lib/libddnatv-hook.so"))
         installX11Asset("libasl-terminal-compat.so", File(system, "usr/lib/libasl-terminal-compat.so"))
         installPackageTools(system)
+        if (!secretServiceReady(system)) {
+            val (status, output) = packageCommand(
+                listOf("/usr/bin/apt-get", "--no-remove", "--no-install-recommends", "-y", "install", "gnome-keyring"),
+                system,
+            )
+            check(status == 0) { "Secret Service 安装失败\n$output" }
+        }
         XwaylandPackage.install(context.assets, system) { packageCommand(it, system) }
         val component = File(system, "opt/asl-x11")
         val gtk = File(component, "gtk")

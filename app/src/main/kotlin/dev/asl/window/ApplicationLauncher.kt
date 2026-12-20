@@ -11,6 +11,7 @@ import dev.asl.runtime.decodeApplicationIcon
 import android.graphics.drawable.Icon
 import android.os.Bundle
 import android.net.Uri
+import java.io.File
 import java.util.UUID
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -222,8 +223,18 @@ internal object ApplicationLauncher {
         val preference = sandboxPreference(context, application.id)
         val enabled = preference ?: (defaultsToSandboxCompatibility(java.io.File(context.filesDir, "ubuntu"), command) ||
             noSandboxArgument in beforeSeparator)
+        val root = File(context.filesDir, "ubuntu")
+        val secretStore = executable?.let { command[it] }?.takeIf { it.startsWith('/') }?.let {
+            val directory = File(root, it.removePrefix("/")).canonicalFile.parentFile
+            sequenceOf(directory, directory?.parentFile).filterNotNull().any { location ->
+                (File(location, "resources/app.asar").isFile || File(location, "resources/app/package.json").isFile) &&
+                    File(location, "chrome_100_percent.pak").isFile
+            }
+        } == true && File(root, "usr/share/dbus-1/services/org.freedesktop.secrets.service").isFile &&
+            beforeSeparator.none { it == "--password-store" || it.startsWith("--password-store=") }
         val configuredOptions = if (executable != null) {
-            listOfNotNull(noSandboxArgument.takeIf { enabled }) +
+            listOfNotNull(noSandboxArgument.takeIf { enabled },
+                "--password-store=gnome-libsecret".takeIf { secretStore }) +
                 beforeSeparator.filterNot { it == noSandboxArgument } + options.drop(optionEnd)
         } else {
             options
