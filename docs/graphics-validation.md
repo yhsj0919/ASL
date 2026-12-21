@@ -5672,3 +5672,30 @@ QA743–745 用正式 v0.1.18 MaliBridge 重复单层 KDE 1080p60、200% 缩放�
 ### v0.1.19 真机确认 KDE 默认合成后端
 
 小米平板隔离用户 11 从正常桌面入口启动 v0.1.19。KWin 进程 6714 的 maps 确认加载 libvulkan_panvk_g2.so，会话 ASL_GPU_MODE=AUTO，VK_DRIVER_FILES 指向 panvk_g2.json。本次确认覆盖该设备上 KDE 的默认合成后端。4K120 性能优化留待后续，本轮未重测。
+
+- 小米平板隔离 KDE 构建 48 实测 Ubuntu ARM64 vkmark 2025.01，Mali-G2-Ultra-NX MC16（PanVK），XCB FIFO 1704×1136，cube:duration=22。vkmark 报告 58 FPS、17.241 ms、Score 58。单次 top 快照为 vkmark 3.4%、内层 KWin 27.5%、内层 Xwayland 13.7%。未采集 Android 物理呈现时间。
+
+- 同一隔离 KDE、PanVK 与 vkmark 2025.01，XCB Mailbox 的 1704×1136 cube 为 365 分、2.740 ms。XCB 默认全套（默认 800×600、Mailbox）13 个场景完成，分数 479，场景 416–503 FPS。运行中进程持有两个 /dev/mali0 FD。SurfaceFlinger 可读到 8.333 ms 显示周期，目标层没有返回有效呈现时间戳，不能据此统计实际掉帧。
+
+### G2 PanVK 079c7bf 隔离候选
+
+正式对照为 v0.2.2 内置 exp209。隔离工作树先用同一份 WSI overlay 和 25 个本地补丁重建 3c468a7，再与 079c7bf1943664e51113082fd2f82b323be2ea16 合并。首次直接重放有 13 项需要重新适配，三方合并后有 8 个冲突文件。候选保留 ASL 的 DMA-BUF 同 VA 导入约束、缓冲捕获回放注册、间接绘制统计和 BC 刷新生命周期，用上游队列顺序、空提交栅栏、缓存 flush ID 和选择器映射。上游 LOR 与 TOTK 的默认配置仍限于对应进程，没有为 KDE 全局开启。游戏实测待做。
+
+验收优先保证稳定性和接口行为。达到相同条件后选可重复的高性能方案，差异在测试波动内时选择上游实现。仅在等效且真机通过后移除本地补丁。
+
+隔离真机 A/B/A/B 使用构建 51–54，同一平板、同一 KDE 环境。两个版本均启动 KWin 原生 G2，亮屏恢复后保持原 KWin 进程。覆盖升级后核对了装入 Ubuntu 的 ICD SHA-256 和 KWin maps。候选 SHA-256 为 51c6c6e55ad704dd55bb45bbbc171eccb66cc5ddaeae182ef78628b0f417bbc5。
+
+| 项目 | exp209 | 079c7bf + ASL |
+| --- | ---: | ---: |
+| XCB FIFO，vkmark cube，1704×1136，两轮 | 72 / 64 FPS | 66 / 66 FPS |
+| XCB Mailbox，同场景，两轮 | 456 / 454 FPS | 448 / 465 FPS |
+| Wayland FIFO，同场景，单轮 | 76 FPS | 80 FPS |
+| Wayland DMA-BUF 挂载 / wl_buffer.release | 919 / 916 | 966 / 963 |
+| FIFO KWin / 内层 Xwayland 瞬时采样中位数 | 32.1% / 17.8% | 32.1% / 14.2% |
+| Chrome 本地 HEVC 3840×1616、25 fps、300 帧，3 倍速 | 72 掉帧 | 71 掉帧 |
+
+Chrome 两侧启用了 c2.xring.hevc.decoder。候选在 1 倍和 3 倍速各记录 300 次 NV12 交付，结束时持有缓冲为 0。vkmark 是应用侧吞吐，Chrome 掉帧来自浏览器计数。Android 物理呈现帧率未采集。两轮 XCB 未显示可重复的性能优势，因此选用上游候选。同名 ICD 资产已接进正式源码，首次初始化与覆盖升级沿用同一部署路径。本轮真机验证了覆盖升级和新桌面会话部署，未另跑一次完整首次下载。游戏专项和可选故障探针仍待验证。
+
+复核时另构建 dev.asl.g2079qa（构建 54）作为全新环境。小米隔离用户 12 的流式与非流式安装均由 PackageInstaller 返回 INSTALL_FAILED_USER_RESTRICTED，包未安装，故本次未获得完整首次初始化证据。隔离用户也未安装两个上游游戏目标。平板已切回主用户。
+
+后续首次安装验收通过：小米平板隔离用户 12 新装 dev.asl.g2079qa 构建 54，通过界面完成约 293 MB Ubuntu 镜像下载、SHA-256 校验、展开、图形组件、中文支持、密钥环、FFmpeg、npm 和运行时检查。内置终端实际执行 touch 创建测试文件，并从该隔离环境核对文件存在。独立 KDE 组件安装完成后桌面正常出画，KWin PID 19102 的 maps 指向该新环境的 /opt/asl-gpu/libvulkan_panvk_g2.so，其 SHA-256 与上文候选一致。正式用户没有安装该候选。本轮不发版。LOR 和 TOTK 的游戏专项已记录，留待后续实测。
