@@ -33,3 +33,5 @@ dependencies/patches/native/asl-display-p3-sdr.patch text eol=lf
 dependencies/runtime/build-static-elf.sh text eol=lf
 dependencies/runtime/nativeguest-static-elf-command-exit.patch text eol=lf -whitespace
 dependencies/runtime/nativeguest-static-elf-cross-process-unix-socket.patch text eol=lf -whitespace
+dependencies/runtime/gpu/build-g2-panvk.sh text eol=lf
+dependencies/runtime/gpu/panvk-g2-079c7bf-asl.patch text eol=lf -whitespace
