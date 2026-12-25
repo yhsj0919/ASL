@@ -939,15 +939,20 @@ class UbuntuRuntime(private val context: Context) {
         pendingRules.writeText("path-include=$rules\n")
         val commands = listOf(
             listOf("/usr/bin/apt-get", "-o", "DPkg::Options::=--path-include=$rules", "--no-remove", "--no-install-recommends", "-y", "install",
-                "locales", "fontconfig", "fonts-wqy-microhei", "language-pack-zh-hans", "language-pack-gnome-zh-hans",
+                "fontconfig", "fonts-wqy-microhei", "language-pack-zh-hans", "language-pack-gnome-zh-hans",
                 "ibus", "ibus-gtk3", "gir1.2-ibus-1.0", "at-spi2-core", "gir1.2-atspi-2.0", "gir1.2-gtk-3.0", "python3-gi", "libglib2.0-bin", "libgl1", "libgles2"),
-            listOf("/usr/bin/sed", "-i", "s/^# *zh_CN.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/", "/etc/locale.gen"),
-            listOf("/usr/sbin/locale-gen", "zh_CN.UTF-8"),
-            // The native runtime sets LOCPATH, so glibc loads locale directories instead of the archive.
-            listOf("/usr/bin/mkdir", "-p", "/opt/asl-locale/zh_CN.utf8"),
-            listOf("/usr/bin/localedef", "--no-archive", "-i", "zh_CN", "-f", "UTF-8",
-                "/opt/asl-locale/zh_CN.utf8"),
-            listOf("/usr/sbin/update-locale", "LANG=zh_CN.UTF-8", "LANGUAGE=zh_CN"),
+            listOf("/usr/bin/bash", "-c", """
+                set -eu
+                work=${'$'}(mktemp -d)
+                trap 'rm -rf -- "${'$'}work"' EXIT
+                cd "${'$'}work"
+                # Use locale sources without triggering a glibc upgrade in the Android sandbox.
+                apt-get download locales
+                dpkg-deb -x ./locales_*.deb data
+                mkdir -p /opt/asl-locale/zh_CN.utf8
+                I18NPATH="${'$'}work/data/usr/share/i18n" localedef --no-archive -i zh_CN -f UTF-8 /opt/asl-locale/zh_CN.utf8
+                printf 'LANG=zh_CN.UTF-8\nLANGUAGE=zh_CN\n' > /etc/default/locale
+            """.trimIndent()),
             listOf("/usr/bin/fc-cache", "-f"),
             listOf("/usr/bin/bash", "-c", context.assets.open("runtime/restore-chinese-catalogs")
                 .bufferedReader().use { it.readText().replace("\r\n", "\n") }),
